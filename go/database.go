@@ -87,6 +87,7 @@ type databaseImpl struct {
 	oauthClientSecret string
 	oauthScopes       []string
 	oauthRefreshToken string
+	oauthU2MTimeout   time.Duration
 
 	// Default query tags, keyed by tag name
 	queryTags map[string]string
@@ -470,6 +471,11 @@ func (d *databaseImpl) GetOption(ctx context.Context, key string) (string, error
 		return d.oidcClientID, nil
 	case OptionOIDCTokenFilepath:
 		return d.oidcTokenFilepath, nil
+	case OptionExternalBrowserTimeout:
+		if d.oauthU2MTimeout > 0 {
+			return d.oauthU2MTimeout.String(), nil
+		}
+		return "", nil
 	default:
 		if name, ok := strings.CutPrefix(key, OptionSessionParamPrefix); ok {
 			if v, ok := d.sessionParams[name]; ok {
@@ -672,6 +678,19 @@ func (d *databaseImpl) SetOption(ctx context.Context, key, value string) error {
 		d.oidcClientID = value
 	case OptionOIDCTokenFilepath:
 		d.oidcTokenFilepath = value
+	case OptionExternalBrowserTimeout:
+		if value == "" {
+			d.oauthU2MTimeout = 0
+			break
+		}
+		timeout, err := time.ParseDuration(value)
+		if err != nil || timeout <= 0 {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[db] invalid external browser timeout '%s': must be a positive duration such as '2m'", value),
+			}
+		}
+		d.oauthU2MTimeout = timeout
 	default:
 		if name, ok := strings.CutPrefix(key, OptionSessionParamPrefix); ok {
 			if strings.TrimSpace(name) == "" {
