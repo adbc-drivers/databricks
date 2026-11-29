@@ -686,8 +686,10 @@ namespace AdbcDrivers.Databricks.Tests
                 string.IsNullOrEmpty(catalogName) ? string.Empty : DelimitIdentifier(catalogName) + ".",
                 string.IsNullOrEmpty(schemaName) ? string.Empty : DelimitIdentifier(schemaName) + ".",
                 DelimitIdentifier(tableName));
+            using AdbcConnection? ddlConnection = TestEnvironment.OpenDdlConnection(TestConfiguration);
+            using AdbcStatement? ddlStatement = ddlConnection?.CreateStatement();
             using TemporaryTable temporaryTable = await TemporaryTable.NewTemporaryTableAsync(
-                Statement,
+                ddlStatement ?? Statement,
                 fullTableName,
                 $"CREATE TABLE IF NOT EXISTS {fullTableName} (id INT, {columnName} {geoType}(4326));",
                 OutputHelper);

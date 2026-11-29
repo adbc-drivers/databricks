@@ -311,6 +311,25 @@ namespace AdbcDrivers.Databricks.Tests
             return parameters;
         }
 
+        /// <summary>
+        /// Opens a connection to the <c>ddl_uri</c> warehouse for test setup/teardown DDL, or
+        /// returns null when it isn't configured and the test connection should run the DDL.
+        /// </summary>
+        public AdbcConnection? OpenDdlConnection(DatabricksTestConfiguration testConfiguration)
+        {
+            if (string.IsNullOrEmpty(testConfiguration.DdlUri))
+            {
+                return null;
+            }
+
+            Dictionary<string, string> parameters = GetDriverParameters(testConfiguration);
+            parameters.Remove(SparkParameters.HostName);
+            parameters.Remove(SparkParameters.Port);
+            parameters.Remove(SparkParameters.Path);
+            parameters[AdbcOptions.Uri] = testConfiguration.DdlUri;
+            return CreateNewDriver().Open(parameters).Connect(new Dictionary<string, string>());
+        }
+
         public override string VendorVersion => ((DatabricksConnection)Connection).VendorVersion;
 
         public override bool SupportsDelete => true;

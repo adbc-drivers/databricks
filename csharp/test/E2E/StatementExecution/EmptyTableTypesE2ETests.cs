@@ -124,7 +124,8 @@ namespace AdbcDrivers.Databricks.Tests.E2E.StatementExecution
             string fqView = $"{DelimitIdentifier(catalog)}.{DelimitIdentifier(schema)}.{DelimitIdentifier(viewName)}";
 
             using AdbcConnection connection = NewConnectionForProtocol(protocol);
-            using AdbcStatement setup = connection.CreateStatement();
+            using AdbcConnection? ddlConnection = TestEnvironment.OpenDdlConnection(TestConfiguration);
+            using AdbcStatement setup = (ddlConnection ?? connection).CreateStatement();
 
             try
             {
@@ -185,7 +186,8 @@ namespace AdbcDrivers.Databricks.Tests.E2E.StatementExecution
             string fqView = $"{DelimitIdentifier(catalog)}.{DelimitIdentifier(schema)}.{DelimitIdentifier(viewName)}";
 
             using AdbcConnection connection = NewConnectionForProtocol(protocol);
-            using AdbcStatement setup = connection.CreateStatement();
+            using AdbcConnection? ddlConnection = TestEnvironment.OpenDdlConnection(TestConfiguration);
+            using AdbcStatement setup = (ddlConnection ?? connection).CreateStatement();
 
             try
             {

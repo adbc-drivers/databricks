@@ -78,5 +78,12 @@ namespace AdbcDrivers.Databricks.Tests
 
         [JsonPropertyName("protocol"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
         public string Protocol { get; set; } = string.Empty;
+
+        /// <summary>
+        /// Optional URI of a warehouse that accepts DDL, for test setup when the test
+        /// warehouse rejects it (Reyden / Lakehouse//RT). Unset means the test connection runs it.
+        /// </summary>
+        [JsonPropertyName("ddl_uri"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public string DdlUri { get; set; } = string.Empty;
     }
 }
