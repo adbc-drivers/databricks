@@ -70,7 +70,7 @@ type databaseImpl struct {
 	// Query options
 	queryTimeout        time.Duration
 	maxRows             int
-	queryRetryCount     int
+	queryRetryCount     *int // nil keeps databricks-sql-go's default
 	downloadThreadCount int
 
 	// TLS/SSL options
@@ -145,8 +145,8 @@ func (d *databaseImpl) resolveConnectionOptions() ([]dbsql.ConnOption, error) {
 	if d.maxRows > 0 {
 		opts = append(opts, dbsql.WithMaxRows(int(d.maxRows)))
 	}
-	if d.queryRetryCount >= 0 {
-		opts = append(opts, dbsql.WithRetries(d.queryRetryCount, DEFAULT_RETRY_WAIT_MIN, DEFAULT_RETRY_WAIT_MAX))
+	if d.queryRetryCount != nil && *d.queryRetryCount >= 0 {
+		opts = append(opts, dbsql.WithRetries(*d.queryRetryCount, DEFAULT_RETRY_WAIT_MIN, DEFAULT_RETRY_WAIT_MAX))
 	}
 	if d.downloadThreadCount > 0 {
 		opts = append(opts, dbsql.WithMaxDownloadThreads(d.downloadThreadCount))
@@ -344,8 +344,8 @@ func (d *databaseImpl) GetOption(ctx context.Context, key string) (string, error
 		}
 		return "", nil
 	case OptionQueryRetryCount:
-		if d.queryRetryCount > 0 {
-			return strconv.Itoa(d.queryRetryCount), nil
+		if d.queryRetryCount != nil && *d.queryRetryCount > 0 {
+			return strconv.Itoa(*d.queryRetryCount), nil
 		}
 		return "", nil
 	case OptionDownloadThreadCount:
@@ -489,7 +489,7 @@ func (d *databaseImpl) SetOption(ctx context.Context, key, value string) error {
 					Msg:  fmt.Sprintf("invalid query retry count: %v", err),
 				}
 			}
-			d.queryRetryCount = retryCount
+			d.queryRetryCount = &retryCount
 		}
 	case OptionDownloadThreadCount:
 		if value != "" {
