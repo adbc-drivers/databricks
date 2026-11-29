@@ -78,6 +78,10 @@ const (
 	OptionOAuthScopes       = "databricks.oauth.scopes"
 	OptionOAuthRefreshToken = "databricks.oauth.refresh_token"
 
+	// Session parameters sent when the session opens, e.g.
+	// "databricks.session_param.ansi_mode".
+	OptionSessionParamPrefix = "databricks.session_param."
+
 	// Query tags attached to executed statements, e.g. "databricks.query.query_tag.team".
 	// Settable on the database (defaults), the connection and a statement; each level
 	// overrides the one before it per tag.

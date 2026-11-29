@@ -90,6 +90,9 @@ type databaseImpl struct {
 	// Default query tags, keyed by tag name
 	queryTags map[string]string
 
+	// Session parameters, keyed by parameter name
+	sessionParams map[string]string
+
 	// Azure service principal options
 	azureClientID     string
 	azureClientSecret string
@@ -162,11 +165,31 @@ func (d *databaseImpl) resolveConnectionOptions() ([]dbsql.ConnOption, error) {
 		opts = append(opts, dbsql.WithTransport(transport))
 	}
 
+	// Before the query tags: WithSessionParams replaces the session parameters
+	// and WithQueryTags then adds QUERY_TAGS to them.
+	if params := d.resolveSessionParams(); len(params) > 0 {
+		opts = append(opts, dbsql.WithSessionParams(params))
+	}
+
 	if len(d.queryTags) > 0 {
 		opts = append(opts, dbsql.WithQueryTags(d.queryTags))
 	}
 
 	return opts, nil
+}
+
+// resolveSessionParams returns a copy of the session parameters to send, as
+// databricks-sql-go adds QUERY_TAGS to the map it is given. When query tags are
+// set they are sent as QUERY_TAGS, so a QUERY_TAGS session parameter in any
+// letter case is left out: Databricks reads parameter names case-insensitively.
+func (d *databaseImpl) resolveSessionParams() map[string]string {
+	params := maps.Clone(d.sessionParams)
+	if len(d.queryTags) > 0 {
+		maps.DeleteFunc(params, func(name, _ string) bool {
+			return strings.EqualFold(name, "QUERY_TAGS")
+		})
+	}
+	return params
 }
 
 // customTransport returns the HTTP transport for the TLS settings (a custom
@@ -384,6 +407,12 @@ func (d *databaseImpl) GetOption(ctx context.Context, key string) (string, error
 	case OptionOIDCTokenFilepath:
 		return d.oidcTokenFilepath, nil
 	default:
+		if name, ok := strings.CutPrefix(key, OptionSessionParamPrefix); ok {
+			if v, ok := d.sessionParams[name]; ok {
+				return v, nil
+			}
+			return "", d.ErrorHelper.Errorf(adbc.StatusNotFound, "session parameter not set: %s", name)
+		}
 		if name, ok := queryTagName(key); ok {
 			if v, ok := d.queryTags[name]; ok {
 				return v, nil
@@ -582,6 +611,16 @@ func (d *databaseImpl) SetOption(ctx context.Context, key, value string) error {
 	case OptionOIDCTokenFilepath:
 		d.oidcTokenFilepath = value
 	default:
+		if name, ok := strings.CutPrefix(key, OptionSessionParamPrefix); ok {
+			if strings.TrimSpace(name) == "" {
+				return d.ErrorHelper.Errorf(adbc.StatusInvalidArgument, "session parameter name is required, e.g. '%sansi_mode'", OptionSessionParamPrefix)
+			}
+			if d.sessionParams == nil {
+				d.sessionParams = make(map[string]string)
+			}
+			d.sessionParams[name] = value
+			return nil
+		}
 		if name, ok := queryTagName(key); ok {
 			return d.setQueryTag(name, value)
 		}
