@@ -323,9 +323,11 @@ namespace AdbcDrivers.Databricks.Tests
             }
 
             // ddl_uri is the only endpoint, handled like the test connection's uri. The other
-            // endpoint keys are blanked rather than removed: passed-in keys win over a
-            // DATABRICKS_CONFIG_FILE endpoint, and the driver treats blank as unset.
+            // endpoint keys are blanked rather than removed so they still win over a
+            // DATABRICKS_CONFIG_FILE endpoint (passed-in precedence is pinned); the driver
+            // treats blank as unset.
             Dictionary<string, string> parameters = GetDriverParameters(testConfiguration);
+            parameters[DatabricksParameters.DriverConfigTakePrecedence] = "false";
             parameters[AdbcOptions.Uri] = testConfiguration.DdlUri;
             parameters[SparkParameters.HostName] = string.Empty;
             parameters[SparkParameters.Port] = string.Empty;
