@@ -99,3 +99,28 @@ func TestQueryRetryCountUnsetKeepsSDKDefault(t *testing.T) {
 
 	require.Len(t, explicit, len(unset)+1)
 }
+
+func TestUserAgentOption(t *testing.T) {
+	ctx := context.Background()
+	newDB := func() *databaseImpl {
+		return &databaseImpl{
+			serverHostname: "example.cloud.databricks.com",
+			httpPath:       "/sql/1.0/warehouses/abc",
+			accessToken:    "token",
+		}
+	}
+
+	without, err := newDB().resolveConnectionOptions()
+	require.NoError(t, err)
+
+	db := newDB()
+	require.NoError(t, db.SetOption(ctx, OptionUserAgent, "dbt"))
+	got, err := db.GetOption(ctx, OptionUserAgent)
+	require.NoError(t, err)
+	require.Equal(t, "dbt", got)
+
+	// One extra option: the User-Agent entry.
+	with, err := db.resolveConnectionOptions()
+	require.NoError(t, err)
+	require.Len(t, with, len(without)+1)
+}
