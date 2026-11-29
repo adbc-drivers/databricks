@@ -168,7 +168,7 @@ jobs:
           cat > ~/.databricks/connection.json << EOF
           {
             "uri": "https://${{ env.DATABRICKS_SERVER_HOSTNAME }}${{ env.DATABRICKS_HTTP_PATH }}",
-            "ddl_uri": "https://${{ env.DATABRICKS_SERVER_HOSTNAME }}${{ env.DATABRICKS_DDL_HTTP_PATH }}",
+            "ddl_uri": "https://${DATABRICKS_SERVER_HOSTNAME}${DATABRICKS_DDL_HTTP_PATH}",
             "auth_type": "oauth",
             "grant_type": "client_credentials",
             "client_id": "${{ env.DATABRICKS_TEST_CLIENT_ID }}",

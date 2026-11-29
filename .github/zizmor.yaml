@@ -121,10 +121,10 @@ rules:
       - reyden-rest-nightly.yml:90
       - reyden-rest-nightly.yml:106
       - reyden-rest-nightly.yml:170
-      - reyden-rest-nightly.yml:173
       - reyden-rest-nightly.yml:174
-      - reyden-rest-nightly.yml:176
-      - reyden-rest-nightly.yml:239
+      - reyden-rest-nightly.yml:175
+      - reyden-rest-nightly.yml:177
+      - reyden-rest-nightly.yml:240
       - rust_release.yaml:187
       - rust_release.yaml:361
       - rust_test.yaml:235
