@@ -155,7 +155,7 @@ func TestIPCReaderAdapter(t *testing.T) {
 
 	// Test the IPC reader adapter
 	ctx := context.Background()
-	reader, err := newIPCReaderAdapter(ctx, mockRows, driverbase.ErrorHelper{})
+	reader, err := newIPCReaderAdapter(ctx, mockRows, driverbase.ErrorHelper{}, "")
 	require.NoError(t, err)
 	defer reader.Release()
 
@@ -252,7 +252,7 @@ func TestIPCReaderAdapterMultipleStreams(t *testing.T) {
 
 	// Test the adapter
 	ctx := context.Background()
-	reader, err := newIPCReaderAdapter(ctx, mockRows, driverbase.ErrorHelper{})
+	reader, err := newIPCReaderAdapter(ctx, mockRows, driverbase.ErrorHelper{}, "")
 	require.NoError(t, err)
 	defer reader.Release()
 
@@ -296,13 +296,13 @@ func TestIPCReaderAdapterInspectsFetchErrors(t *testing.T) {
 
 	t.Run("first batch", func(t *testing.T) {
 		rows := &mockRows{iterator: &mockIPCStreamIterator{err: context.Canceled}}
-		_, err := newIPCReaderAdapter(context.Background(), rows, errorHelper)
+		_, err := newIPCReaderAdapter(context.Background(), rows, errorHelper, "")
 		assert.Equal(t, adbc.StatusCancelled, status(err))
 	})
 
 	t.Run("later batch", func(t *testing.T) {
 		iterator := &mockIPCStreamIterator{streams: [][]byte{stream.Bytes()}, err: context.DeadlineExceeded}
-		reader, err := newIPCReaderAdapter(context.Background(), &mockRows{iterator: iterator}, errorHelper)
+		reader, err := newIPCReaderAdapter(context.Background(), &mockRows{iterator: iterator}, errorHelper, "")
 		require.NoError(t, err)
 		defer reader.Release()
 		for reader.Next() {
@@ -332,7 +332,7 @@ func TestIPCReaderAdapterStreamErrors(t *testing.T) {
 	}
 	read := func(streams ...[]byte) ([]int32, error) {
 		iterator := &mockIPCStreamIterator{streams: streams}
-		reader, err := newIPCReaderAdapter(context.Background(), &mockRows{iterator: iterator}, driverbase.ErrorHelper{})
+		reader, err := newIPCReaderAdapter(context.Background(), &mockRows{iterator: iterator}, driverbase.ErrorHelper{}, "")
 		require.NoError(t, err)
 		defer reader.Release()
 		var values []int32
