@@ -15,6 +15,7 @@
 package databricks
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -81,4 +82,14 @@ func TestInspectErrorWrapperWithoutSQLState(t *testing.T) {
 	got := DatabricksErrorInspector{}.InspectError(wrapped, adbc.StatusInternal)
 	require.Equal(t, adbc.StatusNotFound, got.Code)
 	require.Equal(t, [5]byte{'4', '2', 'P', '0', '1'}, got.SqlState)
+}
+
+// databricks-sql-go returns an execution error without a SQLSTATE whose cause is
+// the context error.
+func TestInspectErrorContextDone(t *testing.T) {
+	got := DatabricksErrorInspector{}.InspectError(testExecutionError{cause: context.Canceled}, adbc.StatusInternal)
+	require.Equal(t, adbc.StatusCancelled, got.Code)
+
+	got = DatabricksErrorInspector{}.InspectError(fmt.Errorf("poll: %w", context.DeadlineExceeded), adbc.StatusInternal)
+	require.Equal(t, adbc.StatusTimeout, got.Code)
 }
