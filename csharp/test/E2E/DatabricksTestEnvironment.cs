@@ -322,11 +322,18 @@ namespace AdbcDrivers.Databricks.Tests
                 return null;
             }
 
+            // Pass the endpoint as explicit host/path rather than uri: passed-in values win over
+            // a DATABRICKS_CONFIG_FILE endpoint, and Thrift rejects uri together with host.
+            var ddlUri = new Uri(testConfiguration.DdlUri);
             Dictionary<string, string> parameters = GetDriverParameters(testConfiguration);
-            parameters.Remove(SparkParameters.HostName);
+            parameters.Remove(AdbcOptions.Uri);
             parameters.Remove(SparkParameters.Port);
-            parameters.Remove(SparkParameters.Path);
-            parameters[AdbcOptions.Uri] = testConfiguration.DdlUri;
+            parameters[SparkParameters.HostName] = ddlUri.Host;
+            parameters[SparkParameters.Path] = ddlUri.PathAndQuery;
+            if (!ddlUri.IsDefaultPort)
+            {
+                parameters[SparkParameters.Port] = ddlUri.Port.ToString();
+            }
             return CreateNewDriver().Open(parameters).Connect(new Dictionary<string, string>());
         }
 
