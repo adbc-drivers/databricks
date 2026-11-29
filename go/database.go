@@ -32,6 +32,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"crypto/tls"
@@ -54,9 +55,19 @@ const (
 type databaseImpl struct {
 	driverbase.DatabaseImplBase
 
+	// mu guards the connection pool and the options. It is not held while the
+	// pool starts, because a login may take a while.
+	mu sync.Mutex
+
 	// Connection Pool
 	db           *sql.DB
 	needsRefresh bool // Whether we need to re-initialize
+	// starting is closed when the pool start-up in progress ends, and is nil
+	// when there is none.
+	starting chan struct{}
+	// closes counts Close calls, so that a start-up that a Close overtook
+	// discards its pool.
+	closes int
 
 	// Connection parameters
 	uri            string
@@ -250,7 +261,7 @@ func (d *databaseImpl) resolveConnectionDSN() (string, error) {
 	return parsed.String(), nil
 }
 
-func (d *databaseImpl) initializeConnectionPool(ctx context.Context) (*sql.DB, error) {
+func (d *databaseImpl) initializeConnectionPool() (*sql.DB, error) {
 	var db *sql.DB
 
 	// Use URI if provided
@@ -277,45 +288,97 @@ func (d *databaseImpl) initializeConnectionPool(ctx context.Context) (*sql.DB, e
 		db = sql.OpenDB(connector)
 	}
 
-	// Test the connection
-	if err := db.PingContext(ctx); err != nil {
-		err = errors.Join(err, db.Close())
-		return nil, adbc.Error{
-			Code: adbc.StatusInternal,
-			Msg:  fmt.Sprintf("failed to ping database: %v", err),
+	return db, nil
+}
+
+// pingPool tests a new connection pool; this is where the login happens.
+func pingPool(ctx context.Context, db *sql.DB) error {
+	return db.PingContext(ctx)
+}
+
+// getOrCreatePool returns the connection pool, starting one when there is none
+// or an option changed since it started. Concurrent callers share one start-up:
+// the others wait for it, or give up when their context ends.
+func (d *databaseImpl) getOrCreatePool(ctx context.Context, ping func(context.Context, *sql.DB) error) (*sql.DB, error) {
+	d.mu.Lock()
+	for d.db == nil || d.needsRefresh {
+		starting := d.starting
+		if starting == nil {
+			return d.startPool(ctx, ping)
+		}
+		d.mu.Unlock()
+		select {
+		case <-starting:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		d.mu.Lock()
+	}
+	db := d.db
+	d.mu.Unlock()
+	return db, nil
+}
+
+// startPool is called with d.mu held, and unlocks it while the pool is tested.
+func (d *databaseImpl) startPool(ctx context.Context, ping func(context.Context, *sql.DB) error) (*sql.DB, error) {
+	done := make(chan struct{})
+	d.starting = done
+	closes := d.closes
+	// An option set from now on makes the next caller start another pool.
+	d.needsRefresh = false
+	db, err := d.initializeConnectionPool()
+	d.mu.Unlock()
+
+	if err == nil {
+		if pingErr := ping(ctx, db); pingErr != nil {
+			db, err = nil, adbc.Error{
+				Code: adbc.StatusInternal,
+				Msg:  fmt.Sprintf("failed to ping database: %v", errors.Join(pingErr, db.Close())),
+			}
 		}
 	}
 
+	d.mu.Lock()
+	d.starting = nil
+	close(done)
+	if err != nil {
+		d.needsRefresh = true
+		d.mu.Unlock()
+		return nil, err
+	}
+	if d.closes != closes {
+		d.mu.Unlock()
+		return nil, errors.Join(adbc.Error{
+			Code: adbc.StatusInvalidState,
+			Msg:  "[db] the database was closed while the connection pool was starting",
+		}, db.Close())
+	}
+	old := d.db
+	d.db = db
+	d.mu.Unlock()
+
+	// Closing a pool waits for its queries in progress, so it is done unlocked.
+	if old != nil {
+		if err := old.Close(); err != nil {
+			return nil, err
+		}
+	}
 	return db, nil
 }
 
 func (d *databaseImpl) Open(ctx context.Context) (adbc.ConnectionWithContext, error) {
-	// Re-initialize the connection pool and settings if anything
-	// has changed, or we have not initialized yet
-	if d.needsRefresh || d.db == nil {
-		db, err := d.initializeConnectionPool(ctx)
-
-		if err != nil {
-			return nil, err
-		}
-
-		// Close the existing connection pool
-		if d.db != nil {
-			err = d.db.Close()
-			if err != nil {
-				return nil, err
-			}
-		}
-
-		d.db = db
+	db, err := d.getOrCreatePool(ctx, pingPool)
+	if err != nil {
+		return nil, err
 	}
 
-	c, err := d.db.Conn(ctx)
+	c, err := db.Conn(ctx)
 
 	if err != nil {
 		return nil, err
 	}
 
+	d.mu.Lock()
 	conn := &connectionImpl{
 		ConnectionImplBase: driverbase.NewConnectionImplBase(&d.DatabaseImplBase),
 		catalog:            d.catalog,
@@ -323,6 +386,7 @@ func (d *databaseImpl) Open(ctx context.Context) (adbc.ConnectionWithContext, er
 		queryTags:          maps.Clone(d.queryTags),
 		conn:               c,
 	}
+	d.mu.Unlock()
 
 	return driverbase.NewConnectionBuilder(conn).
 		WithAutocommitSetter(conn).
@@ -334,17 +398,21 @@ func (d *databaseImpl) Open(ctx context.Context) (adbc.ConnectionWithContext, er
 }
 
 func (d *databaseImpl) Close(ctx context.Context) error {
-	defer func() {
-		d.needsRefresh = true
-		d.db = nil
-	}()
-	if d.db != nil {
-		return d.db.Close()
+	d.mu.Lock()
+	d.closes++
+	db := d.db
+	d.needsRefresh = true
+	d.db = nil
+	d.mu.Unlock()
+	if db != nil {
+		return db.Close()
 	}
 	return nil
 }
 
 func (d *databaseImpl) GetOption(ctx context.Context, key string) (string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	switch key {
 	case adbc.OptionKeyURI:
 		return d.uri, nil
@@ -424,9 +492,6 @@ func (d *databaseImpl) GetOption(ctx context.Context, key string) (string, error
 }
 
 func (d *databaseImpl) SetOptions(ctx context.Context, options map[string]string) error {
-	// We need to re-initialize the db/connection pool if options change
-	d.needsRefresh = true
-
 	hasURI := false
 	hasOtherOptions := false
 
@@ -455,6 +520,8 @@ func (d *databaseImpl) SetOptions(ctx context.Context, options map[string]string
 }
 
 func (d *databaseImpl) SetOption(ctx context.Context, key, value string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	// We need to re-initialize the db/connection pool if options change
 	d.needsRefresh = true
 	switch key {

@@ -16,9 +16,13 @@ package databricks
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/apache/arrow-adbc/go/adbc"
 	dbsql "github.com/databricks/databricks-sql-go"
@@ -202,4 +206,97 @@ func connectorSessionParams(c driver.Connector) map[string]string {
 		out[it.Key().String()] = it.Value().String()
 	}
 	return out
+}
+
+// newPoolTestDatabase sets the options for a pool that can be created without
+// a workspace; the tests replace the ping, which is where the login happens.
+func newPoolTestDatabase(t *testing.T) *databaseImpl {
+	db := &databaseImpl{}
+	require.NoError(t, db.SetOptions(context.Background(), map[string]string{
+		OptionServerHostname: "example.cloud.databricks.com",
+		OptionHTTPPath:       "/sql/1.0/warehouses/abc",
+		OptionAccessToken:    "token",
+	}))
+	return db
+}
+
+// Concurrent callers share one start-up, and the pool is reused until an
+// option changes.
+func TestGetOrCreatePoolStartsOnce(t *testing.T) {
+	ctx := context.Background()
+	db := newPoolTestDatabase(t)
+	t.Cleanup(func() { _ = db.Close(ctx) })
+
+	var pings atomic.Int32
+	release := make(chan struct{})
+	ping := func(context.Context, *sql.DB) error {
+		pings.Add(1)
+		<-release
+		return nil
+	}
+
+	const callers = 5
+	pools := make([]*sql.DB, callers)
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+	for i := range callers {
+		wg.Go(func() { pools[i], errs[i] = db.getOrCreatePool(ctx, ping) })
+	}
+	// Let the callers reach the start-up before it ends.
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	for i := range callers {
+		require.NoError(t, errs[i])
+		require.Same(t, pools[0], pools[i])
+	}
+	require.EqualValues(t, 1, pings.Load())
+
+	again, err := db.getOrCreatePool(ctx, ping)
+	require.NoError(t, err)
+	require.Same(t, pools[0], again)
+	require.EqualValues(t, 1, pings.Load())
+
+	require.NoError(t, db.SetOption(ctx, OptionCatalog, "main"))
+	next, err := db.getOrCreatePool(ctx, ping)
+	require.NoError(t, err)
+	require.NotSame(t, pools[0], next)
+	require.EqualValues(t, 2, pings.Load())
+}
+
+// A start-up in progress does not block the options, a caller waiting for it
+// gives up when its context ends, and a Close during it discards the new pool.
+func TestGetOrCreatePoolWhileStarting(t *testing.T) {
+	ctx := context.Background()
+	db := newPoolTestDatabase(t)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	ping := func(context.Context, *sql.DB) error {
+		close(started)
+		<-release
+		return nil
+	}
+	first := make(chan error, 1)
+	go func() {
+		_, err := db.getOrCreatePool(ctx, ping)
+		first <- err
+	}()
+	<-started
+
+	require.NoError(t, db.SetOption(ctx, OptionCatalog, "main"))
+	got, err := db.GetOption(ctx, OptionCatalog)
+	require.NoError(t, err)
+	require.Equal(t, "main", got)
+
+	waitCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	_, err = db.getOrCreatePool(waitCtx, ping)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	require.NoError(t, db.Close(ctx))
+	close(release)
+	requireADBCStatus(t, <-first, adbc.StatusInvalidState)
+	require.Nil(t, db.db)
 }
