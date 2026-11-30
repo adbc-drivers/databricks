@@ -41,7 +41,7 @@ import (
 
 // MetadataKeyDatabricksQueryID is the result schema metadata key holding the ID
 // Databricks assigned to the query, as listed in system.query.history.
-const MetadataKeyDatabricksQueryID = "DATABRICKS_QUERY_ID"
+const MetadataKeyDatabricksQueryID = "DATABRICKS:query_id"
 
 // ipcReaderAdapter uses the new IPC stream interface for Arrow access
 type ipcReaderAdapter struct {
