@@ -31,6 +31,7 @@ import (
 	"io"
 	"sync/atomic"
 
+	"github.com/adbc-drivers/driverbase-go/driverbase"
 	"github.com/apache/arrow-adbc/go/adbc"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -48,10 +49,11 @@ type ipcReaderAdapter struct {
 	closed        bool
 	refCount      int64
 	err           error
+	errorHelper   driverbase.ErrorHelper
 }
 
 // newIPCReaderAdapter creates a RecordReader using direct IPC stream access
-func newIPCReaderAdapter(ctx context.Context, rows driver.Rows) (array.RecordReader, error) {
+func newIPCReaderAdapter(ctx context.Context, rows driver.Rows, errorHelper driverbase.ErrorHelper) (array.RecordReader, error) {
 	ipcRows, ok := rows.(dbsqlrows.Rows)
 	if !ok {
 		return nil, adbc.Error{
@@ -63,16 +65,14 @@ func newIPCReaderAdapter(ctx context.Context, rows driver.Rows) (array.RecordRea
 	// Get IPC stream iterator
 	ipcIterator, err := ipcRows.GetArrowIPCStreams(ctx)
 	if err != nil {
-		return nil, adbc.Error{
-			Code: adbc.StatusInternal,
-			Msg:  fmt.Sprintf("failed to get IPC streams: %v", err),
-		}
+		return nil, errorHelper.WrapInternal(err, "failed to get IPC streams")
 	}
 
 	adapter := &ipcReaderAdapter{
 		rows:        rows,
 		refCount:    1,
 		ipcIterator: ipcIterator,
+		errorHelper: errorHelper,
 	}
 
 	// Load the first IPC stream to get the schema.
@@ -82,10 +82,7 @@ func newIPCReaderAdapter(ctx context.Context, rows driver.Rows) (array.RecordRea
 	// first reader, we ensure the schema is available.
 	err = adapter.loadNextReader()
 	if err != nil && err != io.EOF {
-		return nil, adbc.Error{
-			Code: adbc.StatusInternal,
-			Msg:  fmt.Sprintf("failed to initialize IPC reader: %v", err),
-		}
+		return nil, errorHelper.WrapInternal(err, "failed to initialize IPC reader")
 	}
 
 	// Get schema from the first reader, or fall back to SchemaBytes() if
@@ -188,7 +185,7 @@ func (r *ipcReaderAdapter) Next() bool {
 	if err == io.EOF {
 		return false
 	} else if err != nil {
-		r.err = err
+		r.err = r.errorHelper.WrapInternal(err, "failed to fetch the next batch")
 		return false
 	}
 
