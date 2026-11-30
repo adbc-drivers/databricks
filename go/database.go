@@ -498,8 +498,9 @@ func (d *databaseImpl) SetOptions(ctx context.Context, options map[string]string
 }
 
 func (d *databaseImpl) SetOption(ctx context.Context, key, value string) error {
-	// We need to re-initialize the db/connection pool if options change
-	d.pool.stale.Store(true)
+	// Mark the pool stale after the option is written, so that an Open running
+	// meanwhile cannot start a pool with the old value and clear the flag.
+	defer d.pool.stale.Store(true)
 	switch key {
 	case adbc.OptionKeyURI:
 		// Strip the databricks:// scheme since databricks-sql-go expects raw DSN format
