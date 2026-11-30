@@ -165,7 +165,7 @@ Examples:
 `databricks.user_agent`
 : **Default:** (empty)
 
-  A client name, such as `dbt`, added to the `User-Agent` of the driver's requests so that Databricks can attribute the traffic. With a `uri`, use its `userAgentEntry` parameter instead.
+  A client name added to the `User-Agent` of the driver's requests. Can also be supplied in a URI as the `userAgentEntry` query parameter.
 
 ### Query Options
 

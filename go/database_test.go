@@ -16,9 +16,11 @@ package databricks
 
 import (
 	"context"
+	"reflect"
 	"testing"
 
 	"github.com/apache/arrow-adbc/go/adbc"
+	dbsql "github.com/databricks/databricks-sql-go"
 	"github.com/stretchr/testify/require"
 )
 
@@ -112,6 +114,7 @@ func TestUserAgentOption(t *testing.T) {
 
 	without, err := newDB().resolveConnectionOptions()
 	require.NoError(t, err)
+	require.False(t, hasConnOption(without, dbsql.WithUserAgentEntry("")))
 
 	db := newDB()
 	require.NoError(t, db.SetOption(ctx, OptionUserAgent, "dbt"))
@@ -119,8 +122,20 @@ func TestUserAgentOption(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "dbt", got)
 
-	// One extra option: the User-Agent entry.
 	with, err := db.resolveConnectionOptions()
 	require.NoError(t, err)
-	require.Len(t, with, len(without)+1)
+	require.True(t, hasConnOption(with, dbsql.WithUserAgentEntry("")))
+}
+
+// hasConnOption reports whether opts holds an option built by the same
+// databricks-sql-go constructor as want: options from one constructor share
+// its code pointer, whatever value they carry.
+func hasConnOption(opts []dbsql.ConnOption, want dbsql.ConnOption) bool {
+	target := reflect.ValueOf(want).Pointer()
+	for _, opt := range opts {
+		if reflect.ValueOf(opt).Pointer() == target {
+			return true
+		}
+	}
+	return false
 }
