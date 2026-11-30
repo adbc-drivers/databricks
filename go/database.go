@@ -33,6 +33,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"crypto/tls"
@@ -55,19 +56,8 @@ const (
 type databaseImpl struct {
 	driverbase.DatabaseImplBase
 
-	// mu guards the connection pool and the options. It is not held while the
-	// pool starts, because a login may take a while.
-	mu sync.Mutex
-
-	// Connection Pool
-	db           *sql.DB
-	needsRefresh bool // Whether we need to re-initialize
-	// starting is closed when the pool start-up in progress ends, and is nil
-	// when there is none.
-	starting chan struct{}
-	// closes counts Close calls, so that a start-up that a Close overtook
-	// discards its pool.
-	closes int
+	// The connection pool shared by the connections opened from this database
+	pool connPool
 
 	// Connection parameters
 	uri            string
@@ -291,71 +281,62 @@ func (d *databaseImpl) initializeConnectionPool() (*sql.DB, error) {
 	return db, nil
 }
 
-// pingPool tests a new connection pool; this is where the login happens.
-func pingPool(ctx context.Context, db *sql.DB) error {
-	return db.PingContext(ctx)
+// connPool holds a connection pool. Its lock is held while a pool starts, so
+// concurrent callers share one start-up. The lock is a channel rather than a
+// mutex, so that a caller waiting behind a slow login (a browser sign-in can
+// take minutes) gives up when its context ends.
+type connPool struct {
+	once  sync.Once
+	sem   chan struct{}
+	db    *sql.DB
+	stale atomic.Bool // an option changed since db started
 }
+
+func (p *connPool) lock(ctx context.Context) error {
+	p.once.Do(func() { p.sem = make(chan struct{}, 1) })
+	select {
+	case p.sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (p *connPool) unlock() { <-p.sem }
 
 // getOrCreatePool returns the connection pool, starting one when there is none
-// or an option changed since it started. Concurrent callers share one start-up:
-// the others wait for it, or give up when their context ends.
-func (d *databaseImpl) getOrCreatePool(ctx context.Context, ping func(context.Context, *sql.DB) error) (*sql.DB, error) {
-	d.mu.Lock()
-	for d.db == nil || d.needsRefresh {
-		starting := d.starting
-		if starting == nil {
-			return d.startPool(ctx, ping)
-		}
-		d.mu.Unlock()
-		select {
-		case <-starting:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-		d.mu.Lock()
+// or an option changed since it started. ping tests a new pool; this is where
+// the login happens.
+func (d *databaseImpl) getOrCreatePool(ctx context.Context, ping func(*sql.DB, context.Context) error) (*sql.DB, error) {
+	p := &d.pool
+	if err := p.lock(ctx); err != nil {
+		return nil, err
 	}
-	db := d.db
-	d.mu.Unlock()
-	return db, nil
-}
+	if p.db != nil && !p.stale.Load() {
+		db := p.db
+		p.unlock()
+		return db, nil
+	}
 
-// startPool is called with d.mu held, and unlocks it while the pool is tested.
-func (d *databaseImpl) startPool(ctx context.Context, ping func(context.Context, *sql.DB) error) (*sql.DB, error) {
-	done := make(chan struct{})
-	d.starting = done
-	closes := d.closes
 	// An option set from now on makes the next caller start another pool.
-	d.needsRefresh = false
+	p.stale.Store(false)
 	db, err := d.initializeConnectionPool()
-	d.mu.Unlock()
-
 	if err == nil {
-		if pingErr := ping(ctx, db); pingErr != nil {
+		if pingErr := ping(db, ctx); pingErr != nil {
 			db, err = nil, adbc.Error{
 				Code: adbc.StatusInternal,
 				Msg:  fmt.Sprintf("failed to ping database: %v", errors.Join(pingErr, db.Close())),
 			}
 		}
 	}
-
-	d.mu.Lock()
-	d.starting = nil
-	close(done)
 	if err != nil {
-		d.needsRefresh = true
-		d.mu.Unlock()
+		p.stale.Store(true)
+		p.unlock()
 		return nil, err
 	}
-	if d.closes != closes {
-		d.mu.Unlock()
-		return nil, errors.Join(adbc.Error{
-			Code: adbc.StatusInvalidState,
-			Msg:  "[db] the database was closed while the connection pool was starting",
-		}, db.Close())
-	}
-	old := d.db
-	d.db = db
-	d.mu.Unlock()
+	old := p.db
+	p.db = db
+	p.unlock()
 
 	// Closing a pool waits for its queries in progress, so it is done unlocked.
 	if old != nil {
@@ -367,7 +348,7 @@ func (d *databaseImpl) startPool(ctx context.Context, ping func(context.Context,
 }
 
 func (d *databaseImpl) Open(ctx context.Context) (adbc.ConnectionWithContext, error) {
-	db, err := d.getOrCreatePool(ctx, pingPool)
+	db, err := d.getOrCreatePool(ctx, (*sql.DB).PingContext)
 	if err != nil {
 		return nil, err
 	}
@@ -378,7 +359,6 @@ func (d *databaseImpl) Open(ctx context.Context) (adbc.ConnectionWithContext, er
 		return nil, err
 	}
 
-	d.mu.Lock()
 	conn := &connectionImpl{
 		ConnectionImplBase: driverbase.NewConnectionImplBase(&d.DatabaseImplBase),
 		catalog:            d.catalog,
@@ -386,7 +366,6 @@ func (d *databaseImpl) Open(ctx context.Context) (adbc.ConnectionWithContext, er
 		queryTags:          maps.Clone(d.queryTags),
 		conn:               c,
 	}
-	d.mu.Unlock()
 
 	return driverbase.NewConnectionBuilder(conn).
 		WithAutocommitSetter(conn).
@@ -398,12 +377,13 @@ func (d *databaseImpl) Open(ctx context.Context) (adbc.ConnectionWithContext, er
 }
 
 func (d *databaseImpl) Close(ctx context.Context) error {
-	d.mu.Lock()
-	d.closes++
-	db := d.db
-	d.needsRefresh = true
-	d.db = nil
-	d.mu.Unlock()
+	p := &d.pool
+	if err := p.lock(ctx); err != nil {
+		return err
+	}
+	db := p.db
+	p.db = nil
+	p.unlock()
 	if db != nil {
 		return db.Close()
 	}
@@ -411,8 +391,6 @@ func (d *databaseImpl) Close(ctx context.Context) error {
 }
 
 func (d *databaseImpl) GetOption(ctx context.Context, key string) (string, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
 	switch key {
 	case adbc.OptionKeyURI:
 		return d.uri, nil
@@ -520,10 +498,8 @@ func (d *databaseImpl) SetOptions(ctx context.Context, options map[string]string
 }
 
 func (d *databaseImpl) SetOption(ctx context.Context, key, value string) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
 	// We need to re-initialize the db/connection pool if options change
-	d.needsRefresh = true
+	d.pool.stale.Store(true)
 	switch key {
 	case adbc.OptionKeyURI:
 		// Strip the databricks:// scheme since databricks-sql-go expects raw DSN format

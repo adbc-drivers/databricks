@@ -229,7 +229,7 @@ func TestGetOrCreatePoolStartsOnce(t *testing.T) {
 
 	var pings atomic.Int32
 	release := make(chan struct{})
-	ping := func(context.Context, *sql.DB) error {
+	ping := func(*sql.DB, context.Context) error {
 		pings.Add(1)
 		<-release
 		return nil
@@ -265,15 +265,16 @@ func TestGetOrCreatePoolStartsOnce(t *testing.T) {
 	require.EqualValues(t, 2, pings.Load())
 }
 
-// A start-up in progress does not block the options, a caller waiting for it
-// gives up when its context ends, and a Close during it discards the new pool.
+// A start-up in progress does not block the options. A caller waiting for it,
+// or a Close, gives up when its context ends, and a Close after it ends closes
+// the new pool.
 func TestGetOrCreatePoolWhileStarting(t *testing.T) {
 	ctx := context.Background()
 	db := newPoolTestDatabase(t)
 
 	started := make(chan struct{})
 	release := make(chan struct{})
-	ping := func(context.Context, *sql.DB) error {
+	ping := func(*sql.DB, context.Context) error {
 		close(started)
 		<-release
 		return nil
@@ -294,9 +295,10 @@ func TestGetOrCreatePoolWhileStarting(t *testing.T) {
 	defer cancel()
 	_, err = db.getOrCreatePool(waitCtx, ping)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorIs(t, db.Close(waitCtx), context.DeadlineExceeded)
 
-	require.NoError(t, db.Close(ctx))
 	close(release)
-	requireADBCStatus(t, <-first, adbc.StatusInvalidState)
-	require.Nil(t, db.db)
+	require.NoError(t, <-first)
+	require.NoError(t, db.Close(ctx))
+	require.Nil(t, db.pool.db)
 }
