@@ -278,7 +278,17 @@ func (d *databaseImpl) initializeConnectionPool() (*sql.DB, error) {
 		db = sql.OpenDB(connector)
 	}
 
-	return db, nil
+	return withoutIdleSessions(db), nil
+}
+
+// withoutIdleSessions makes the pool close a session when its connection
+// closes. A session keeps state such as USE CATALOG, and databricks-sql-go does
+// not reset it, so a reused session would carry one connection's namespace into
+// the next. The login is kept by the connector, so a new session does not sign
+// in again.
+func withoutIdleSessions(db *sql.DB) *sql.DB {
+	db.SetMaxIdleConns(0)
+	return db
 }
 
 // connPool holds a connection pool. Its lock is held while a pool starts, so
