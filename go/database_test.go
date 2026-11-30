@@ -85,10 +85,17 @@ func TestQueryRetryCountUnsetKeepsSDKDefault(t *testing.T) {
 	unset, err := newDB().resolveConnectionOptions()
 	require.NoError(t, err)
 
+	got, err := newDB().GetOption(context.Background(), OptionQueryRetryCount)
+	require.NoError(t, err)
+	require.Equal(t, "4", got)
+
 	db := newDB()
 	require.NoError(t, db.SetOption(context.Background(), OptionQueryRetryCount, "0"))
 	explicit, err := db.resolveConnectionOptions()
 	require.NoError(t, err)
+	got, err = db.GetOption(context.Background(), OptionQueryRetryCount)
+	require.NoError(t, err)
+	require.Equal(t, "0", got)
 
 	require.Len(t, explicit, len(unset)+1)
 }

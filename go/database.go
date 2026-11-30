@@ -46,6 +46,7 @@ import (
 
 const (
 	DEFAULT_PORT           = 443
+	DEFAULT_RETRY_COUNT    = 4 // databricks-sql-go's default
 	DEFAULT_RETRY_WAIT_MIN = 1 * time.Second
 	DEFAULT_RETRY_WAIT_MAX = 30 * time.Second
 )
@@ -344,10 +345,10 @@ func (d *databaseImpl) GetOption(ctx context.Context, key string) (string, error
 		}
 		return "", nil
 	case OptionQueryRetryCount:
-		if d.queryRetryCount != nil && *d.queryRetryCount > 0 {
+		if d.queryRetryCount != nil && *d.queryRetryCount >= 0 {
 			return strconv.Itoa(*d.queryRetryCount), nil
 		}
-		return "", nil
+		return strconv.Itoa(DEFAULT_RETRY_COUNT), nil
 	case OptionDownloadThreadCount:
 		if d.downloadThreadCount > 0 {
 			return strconv.Itoa(d.downloadThreadCount), nil
@@ -489,7 +490,7 @@ func (d *databaseImpl) SetOption(ctx context.Context, key, value string) error {
 					Msg:  fmt.Sprintf("invalid query retry count: %v", err),
 				}
 			}
-			d.queryRetryCount = &retryCount
+			d.queryRetryCount = new(retryCount)
 		}
 	case OptionDownloadThreadCount:
 		if value != "" {
