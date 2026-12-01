@@ -173,30 +173,30 @@ func (r *ipcReaderAdapter) Next() bool {
 		r.currentRecord = nil
 	}
 
-	// Try to get next record from current reader
-	if r.currentReader != nil && r.currentReader.Next() {
-		r.currentRecord = r.currentReader.RecordBatch()
-		r.currentRecord.Retain()
-		return true
-	}
+	for {
+		if r.currentReader != nil {
+			if r.currentReader.Next() {
+				r.currentRecord = r.currentReader.RecordBatch()
+				r.currentRecord.Retain()
+				return true
+			}
+			// A stream that ends early or is corrupt must not pass as the end
+			// of the results.
+			if err := r.currentReader.Err(); err != nil {
+				r.err = r.errorHelper.WrapInternal(err, "failed to read the next batch")
+				return false
+			}
+		}
 
-	// Need to load next IPC stream
-	err := r.loadNextReader()
-	if err == io.EOF {
-		return false
-	} else if err != nil {
-		r.err = r.errorHelper.WrapInternal(err, "failed to fetch the next batch")
-		return false
+		// The current stream is done (or empty), so move to the next one.
+		err := r.loadNextReader()
+		if err == io.EOF {
+			return false
+		} else if err != nil {
+			r.err = r.errorHelper.WrapInternal(err, "failed to fetch the next batch")
+			return false
+		}
 	}
-
-	// Try again with new reader
-	if r.currentReader != nil && r.currentReader.Next() {
-		r.currentRecord = r.currentReader.RecordBatch()
-		r.currentRecord.Retain()
-		return true
-	}
-
-	return false
 }
 
 func (r *ipcReaderAdapter) Record() arrow.RecordBatch {
