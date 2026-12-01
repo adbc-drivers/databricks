@@ -15,6 +15,7 @@
 package databricks
 
 import (
+	"context"
 	"testing"
 
 	"github.com/apache/arrow-adbc/go/adbc"
@@ -68,4 +69,33 @@ func TestResolveConnectionDSNRejectsInvalidURIs(t *testing.T) {
 			requireADBCStatus(t, err, adbc.StatusInvalidArgument)
 		})
 	}
+}
+
+// Without databricks.query.retry_count the driver adds no retry option, so
+// databricks-sql-go keeps its default retries; 0 turns them off.
+func TestQueryRetryCountUnsetKeepsSDKDefault(t *testing.T) {
+	newDB := func() *databaseImpl {
+		return &databaseImpl{
+			serverHostname: "example.cloud.databricks.com",
+			httpPath:       "/sql/1.0/warehouses/abc",
+			accessToken:    "token",
+		}
+	}
+
+	unset, err := newDB().resolveConnectionOptions()
+	require.NoError(t, err)
+
+	got, err := newDB().GetOption(context.Background(), OptionQueryRetryCount)
+	require.NoError(t, err)
+	require.Equal(t, "4", got)
+
+	db := newDB()
+	require.NoError(t, db.SetOption(context.Background(), OptionQueryRetryCount, "0"))
+	explicit, err := db.resolveConnectionOptions()
+	require.NoError(t, err)
+	got, err = db.GetOption(context.Background(), OptionQueryRetryCount)
+	require.NoError(t, err)
+	require.Equal(t, "0", got)
+
+	require.Len(t, explicit, len(unset)+1)
 }
