@@ -15,6 +15,7 @@
 package databricks
 
 import (
+	"context"
 	"errors"
 
 	"github.com/apache/arrow-adbc/go/adbc"
@@ -36,6 +37,12 @@ type DatabricksErrorInspector struct {
 // InspectError maps Databricks execution errors to ADBC errors and preserves SQLSTATE.
 func (d DatabricksErrorInspector) InspectError(err error, defaultStatus adbc.Status) adbc.Error {
 	adbcErr := adbc.Error{Code: defaultStatus, Msg: err.Error()}
+	switch {
+	case errors.Is(err, context.Canceled):
+		adbcErr.Code = adbc.StatusCancelled
+	case errors.Is(err, context.DeadlineExceeded):
+		adbcErr.Code = adbc.StatusTimeout
+	}
 	var executionErr dbsqlerr.DBExecutionError
 	for errors.As(err, &executionErr) {
 		if sqlState := executionErr.SqlState(); sqlState != "" {
