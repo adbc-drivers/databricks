@@ -310,3 +310,53 @@ func TestIPCReaderAdapterInspectsFetchErrors(t *testing.T) {
 		assert.Equal(t, adbc.StatusTimeout, status(reader.Err()))
 	})
 }
+
+// TestIPCReaderAdapterStreamErrors checks that a stream that fails part way
+// reports an error instead of ending the results early, and that an empty
+// stream does not end them either.
+func TestIPCReaderAdapterStreamErrors(t *testing.T) {
+	schema := arrow.NewSchema([]arrow.Field{{Name: "value", Type: arrow.PrimitiveTypes.Int32}}, nil)
+	writeStream := func(values ...int32) []byte {
+		var stream bytes.Buffer
+		writer := ipc.NewWriter(&stream, ipc.WithSchema(schema))
+		for _, v := range values {
+			builder := array.NewRecordBuilder(memory.NewGoAllocator(), schema)
+			builder.Field(0).(*array.Int32Builder).Append(v)
+			record := builder.NewRecordBatch()
+			require.NoError(t, writer.Write(record))
+			record.Release()
+			builder.Release()
+		}
+		require.NoError(t, writer.Close())
+		return stream.Bytes()
+	}
+	read := func(streams ...[]byte) ([]int32, error) {
+		iterator := &mockIPCStreamIterator{streams: streams}
+		reader, err := newIPCReaderAdapter(context.Background(), &mockRows{iterator: iterator}, driverbase.ErrorHelper{})
+		require.NoError(t, err)
+		defer reader.Release()
+		var values []int32
+		for reader.Next() {
+			col := reader.RecordBatch().Column(0).(*array.Int32)
+			for i := range col.Len() {
+				values = append(values, col.Value(i))
+			}
+		}
+		return values, reader.Err()
+	}
+
+	t.Run("truncated stream", func(t *testing.T) {
+		full := writeStream(1, 2)
+		// Cut the stream inside its second batch.
+		truncated := full[:len(full)-20]
+		values, err := read(truncated, writeStream(3))
+		require.Error(t, err)
+		assert.Equal(t, []int32{1}, values)
+	})
+
+	t.Run("empty stream", func(t *testing.T) {
+		values, err := read(writeStream(1), writeStream(), writeStream(2))
+		require.NoError(t, err)
+		assert.Equal(t, []int32{1, 2}, values)
+	})
+}
