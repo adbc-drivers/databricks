@@ -39,6 +39,10 @@ import (
 	dbsqlrows "github.com/databricks/databricks-sql-go/rows"
 )
 
+// MetadataKeyDatabricksQueryID is the result schema metadata key holding the ID
+// Databricks assigned to the query, as listed in system.query.history.
+const MetadataKeyDatabricksQueryID = "DATABRICKS:query_id"
+
 // ipcReaderAdapter uses the new IPC stream interface for Arrow access
 type ipcReaderAdapter struct {
 	rows          driver.Rows
@@ -53,7 +57,7 @@ type ipcReaderAdapter struct {
 }
 
 // newIPCReaderAdapter creates a RecordReader using direct IPC stream access
-func newIPCReaderAdapter(ctx context.Context, rows driver.Rows, errorHelper driverbase.ErrorHelper) (array.RecordReader, error) {
+func newIPCReaderAdapter(ctx context.Context, rows driver.Rows, errorHelper driverbase.ErrorHelper, queryID string) (array.RecordReader, error) {
 	ipcRows, ok := rows.(dbsqlrows.Rows)
 	if !ok {
 		return nil, adbc.Error{
@@ -122,6 +126,13 @@ func newIPCReaderAdapter(ctx context.Context, rows driver.Rows, errorHelper driv
 			Code: adbc.StatusInternal,
 			Msg:  "schema is nil",
 		}
+	}
+
+	if queryID != "" {
+		meta := adapter.schema.Metadata().ToMap()
+		meta[MetadataKeyDatabricksQueryID] = queryID
+		md := arrow.MetadataFrom(meta)
+		adapter.schema = arrow.NewSchema(adapter.schema.Fields(), &md)
 	}
 
 	return adapter, nil
