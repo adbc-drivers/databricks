@@ -67,6 +67,7 @@ type databaseImpl struct {
 	port           int
 	catalog        string
 	schema         string
+	userAgent      string
 
 	// Query options
 	queryTimeout        time.Duration
@@ -137,6 +138,10 @@ func (d *databaseImpl) resolveConnectionOptions() ([]dbsql.ConnOption, error) {
 	// Default namespace for queries (catalog/schema)
 	if d.catalog != "" || d.schema != "" {
 		opts = append(opts, dbsql.WithInitialNamespace(d.catalog, d.schema))
+	}
+
+	if d.userAgent != "" {
+		opts = append(opts, dbsql.WithUserAgentEntry(d.userAgent))
 	}
 
 	if d.queryTimeout > 0 {
@@ -334,6 +339,8 @@ func (d *databaseImpl) GetOption(ctx context.Context, key string) (string, error
 		return d.catalog, nil
 	case OptionSchema:
 		return d.schema, nil
+	case OptionUserAgent:
+		return d.userAgent, nil
 	case OptionQueryTimeout:
 		if d.queryTimeout > 0 {
 			return d.queryTimeout.String(), nil
@@ -459,6 +466,8 @@ func (d *databaseImpl) SetOption(ctx context.Context, key, value string) error {
 		d.catalog = value
 	case OptionSchema:
 		d.schema = value
+	case OptionUserAgent:
+		d.userAgent = value
 	case OptionQueryTimeout:
 		if value != "" {
 			timeout, err := time.ParseDuration(value)

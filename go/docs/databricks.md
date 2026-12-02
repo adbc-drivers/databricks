@@ -160,6 +160,13 @@ Examples:
 
   The Entra ID tenant ID. Required for `azure-client-secret`; the driver does not discover it.
 
+### Connection Options
+
+`databricks.user_agent`
+: **Default:** (empty)
+
+  A client name added to the `User-Agent` of the driver's requests. Can also be supplied in a URI as the `userAgentEntry` query parameter.
+
 ### Query Options
 
 `databricks.query.query_tag.<name>`
