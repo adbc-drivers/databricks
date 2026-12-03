@@ -615,6 +615,13 @@ func (d *databaseImpl) SetOption(ctx context.Context, key, value string) error {
 			if strings.TrimSpace(name) == "" {
 				return d.ErrorHelper.Errorf(adbc.StatusInvalidArgument, "session parameter name is required, e.g. '%sansi_mode'", OptionSessionParamPrefix)
 			}
+			// Databricks reads parameter names case-insensitively, so names
+			// that differ only in case would send the same parameter twice.
+			for set := range d.sessionParams {
+				if set != name && strings.EqualFold(set, name) {
+					return d.ErrorHelper.Errorf(adbc.StatusInvalidArgument, "session parameter %q is already set as %q", name, set)
+				}
+			}
 			if d.sessionParams == nil {
 				d.sessionParams = make(map[string]string)
 			}
