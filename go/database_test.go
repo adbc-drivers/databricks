@@ -240,7 +240,13 @@ func TestGetOrCreatePoolStartsOnce(t *testing.T) {
 	errs := make([]error, callers)
 	var wg sync.WaitGroup
 	for i := range callers {
-		wg.Go(func() { pools[i], errs[i] = db.getOrCreatePool(ctx, ping) })
+		wg.Go(func() {
+			var done func()
+			pools[i], done, errs[i] = db.getOrCreatePool(ctx, ping)
+			if done != nil {
+				done()
+			}
+		})
 	}
 	// Let the callers reach the start-up before it ends.
 	time.Sleep(50 * time.Millisecond)
@@ -253,14 +259,16 @@ func TestGetOrCreatePoolStartsOnce(t *testing.T) {
 	}
 	require.EqualValues(t, 1, pings.Load())
 
-	again, err := db.getOrCreatePool(ctx, ping)
+	again, done, err := db.getOrCreatePool(ctx, ping)
 	require.NoError(t, err)
+	done()
 	require.Same(t, pools[0], again)
 	require.EqualValues(t, 1, pings.Load())
 
 	require.NoError(t, db.SetOption(ctx, OptionCatalog, "main"))
-	next, err := db.getOrCreatePool(ctx, ping)
+	next, done, err := db.getOrCreatePool(ctx, ping)
 	require.NoError(t, err)
+	done()
 	require.NotSame(t, pools[0], next)
 	require.EqualValues(t, 2, pings.Load())
 }
@@ -281,7 +289,10 @@ func TestGetOrCreatePoolWhileStarting(t *testing.T) {
 	}
 	first := make(chan error, 1)
 	go func() {
-		_, err := db.getOrCreatePool(ctx, ping)
+		_, done, err := db.getOrCreatePool(ctx, ping)
+		if done != nil {
+			done()
+		}
 		first <- err
 	}()
 	<-started
@@ -293,7 +304,7 @@ func TestGetOrCreatePoolWhileStarting(t *testing.T) {
 
 	waitCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 	defer cancel()
-	_, err = db.getOrCreatePool(waitCtx, ping)
+	_, _, err = db.getOrCreatePool(waitCtx, ping)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.ErrorIs(t, db.Close(waitCtx), context.DeadlineExceeded)
 
@@ -301,6 +312,38 @@ func TestGetOrCreatePoolWhileStarting(t *testing.T) {
 	require.NoError(t, <-first)
 	require.NoError(t, db.Close(ctx))
 	require.Nil(t, db.pool.db)
+}
+
+// A pool replaced after an option change is closed only once the callers that
+// got it have their connections, so an Open in progress never gets a closed
+// pool.
+func TestGetOrCreatePoolKeepsReplacedPoolForCallers(t *testing.T) {
+	ctx := context.Background()
+	db := newPoolTestDatabase(t)
+	t.Cleanup(func() { _ = db.Close(ctx) })
+	ping := func(*sql.DB, context.Context) error { return nil }
+
+	_, releaseFirst, err := db.getOrCreatePool(ctx, ping)
+	require.NoError(t, err)
+
+	require.NoError(t, db.SetOption(ctx, OptionCatalog, "main"))
+	replaced := make(chan struct{})
+	go func() {
+		_, release, err := db.getOrCreatePool(ctx, ping)
+		if release != nil {
+			release()
+		}
+		require.NoError(t, err)
+		close(replaced)
+	}()
+
+	select {
+	case <-replaced:
+		t.Fatal("the old pool was closed while a caller still held it")
+	case <-time.After(50 * time.Millisecond):
+	}
+	releaseFirst()
+	<-replaced
 }
 
 // sessionConnector counts the sessions a pool opens.

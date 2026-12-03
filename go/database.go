@@ -296,10 +296,11 @@ func withoutIdleSessions(db *sql.DB) *sql.DB {
 // mutex, so that a caller waiting behind a slow login (a browser sign-in can
 // take minutes) gives up when its context ends.
 type connPool struct {
-	once  sync.Once
-	sem   chan struct{}
-	db    *sql.DB
-	stale atomic.Bool // an option changed since db started
+	once    sync.Once
+	sem     chan struct{}
+	db      *sql.DB
+	opening *sync.WaitGroup // Opens still getting a connection from db
+	stale   atomic.Bool     // an option changed since db started
 }
 
 func (p *connPool) lock(ctx context.Context) error {
@@ -316,21 +317,23 @@ func (p *connPool) unlock() { <-p.sem }
 
 // getOrCreatePool returns the connection pool, starting one when there is none
 // or an option changed since it started. ping tests a new pool; this is where
-// the login happens.
-func (d *databaseImpl) getOrCreatePool(ctx context.Context, ping func(*sql.DB, context.Context) error) (*sql.DB, error) {
+// the login happens. The caller calls release once it has its connection: a
+// pool that is replaced is closed only after its callers release it.
+func (d *databaseImpl) getOrCreatePool(ctx context.Context, ping func(*sql.DB, context.Context) error) (db *sql.DB, release func(), err error) {
 	p := &d.pool
 	if err := p.lock(ctx); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if p.db != nil && !p.stale.Load() {
-		db := p.db
+		db, opening := p.db, p.opening
+		opening.Add(1)
 		p.unlock()
-		return db, nil
+		return db, opening.Done, nil
 	}
 
 	// An option set from now on makes the next caller start another pool.
 	p.stale.Store(false)
-	db, err := d.initializeConnectionPool()
+	db, err = d.initializeConnectionPool()
 	if err == nil {
 		if pingErr := ping(db, ctx); pingErr != nil {
 			db, err = nil, adbc.Error{
@@ -342,28 +345,32 @@ func (d *databaseImpl) getOrCreatePool(ctx context.Context, ping func(*sql.DB, c
 	if err != nil {
 		p.stale.Store(true)
 		p.unlock()
-		return nil, err
+		return nil, nil, err
 	}
-	old := p.db
-	p.db = db
+	old, oldOpening := p.db, p.opening
+	p.db, p.opening = db, &sync.WaitGroup{}
+	p.opening.Add(1)
+	release = p.opening.Done
 	p.unlock()
 
-	// Closing a pool waits for its queries in progress, so it is done unlocked.
+	// Closing a pool waits for its callers and queries in progress, so it is
+	// done unlocked. The new pool is ready, so a failed close does not fail
+	// this caller.
 	if old != nil {
-		if err := old.Close(); err != nil {
-			return nil, err
-		}
+		oldOpening.Wait()
+		_ = old.Close()
 	}
-	return db, nil
+	return db, release, nil
 }
 
 func (d *databaseImpl) Open(ctx context.Context) (adbc.ConnectionWithContext, error) {
-	db, err := d.getOrCreatePool(ctx, (*sql.DB).PingContext)
+	db, release, err := d.getOrCreatePool(ctx, (*sql.DB).PingContext)
 	if err != nil {
 		return nil, err
 	}
 
 	c, err := db.Conn(ctx)
+	release()
 
 	if err != nil {
 		return nil, err
@@ -391,10 +398,11 @@ func (d *databaseImpl) Close(ctx context.Context) error {
 	if err := p.lock(ctx); err != nil {
 		return err
 	}
-	db := p.db
-	p.db = nil
+	db, opening := p.db, p.opening
+	p.db, p.opening = nil, nil
 	p.unlock()
 	if db != nil {
+		opening.Wait()
 		return db.Close()
 	}
 	return nil
