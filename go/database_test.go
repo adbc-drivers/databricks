@@ -16,6 +16,7 @@ package databricks
 
 import (
 	"context"
+	"database/sql/driver"
 	"reflect"
 	"testing"
 
@@ -138,4 +139,67 @@ func hasConnOption(opts []dbsql.ConnOption, want dbsql.ConnOption) bool {
 		}
 	}
 	return false
+}
+
+func newSessionParamDatabase() *databaseImpl {
+	return &databaseImpl{
+		serverHostname: "example.cloud.databricks.com",
+		httpPath:       "/sql/1.0/warehouses/abc",
+		accessToken:    "token",
+	}
+}
+
+func TestSessionParamOptions(t *testing.T) {
+	ctx := context.Background()
+	db := newSessionParamDatabase()
+
+	require.NoError(t, db.SetOption(ctx, OptionSessionParamPrefix+"ansi_mode", "false"))
+	got, err := db.GetOption(ctx, OptionSessionParamPrefix+"ansi_mode")
+	require.NoError(t, err)
+	require.Equal(t, "false", got)
+
+	_, err = db.GetOption(ctx, OptionSessionParamPrefix+"timezone")
+	requireADBCStatus(t, err, adbc.StatusNotFound)
+
+	err = db.SetOption(ctx, OptionSessionParamPrefix, "x")
+	requireADBCStatus(t, err, adbc.StatusInvalidArgument)
+
+	err = db.SetOption(ctx, OptionSessionParamPrefix+"ANSI_MODE", "true")
+	requireADBCStatus(t, err, adbc.StatusInvalidArgument)
+	require.NoError(t, db.SetOption(ctx, OptionSessionParamPrefix+"ansi_mode", "true"))
+}
+
+// Query tags replace a QUERY_TAGS session parameter whatever its case, and
+// building the connector does not change the parameters that are set.
+func TestSessionParamsWithQueryTags(t *testing.T) {
+	ctx := context.Background()
+	db := newSessionParamDatabase()
+	require.NoError(t, db.SetOption(ctx, OptionSessionParamPrefix+"ansi_mode", "false"))
+	require.NoError(t, db.SetOption(ctx, OptionSessionParamPrefix+"query_tags", "team:raw"))
+	require.NoError(t, db.SetOption(ctx, OptionQueryTagPrefix+"team", "data"))
+
+	require.Equal(t, map[string]string{"ansi_mode": "false"}, db.resolveSessionParams())
+
+	opts, err := db.resolveConnectionOptions()
+	require.NoError(t, err)
+	connector, err := dbsql.NewConnector(opts...)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"ansi_mode": "false", "QUERY_TAGS": "team:data"}, connectorSessionParams(connector))
+	_, err = db.GetOption(ctx, OptionSessionParamPrefix+"QUERY_TAGS")
+	requireADBCStatus(t, err, adbc.StatusNotFound)
+	got, err := db.GetOption(ctx, OptionSessionParamPrefix+"query_tags")
+	require.NoError(t, err)
+	require.Equal(t, "team:raw", got)
+}
+
+// connectorSessionParams reads the session parameters a connector will send.
+// databricks-sql-go keeps its config in an internal package, so read it by
+// reflection.
+func connectorSessionParams(c driver.Connector) map[string]string {
+	params := reflect.ValueOf(c).Elem().FieldByName("cfg").Elem().FieldByName("SessionParams")
+	out := make(map[string]string, params.Len())
+	for it := params.MapRange(); it.Next(); {
+		out[it.Key().String()] = it.Value().String()
+	}
+	return out
 }

@@ -167,6 +167,11 @@ Examples:
 
   A client name added to the `User-Agent` of the driver's requests. Can also be supplied in a URI as the `userAgentEntry` query parameter.
 
+`databricks.session_param.<name>`
+: **Values:** a string. **Default:** (not set)
+
+  Sets the session parameter `<name>` when the session opens, for example `databricks.session_param.ansi_mode` set to `false`. For URI connections, supply the parameter directly as a query parameter, for example `?ansi_mode=false`, instead of using the prefixed option. Dedicated query tag options take precedence over the corresponding `QUERY_TAGS` session parameter.
+
 ### Query Options
 
 `databricks.query.query_tag.<name>`
