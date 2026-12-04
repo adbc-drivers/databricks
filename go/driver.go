@@ -39,6 +39,7 @@ import (
 
 	"github.com/adbc-drivers/driverbase-go/driverbase"
 	"github.com/apache/arrow-adbc/go/adbc"
+	"github.com/apache/arrow-go/v18/arrow/flight/flightsql"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/rs/zerolog"
 )
@@ -114,9 +115,11 @@ type driverImpl struct {
 func NewDriver(alloc memory.Allocator) driverbase.DriverWithContext {
 	info := driverbase.DefaultDriverInfo("Databricks")
 
-	if err := info.RegisterInfoCode(adbc.InfoDriverName, "ADBC Driver Foundry Driver for Databricks"); err != nil {
-		panic(err)
-	}
+	info.MustRegister(map[adbc.InfoCode]any{
+		adbc.InfoDriverName:                         "ADBC Driver Foundry Driver for Databricks",
+		adbc.InfoCode(flightsql.SqlInfoCatalogTerm): "catalog",
+		adbc.InfoCode(flightsql.SqlInfoSchemaTerm):  "schema",
+	})
 
 	base := driverbase.NewDriverImplBase(info, alloc)
 	base.ErrorHelper.ErrorInspector = DatabricksErrorInspector{}

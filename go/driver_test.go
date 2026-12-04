@@ -37,6 +37,7 @@ import (
 	"github.com/apache/arrow-adbc/go/adbc"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/flight/flightsql"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -278,6 +279,10 @@ func (d *DatabricksQuirks) GetMetadata(code adbc.InfoCode) any {
 		return "(unknown or development build)"
 	case adbc.InfoDriverADBCVersion:
 		return adbc.AdbcVersion1_1_0
+	case adbc.InfoCode(flightsql.SqlInfoCatalogTerm):
+		return "catalog"
+	case adbc.InfoCode(flightsql.SqlInfoSchemaTerm):
+		return "schema"
 	case adbc.InfoVendorName:
 		return "Databricks"
 	}
