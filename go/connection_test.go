@@ -18,6 +18,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"io"
 	"testing"
 
 	"github.com/adbc-drivers/driverbase-go/driverbase"
@@ -53,4 +54,41 @@ func TestSetCurrentCatalogKeepsSQLState(t *testing.T) {
 	require.Equal(t, adbc.StatusNotFound, adbcErr.Code)
 	require.Equal(t, [5]byte{'4', '2', '7', '0', '4'}, adbcErr.SqlState)
 	require.Contains(t, adbcErr.Msg, "failed to set catalog")
+}
+
+// catalogsConn is a session whose queries return the given catalogs.
+type catalogsConn struct {
+	failingConn
+	catalogs []string
+}
+
+func (c catalogsConn) Connect(context.Context) (driver.Conn, error) { return c, nil }
+func (c catalogsConn) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+	return &catalogRows{catalogs: c.catalogs}, nil
+}
+
+type catalogRows struct{ catalogs []string }
+
+func (r *catalogRows) Columns() []string { return []string{"catalog"} }
+func (r *catalogRows) Close() error      { return nil }
+func (r *catalogRows) Next(dest []driver.Value) error {
+	if len(r.catalogs) == 0 {
+		return io.EOF
+	}
+	dest[0], r.catalogs = r.catalogs[0], r.catalogs[1:]
+	return nil
+}
+
+func TestGetCatalogsSucceeds(t *testing.T) {
+	ctx := context.Background()
+	db := sql.OpenDB(catalogsConn{catalogs: []string{"main", "samples"}})
+	defer func() { require.NoError(t, db.Close()) }()
+	sqlConn, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, sqlConn.Close()) }()
+	c := &connectionImpl{ConnectionImplBase: driverbase.ConnectionImplBase{ErrorHelper: testErrorHelper}, conn: sqlConn}
+
+	catalogs, err := c.GetCatalogs(ctx, nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{"main", "samples"}, catalogs)
 }
