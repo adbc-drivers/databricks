@@ -125,7 +125,7 @@ Examples:
 
   - `pat`: personal access token. Requires `databricks.access_token`.
   - `oauth-m2m`: OAuth machine-to-machine. Requires `databricks.oauth.client_id` and `databricks.oauth.client_secret`.
-  - `external-browser`: OAuth user-to-machine (U2M) login through the system browser. The driver prints the login URL to stderr and tries to open it, then waits for the redirect on `localhost:8020` (or on `databricks.oauth.redirect_url` when set). The token is kept in the operating system's keyring (see `databricks.oauth.token_cache`), so a later process reuses it and signs in again only when it is rejected. Optional: `databricks.oauth.client_id` (your own OAuth app; default: the built-in client of the cloud), `databricks.oauth.scopes`, `databricks.oauth.redirect_url`, `databricks.oauth.token_cache` and `databricks.oauth.external_browser.timeout`. It is never inferred: set `databricks.auth_type` explicitly. Logins in one process take turns. A login in another process fails if it needs the same redirect port while that one is in use.
+  - `external-browser`: OAuth user-to-machine (U2M) login through the system browser. The driver prints the login URL to stderr and tries to open it, then waits for the redirect on `localhost:8020` (or on `databricks.oauth.redirect_url` when set). The token is kept in the operating system's keyring (see `databricks.oauth.token_cache`), so a later process reuses it and signs in again only when the identity provider rejects its refresh token. Optional: `databricks.oauth.client_id` (your own OAuth app; default: the built-in client of the cloud), `databricks.oauth.scopes`, `databricks.oauth.redirect_url`, `databricks.oauth.token_cache` and `databricks.oauth.external_browser.timeout`. It is never inferred: set `databricks.auth_type` explicitly. Logins in one process take turns. A login in another process fails if it needs the same redirect port while that one is in use.
   - `oidc`: OIDC token federation. The ID token is exchanged for a Databricks token. It is read from the file named by `databricks.oidc.token_filepath` if that is set, and otherwise from the `DATABRICKS_OIDC_TOKEN` environment variable (or the variable named by `DATABRICKS_OIDC_TOKEN_ENV`). Requires `databricks.oidc.client_id`.
   - `azure-client-secret`: Microsoft Entra ID service principal on Azure Databricks. Requires `databricks.azure.client_id`, `databricks.azure.client_secret` and `databricks.azure.tenant_id`.
 
@@ -146,7 +146,7 @@ Examples:
 
   Where `external-browser` login keeps its token. In both modes, all databases in the process that use the same workspace, client and scopes share one token, so the user logs in once rather than once per database.
 
-  - `keyring`: also save the token in the OS keyring (macOS Keychain, Windows Credential Manager, or the Secret Service on Linux), so that later processes reuse it, refreshing it when it expires, until it is rejected. If no keyring is available, the token is only kept in memory.
+  - `keyring`: also save the token in the OS keyring (macOS Keychain, Windows Credential Manager, or the Secret Service on Linux), so that later processes reuse it, refreshing it when it expires, until the identity provider rejects its refresh token. If no keyring is available, the token is only kept in memory.
   - `memory`: keep the token in memory only, for the lifetime of the process.
 
 `databricks.oauth.external_browser.timeout`

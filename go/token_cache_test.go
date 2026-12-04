@@ -313,6 +313,26 @@ func TestBrowserLoginReplacesRejectedToken(t *testing.T) {
 	assert.Empty(t, k.entries, "the rejected token is removed")
 }
 
+// A refresh that fails for another reason, such as an unreachable token
+// endpoint, is reported: the keyring token is kept and no browser opens.
+func TestBrowserLoginKeepsTokenWhenRefreshFails(t *testing.T) {
+	k := newMemoryKeyring()
+	k.entries[testKey] = tokenJSON(t, &oauth2.Token{AccessToken: "expired", RefreshToken: "r", Expiry: time.Now().Add(-time.Hour)})
+	closed := "http://" + freeLoopbackAddr(t) // nothing listens there, so the request is refused
+	a := testAuthenticator(t, browserLoginConfig{
+		host:       testHost,
+		tokenCache: tokenCacheKeyring,
+		keyring:    k,
+		resolveConfig: func(context.Context, browserLoginConfig) (oauth2.Config, error) {
+			return oauth2.Config{ClientID: "c", Endpoint: oauth2.Endpoint{AuthURL: closed + "/authorize", TokenURL: closed + "/token"}}, nil
+		},
+	})
+
+	_, err := authenticate(t, a)
+	require.ErrorContains(t, err, "unable to refresh the login token")
+	assert.Contains(t, k.entries, testKey, "the keyring token is kept")
+}
+
 // A database that waited for another one's login uses its token instead of
 // logging in too.
 func TestBrowserLoginWaitsForAnotherDatabase(t *testing.T) {
