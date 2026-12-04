@@ -25,21 +25,21 @@ import (
 func TestResolveLoginMethod(t *testing.T) {
 	tests := []struct {
 		name    string
-		db      databaseImpl
+		db      *databaseImpl
 		want    string
 		wantErr string
 	}{
-		{name: "token is inferred as pat", db: databaseImpl{accessToken: "tok"}, want: "pat"},
-		{name: "client credentials are inferred as oauth-m2m", db: databaseImpl{oauthClientID: "id", oauthClientSecret: "secret"}, want: "oauth-m2m"},
-		{name: "nothing set", db: databaseImpl{}, wantErr: "access token or OAuth config is required"},
-		{name: "token and client credentials", db: databaseImpl{accessToken: "tok", oauthClientID: "id", oauthClientSecret: "secret"}, wantErr: "cannot specify both access token and OAuth config"},
-		{name: "inferred oauth-m2m without secret", db: databaseImpl{oauthClientID: "id"}, wantErr: "client secret is required when using auth type 'oauth-m2m'. Set this via 'databricks.oauth.client_secret'"},
-		{name: "explicit pat", db: databaseImpl{authType: "pat", accessToken: "tok"}, want: "pat"},
-		{name: "explicit pat without token", db: databaseImpl{authType: "pat"}, wantErr: "access token is required when using auth type 'pat'. Set this via 'databricks.access_token'"},
-		{name: "explicit pat ignores unrelated oauth options", db: databaseImpl{authType: "pat", accessToken: "tok", oauthClientID: "id"}, want: "pat"},
-		{name: "explicit oauth-m2m", db: databaseImpl{authType: "oauth-m2m", oauthClientID: "id", oauthClientSecret: "secret"}, want: "oauth-m2m"},
-		{name: "explicit oauth-m2m without client id", db: databaseImpl{authType: "oauth-m2m", oauthClientSecret: "secret"}, wantErr: "client ID is required when using auth type 'oauth-m2m'. Set this via 'databricks.oauth.client_id'"},
-		{name: "explicit auth type with nothing else", db: databaseImpl{authType: "oauth-m2m"}, wantErr: "client ID is required"},
+		{name: "token is inferred as pat", db: &databaseImpl{accessToken: "tok"}, want: "pat"},
+		{name: "client credentials are inferred as oauth-m2m", db: &databaseImpl{oauthClientID: "id", oauthClientSecret: "secret"}, want: "oauth-m2m"},
+		{name: "nothing set", db: &databaseImpl{}, wantErr: "access token or OAuth config is required"},
+		{name: "token and client credentials", db: &databaseImpl{accessToken: "tok", oauthClientID: "id", oauthClientSecret: "secret"}, wantErr: "cannot specify both access token and OAuth config"},
+		{name: "inferred oauth-m2m without secret", db: &databaseImpl{oauthClientID: "id"}, wantErr: "client secret is required when using auth type 'oauth-m2m'. Set this via 'databricks.oauth.client_secret'"},
+		{name: "explicit pat", db: &databaseImpl{authType: "pat", accessToken: "tok"}, want: "pat"},
+		{name: "explicit pat without token", db: &databaseImpl{authType: "pat"}, wantErr: "access token is required when using auth type 'pat'. Set this via 'databricks.access_token'"},
+		{name: "explicit pat ignores unrelated oauth options", db: &databaseImpl{authType: "pat", accessToken: "tok", oauthClientID: "id"}, want: "pat"},
+		{name: "explicit oauth-m2m", db: &databaseImpl{authType: "oauth-m2m", oauthClientID: "id", oauthClientSecret: "secret"}, want: "oauth-m2m"},
+		{name: "explicit oauth-m2m without client id", db: &databaseImpl{authType: "oauth-m2m", oauthClientSecret: "secret"}, wantErr: "client ID is required when using auth type 'oauth-m2m'. Set this via 'databricks.oauth.client_id'"},
+		{name: "explicit auth type with nothing else", db: &databaseImpl{authType: "oauth-m2m"}, wantErr: "client ID is required"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -231,7 +231,9 @@ func TestOIDCBuildsConnectionOptions(t *testing.T) {
 
 func TestAzureClientSecret(t *testing.T) {
 	ctx := context.Background()
-	full := databaseImpl{authType: "azure-client-secret", azureClientID: "app", azureClientSecret: "secret", azureTenantID: "tenant"}
+	full := func() *databaseImpl {
+		return &databaseImpl{authType: "azure-client-secret", azureClientID: "app", azureClientSecret: "secret", azureTenantID: "tenant"}
+	}
 
 	t.Run("requires every option", func(t *testing.T) {
 		for option, clear := range map[string]func(*databaseImpl){
@@ -239,18 +241,18 @@ func TestAzureClientSecret(t *testing.T) {
 			OptionAzureClientSecret: func(d *databaseImpl) { d.azureClientSecret = "" },
 			OptionAzureTenantID:     func(d *databaseImpl) { d.azureTenantID = "" },
 		} {
-			db := full
-			clear(&db)
+			db := full()
+			clear(db)
 			_, _, err := db.resolveLoginMethod()
 			require.ErrorContains(t, err, "when using auth type 'azure-client-secret'. Set this via '"+option+"'")
 		}
-		name, _, err := full.resolveLoginMethod()
+		name, _, err := full().resolveLoginMethod()
 		require.NoError(t, err)
 		require.Equal(t, "azure-client-secret", name)
 	})
 
 	t.Run("builds an SDK config for Azure", func(t *testing.T) {
-		db := full
+		db := full()
 		db.serverHostname = "adb-123.4.azuredatabricks.net"
 		cfg := db.sdkConfig(loginMethods["azure-client-secret"].sdk)
 		require.Equal(t, "https://adb-123.4.azuredatabricks.net", cfg.Host)
@@ -267,7 +269,7 @@ func TestAzureClientSecret(t *testing.T) {
 	t.Run("resolves the Entra ID endpoint whatever the port", func(t *testing.T) {
 		login := loginMethods["azure-client-secret"].sdk
 		for _, port := range []int{0, 443, 8443} {
-			db := full
+			db := full()
 			db.serverHostname = "adb-123.4.azuredatabricks.net"
 			db.port = port
 			cfg := db.sdkConfig(login)
