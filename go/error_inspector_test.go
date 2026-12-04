@@ -16,6 +16,7 @@ package databricks
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"fmt"
@@ -98,9 +99,7 @@ func TestInspectErrorContextDone(t *testing.T) {
 func TestInspectErrorLostSession(t *testing.T) {
 	for _, msg := range []string{
 		"failed to execute query: Invalid SessionHandle: SessionHandle [064d3405]",
-		"failed to execute query: Invalid OperationHandle: OperationHandle [01f0]",
 		"[INVALID_HANDLE.SESSION_CHANGED] The existing Spark server driver instance has restarted.",
-		"[INVALID_HANDLE.OPERATION_NOT_FOUND] The operation was not found.",
 	} {
 		t.Run(msg, func(t *testing.T) {
 			err := fmt.Errorf("%s: %w", msg, testExecutionError{sqlState: "HY000"})
@@ -113,15 +112,30 @@ func TestInspectErrorLostSession(t *testing.T) {
 }
 
 // databricks-sql-go reports INVALID_HANDLE_STATUS as a plain error and wraps a
-// lost session in driver.ErrBadConn, both without a SQLSTATE.
+// lost session in driver.ErrBadConn, both without a SQLSTATE. database/sql then
+// closes the Conn, so the next call on it returns sql.ErrConnDone.
 func TestInspectErrorLostSessionWithoutSQLState(t *testing.T) {
 	for _, err := range []error{
 		errors.New("thrift: invalid handle"),
 		fmt.Errorf("failed to fetch results: %w", driver.ErrBadConn),
+		fmt.Errorf("failed to execute query: %w", sql.ErrConnDone),
 	} {
 		got := DatabricksErrorInspector{}.InspectError(err, adbc.StatusInternal)
 		require.Equal(t, adbc.StatusIO, got.Code, err.Error())
 		require.Equal(t, [5]byte{'0', '8', '0', '0', '3'}, got.SqlState, err.Error())
+	}
+}
+
+// A missing operation leaves the session usable, so it keeps its own status.
+func TestInspectErrorLostOperationIsNotLostSession(t *testing.T) {
+	for _, msg := range []string{
+		"failed to fetch results: Invalid OperationHandle: OperationHandle [01f0]",
+		"[INVALID_HANDLE.OPERATION_NOT_FOUND] The operation was not found.",
+	} {
+		got := DatabricksErrorInspector{}.InspectError(
+			fmt.Errorf("%s: %w", msg, testExecutionError{sqlState: "HY000"}), adbc.StatusInternal)
+		require.Equal(t, adbc.StatusInternal, got.Code, msg)
+		require.Equal(t, [5]byte{'H', 'Y', '0', '0', '0'}, got.SqlState, msg)
 	}
 }
 

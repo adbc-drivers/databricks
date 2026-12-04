@@ -16,6 +16,7 @@ package databricks
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"slices"
@@ -33,15 +34,15 @@ var sqlStateStatuses = map[string]adbc.Status{
 	"42P07": adbc.StatusAlreadyExists, // TABLE_OR_VIEW_ALREADY_EXISTS
 }
 
-// lostSessionMarkers are the Thrift and error-class forms of a session or operation the server no
-// longer knows, as after a cluster restart:
+// lostSessionMarkers are the Thrift and error-class forms of a session the server no longer knows,
+// as after a cluster restart. A missing operation alone leaves the session usable, so it is not one:
 // https://docs.databricks.com/aws/en/error-messages/invalid-handle-error-class
 var lostSessionMarkers = []string{
 	"Invalid SessionHandle",
-	"Invalid OperationHandle",
-	"thrift: invalid handle", // databricks-sql-go's form of TStatusCode_INVALID_HANDLE_STATUS
+	// databricks-sql-go's form of TStatusCode_INVALID_HANDLE_STATUS. It drops the server message,
+	// so a lost session that fails at the Thrift status has no other form.
+	"thrift: invalid handle",
 	"[INVALID_HANDLE.SESSION_",
-	"[INVALID_HANDLE.OPERATION_NOT_FOUND]",
 }
 
 type DatabricksErrorInspector struct {
@@ -51,7 +52,8 @@ type DatabricksErrorInspector struct {
 // InspectError maps Databricks execution errors to ADBC errors and preserves SQLSTATE.
 func (d DatabricksErrorInspector) InspectError(err error, defaultStatus adbc.Status) adbc.Error {
 	adbcErr := adbc.Error{Code: defaultStatus, Msg: err.Error()}
-	lostSession := errors.Is(err, driver.ErrBadConn) || slices.ContainsFunc(lostSessionMarkers,
+	// database/sql closes a Conn whose Raw call returns ErrBadConn, so later calls get ErrConnDone.
+	lostSession := errors.Is(err, driver.ErrBadConn) || errors.Is(err, sql.ErrConnDone) || slices.ContainsFunc(lostSessionMarkers,
 		func(marker string) bool { return strings.Contains(adbcErr.Msg, marker) })
 	switch {
 	case errors.Is(err, context.Canceled):
