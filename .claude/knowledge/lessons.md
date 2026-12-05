@@ -1,6 +1,6 @@
 # Lessons
 
-<!-- distilled-through: 2026-11-18 -->
+<!-- distilled-through: 2026-12-05 -->
 
 ## SEA metadata [lang=csharp]
 - L-0001 (1×, #593): On SEA a match-all catalog `%`/`*` means all catalogs only when escape_pattern_wildcards is off; with escaping on, treat it literally (empty result), as Thrift does.
@@ -42,6 +42,8 @@
 - L-0031 (1×, #764): A cancel while awaiting the next file can return null like end-of-results; gate row-shortfall and completeness checks on !cancellationToken.IsCancellationRequested.
 - L-0032 (1×, #623): Sequential CloudFetch fallback changes scheduling only, not straggler cancellation: never assert zero cancellations; wait for end-of-results and assert completeness, not a sleep.
 - L-0033 (1×, #681): UnobservedTaskException fires only for faulted tasks, not canceled ones; observe an abandoned prefetch task on the fault path that runs in production, not in an unused Dispose.
+- L-0085 (1×, #773): When a streaming reader throws partway through, store the error and rethrow it on every later read so a caller that swallows it cannot mistake the remaining/empty stream for a clean end-of-results.
+- L-0086 (1×, #773): When accounting for completeness over a stream of batches, run the declared-row shortfall check before skipping an empty or null-payload batch, since the expected count is lost once the next batch overwrites it.
 
 ## .NET tests [lang=csharp]
 - L-0034 (2×, #628 #614): Don't detect leaks with GC.GetTotalMemory deltas over large buffers (the LOH keeps a high-water mark); assert a WeakReference dies after dispose and a full GC, or compact the LOH.
@@ -75,6 +77,9 @@
 - L-0060 (1×, #701): Record statement telemetry success only after every post-processing step that can throw, or a later throw records both success and error.
 - L-0061 (1×, #760): When racing a non-cancelable task against Task.Delay, cancel the delay's CTS on success and observe the abandoned task's fault on timeout.
 - L-0083 (1×, #783): Record result-format/metrics flags into a field at reader-selection time so they survive Dispose; statement telemetry is often emitted after a `using` reader is disposed, so never derive such flags from live reader object identity.
+- L-0087 (1×, #773): Record trace/metrics events for lazily-consumed data via the statement's own tracer or a dedicated activity, never Activity.Current, which is usually null when the caller reads the stream after the execute call returns.
+- L-0088 (1×, #773): Build any registry keyed by connection/property names with StringComparer.OrdinalIgnoreCase, or a differently-cased server value bypasses validation that the merged (case-insensitive) property bag would otherwise apply.
+- L-0091 (1×, #502): When adding a lower-priority fallback to a lookup that reads several sources, check the authoritative signal on every source before any source's fallback, and add a test where the sources disagree.
 
 ## Result contract [lang=csharp]
 - L-0062 [all] (1×, #700): A flag that changes an existing column's Arrow wire type is a breaking change: default it off (opt-in), like the sibling flags and the ODBC/JDBC drivers.
@@ -93,6 +98,16 @@
 - L-0073 (1×, #753): Connection-URI parse errors must not echo the URI: use driverbase.SafeParseURL, never format user option values into messages, and test with sentinel secrets.
 - L-0079 (1×, #731): Enforce the Databricks query-tag 128-char limit by counting UTF-16 code units (an emoji counts as 2, wire escaping counts as zero), not bytes or runes.
 - L-0080 (1×, #731): Name new query-related Databricks driver options under the `databricks.query.` prefix, and prefer per-item keys over one CSV value so names needing escaping stay unambiguous.
+- L-0089 (1×, #775): When parsing a delimited option value, treat a blank value as cleared/unset but return InvalidArgument for a non-empty value that yields zero valid tokens, rather than silently falling back to the default.
+- L-0090 (1×, #777): When suffix-matching a workspace host against cloud DNS zones, match the bare hostname: strip the port, lowercase, and trim a trailing '.' (the match is case-sensitive, DNS names aren't); test the public NewDatabase defaults, not handcrafted structs.
+- L-0092 (1×, #793): In an ADBC ErrorInspector, errors.Is the error chain against context.Canceled and context.DeadlineExceeded to map Cancelled/Timeout, but check SQLSTATE first so a mapped SQLSTATE still wins (databricks-sql-go returns execution errors with no SQLSTATE).
+- L-0093 (1×, #800): Never stringify a fetch/execute error with %v into a plain adbc.Error{StatusInternal}; preserve the cause with %w or errorHelper.WrapInternal on every path (adapter construction, Next(), schema/empty-result fallbacks) so the inspector can classify it.
+- L-0094 (1×, #804): After an Arrow IPC reader's Next() returns false, check its Err() before advancing to the next stream, so a truncated or corrupt stream reports an error instead of silently ending results; treat an empty stream as advance, never as end-of-results.
+- L-0095 (1×, #794): To distinguish an unset numeric option from an explicit 0, store it as a pointer and guard the getter with a nil check plus `>= 0` (never `> 0`), so an explicit 0 reads back as 0 while unset falls through to the real SDK default.
+- L-0099 (1×, #795): When installing a per-request callback into a context, read any callback already on the context and invoke it from the new one, so you never silently shadow the caller's.
+- L-0100 (1×, #795): When one result combines rows from multiple executions (multi-row parameter binding), omit or aggregate per-execution scalar schema metadata such as a query ID rather than copying the first execution's, which misattributes later rows.
+- L-0101 (1×, #796): Verify a forwarded connection option by its observable effect (the resulting header or applied config value), never by matching the SDK constructor's function pointer or the option count, which prove presence but not the value.
+- L-0102 (1×, #797): When forwarding a map of user-supplied option/parameter names to a backend that reads names case-insensitively, normalize or reject case-only duplicate keys on set, so the same parameter is never sent twice with order-dependent precedence.
 
 ## Repo tooling
 - L-0074 (1×, #709): Go CI workflows are generated by adbc-gen-workflow (DO NOT EDIT): fix pins upstream in adbc-drivers/dev, and after regenerating, diff for dropped customizations.
@@ -100,6 +115,8 @@
 - L-0076 (1×, #767): zizmor ignores are anchored by file:line; after changing a workflow's line count, regenerate the anchors and verify offline (actionlint doesn't check them).
 - L-0081 (1×, #772): Anchor language/path classifier globs to directory/filename boundaries (`csharp/*`, `ci/scripts/rust*`), never bare `*lang*`, or unrelated paths like trust.md get mis-tagged.
 - L-0084 (1×, #781): When adding a config key consumed by a pinned external engine, bump that workflow's engine pin to a commit that reads the key and document any intentional divergence from sibling pins, or the key is silently ignored.
+- L-0097 (1×, #802): Fold GitHub Actions log output with the `::group::<name>`/`::endgroup::` workflow commands (double colons), never triple-colon `:::group:::`, or the markers print as raw text and nothing folds.
+- L-0098 (1×, #802): Mark best-effort notification steps (PR comments, status pings) in a job that gates real work with `continue-on-error: true`, or a flaky notification API call fails the gate and skips the actual testing.
 
 ## Finding things in this repo [phase=author,followup; lang=csharp]
 - L-0077 (1×, log:2026-08-12): The csharp test project is csharp/test/AdbcDrivers.Databricks.Tests.csproj; glob csharp/test/*.csproj before running dotnet test.
@@ -107,3 +124,4 @@
 
 ## Reviewing [phase=review,followup]
 - L-0082 (1×, #731): Before replying Fixed/Updated to a review comment, re-read the pushed diff and confirm the change is present, especially for concurrency fixes like dropping a copy or adding a lock.
+- L-0096 [phase=review; lang=go] (1×, #794): Don't flag `new(expr)` as a compile error: since Go 1.26 new accepts an expression (allocating and initializing from a variable), not only a type; check the module's go.mod version before calling it broken.
