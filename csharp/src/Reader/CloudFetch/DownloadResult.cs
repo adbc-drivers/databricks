@@ -179,7 +179,11 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
         /// <inheritdoc />
         public void SetCompleted(Stream dataStream, long size)
         {
-            ThrowIfDisposed();
+            if (_isDisposed)
+            {
+                dataStream?.Dispose();
+                return;
+            }
             _dataStream = dataStream ?? throw new ArgumentNullException(nameof(dataStream));
             _downloadCompletionSource.TrySetResult(true);
             _size = size;
@@ -188,7 +192,10 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
         /// <inheritdoc />
         public void SetFailed(Exception exception)
         {
-            ThrowIfDisposed();
+            if (_isDisposed)
+            {
+                return;
+            }
             _downloadCompletionSource.TrySetException(exception ?? throw new ArgumentNullException(nameof(exception)));
         }
 
