@@ -15,6 +15,7 @@
 */
 
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -28,6 +29,7 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using AdbcDrivers.Databricks.StatementExecution;
 using AdbcDrivers.HiveServer2;
+using AdbcDrivers.HiveServer2.Hive2;
 using AdbcDrivers.HiveServer2.Spark;
 using Microsoft.IO;
 using Moq;
@@ -70,7 +72,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
                 .ReturnsAsync((HttpRequestMessage req, CancellationToken _) =>
                 {
                     var path = req.RequestUri?.AbsolutePath ?? string.Empty;
-                    if (path.EndsWith("/api/2.0/sql/sessions"))
+                    if (path.EndsWith("/sessions"))
                     {
                         return new HttpResponseMessage(HttpStatusCode.OK)
                         {
@@ -121,7 +123,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
                 .ReturnsAsync((HttpRequestMessage req, CancellationToken _) =>
                 {
                     var path = req.RequestUri?.AbsolutePath ?? string.Empty;
-                    var body = path.EndsWith("/api/2.0/sql/sessions") ? sessionBody : failedBody;
+                    var body = path.EndsWith("/sessions") ? sessionBody : failedBody;
                     return new HttpResponseMessage(HttpStatusCode.OK)
                     {
                         Content = new StringContent(body),
@@ -734,26 +736,22 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
                 () => stmt.ExecuteQueryAsync(CancellationToken.None));
         }
 
-        // ─── GetCrossReference parent-identifier filter ──────────────────────────────
-        // SHOW FOREIGN KEYS is scoped to the FOREIGN table only, so it returns FKs to
-        // every parent. GetCrossReferenceAsyncNoThrow filters the returned rows by any
-        // SPECIFIED (non-null) parent identifier — mirroring the JDBC reference driver
-        // (CrossReferenceKeysDatabricksResultSetAdapter.includeRow). ParentMatches is the
-        // per-field predicate; these pin the three behaviors the filter relies on:
-        //   • null requested  → no constraint (matches any row) — the GetColumnsExtended
-        //     foreign-only reuse passes null parents and must stay UNFILTERED;
-        //   • specified value → case-insensitive equality;
-        //   • empty string    → matches only an empty row value (no real FK has one), so
-        //     an empty-string parent (the diff[6] case) filters every row out → empty.
-        // Reflection is used because the predicate is a private static helper (same
-        // approach as DatabricksStatementTests.GetConfOverlay).
-        private static bool InvokeParentMatches(string? requested, string? rowValue)
+        [Theory]
+        [InlineData((int)MetadataOperation.GetSchemas, "get_schemas")]
+        [InlineData((int)MetadataOperation.GetPrimaryKeys, "get_primary_keys")]
+        [InlineData((int)MetadataOperation.GetCrossReference, "get_cross_reference")]
+        public async Task MetadataRead_ObjectNotFound_ReturnsEmptyAndTraces(int operation, string name)
         {
-            var method = typeof(StatementExecutionStatement).GetMethod(
-                "ParentMatches",
-                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
-            Assert.NotNull(method);
-            return (bool)method!.Invoke(null, new object?[] { requested, rowValue })!;
+            using var activity = new Activity("metadata-test").Start();
+            var exception = new DatabricksException("TABLE_OR_VIEW_NOT_FOUND");
+
+            int result = await StatementExecutionConnection.ReadMetadataOrEmptyAsync(
+                (MetadataOperation)operation, () => Task.FromException<int>(exception), () => 0);
+
+            Assert.Equal(0, result);
+            var traceEvent = Assert.Single(activity.Events);
+            Assert.Equal($"statement.{name}.object_not_found", traceEvent.Name);
+            Assert.Equal(exception.Message, Assert.Single(traceEvent.Tags).Value);
         }
 
         [Theory]
@@ -761,27 +759,21 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
         [InlineData(null, "")]                   // null requested → matches even empty row value
         [InlineData("comparator_tests", "comparator_tests")]   // exact match
         [InlineData("COMPARATOR_TESTS", "comparator_tests")]   // case-insensitive match
-        public void ParentMatches_NullOrEqual_ReturnsTrue(string? requested, string rowValue)
+        public void ExactCatalogFilter_NullOrEqual_ReturnsTrue(string? requested, string rowValue)
         {
-            Assert.True(InvokeParentMatches(requested, rowValue));
+            Assert.True(MetadataRowReader.MatchesCatalog(CatalogFilter.Exact(requested), rowValue));
         }
 
         [Theory]
         [InlineData("", "comparator_tests")]     // empty-string requested (diff[6]) → filters out
         [InlineData("other_catalog", "comparator_tests")]   // specified, non-matching → filters out
         [InlineData("comparator_tests", null)]   // specified vs NULL server column → filters out
-        public void ParentMatches_SpecifiedNonMatching_ReturnsFalse(string requested, string? rowValue)
+        public void ExactCatalogFilter_SpecifiedNonMatching_ReturnsFalse(string requested, string? rowValue)
         {
-            Assert.False(InvokeParentMatches(requested, rowValue));
+            Assert.False(MetadataRowReader.MatchesCatalog(CatalogFilter.Exact(requested), rowValue));
         }
 
-        // ─── GetCrossReference parent-filter WIRING (end-to-end at the Http seam) ─────
-        // The tests above pin the ParentMatches predicate in isolation. These exercise the
-        // full SEA row-filtering loop in GetCrossReferenceAsyncNoThrow: a mocked SHOW FOREIGN
-        // KEYS result carrying FKs to TWO different parents flows through server-value
-        // extraction → ParentMatches × 3 → continue → value population. A regression that
-        // filtered on the wrong variable, or that let the empty-parent case (diff[6]) leak
-        // rows instead of collapsing to zero, would pass the predicate suite but fail here.
+        // Exercise parent filtering through the HTTP metadata path, not just the predicate.
 
         // A SHOW FOREIGN KEYS result with two rows: orders(customer_id) → main.sales.customers
         // and orders(manager_id) → main.hr.employees. Both share the same FOREIGN table
@@ -861,7 +853,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
                 .ReturnsAsync((HttpRequestMessage req, CancellationToken _) =>
                 {
                     var path = req.RequestUri?.AbsolutePath ?? string.Empty;
-                    var body = path.EndsWith("/api/2.0/sql/sessions") ? sessionBody : executeBody;
+                    var body = path.EndsWith("/sessions") ? sessionBody : executeBody;
                     return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body) };
                 });
 
@@ -925,6 +917,106 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
 
             var result = await stmt.ExecuteQueryAsync(CancellationToken.None);
             Assert.Equal(0, result.RowCount);
+        }
+
+        // Regression: a getImportedKeys-style call (only the FOREIGN table set, no parent supplied)
+        // must NOT filter by the statement's SEEDED default catalog. The statement is seeded with
+        // catalog "main" (CreateMetadataStatement), the caller sets no target_catalog, and the server
+        // returns an FK whose real parent is in a DIFFERENT catalog ("prod_cat"). Before the fix, the
+        // seeded "main" was passed to the parent-catalog filter and dropped the row — SEA returned empty
+        // while Thrift returned it (the comparator's getImportedKeys Thrift-vs-SEA diffs). The other
+        // filter tests miss this because their fixture's parent catalog is also "main", so the seed
+        // happens to match. Expect the row kept.
+        private static byte[] BuildShowForeignKeysArrowCrossCatalogParent()
+        {
+            var columns = new[]
+            {
+                "parentCatalogName", "parentNamespace", "parentTableName", "parentColName",
+                "catalogName", "namespace", "tableName", "col_name", "constraintName",
+            };
+            var schema = new Schema(columns.Select(c => new Field(c, StringType.Default, true)), null);
+            IArrowArray Col(string a) => new StringArray.Builder().Append(a).Build();
+            var arrays = new IArrowArray[]
+            {
+                Col("prod_cat"),      // parentCatalogName — DIFFERENT from the seeded "main"
+                Col("sales"),         // parentNamespace
+                Col("customers"),     // parentTableName
+                Col("id"),            // parentColName
+                Col("main"),          // catalogName (FK side)
+                Col("default"),       // namespace (FK side)
+                Col("orders"),        // tableName (FK side)
+                Col("customer_id"),   // col_name (FK side)
+                Col("fk_customer"),   // constraintName
+            };
+            var batch = new RecordBatch(schema, arrays, 1);
+            using var raw = new MemoryStream();
+            using (var writer = new ArrowStreamWriter(raw, schema))
+            {
+                writer.WriteRecordBatch(batch);
+                writer.WriteEnd();
+            }
+            return raw.ToArray();
+        }
+
+        private static HttpClient HttpClientReturningCrossCatalogForeignKey()
+        {
+            byte[] attachment = BuildShowForeignKeysArrowCrossCatalogParent();
+            var executeBody = JsonSerializer.Serialize(new
+            {
+                statement_id = "stmt-fk-xcat",
+                status = new { state = "SUCCEEDED" },
+                manifest = new
+                {
+                    total_row_count = 1,
+                    schema = new
+                    {
+                        column_count = 9,
+                        columns = new[]
+                        {
+                            new { name = "parentCatalogName", position = 0, type_name = "STRING", type_text = "STRING" },
+                            new { name = "parentNamespace", position = 1, type_name = "STRING", type_text = "STRING" },
+                            new { name = "parentTableName", position = 2, type_name = "STRING", type_text = "STRING" },
+                            new { name = "parentColName", position = 3, type_name = "STRING", type_text = "STRING" },
+                            new { name = "catalogName", position = 4, type_name = "STRING", type_text = "STRING" },
+                            new { name = "namespace", position = 5, type_name = "STRING", type_text = "STRING" },
+                            new { name = "tableName", position = 6, type_name = "STRING", type_text = "STRING" },
+                            new { name = "col_name", position = 7, type_name = "STRING", type_text = "STRING" },
+                            new { name = "constraintName", position = 8, type_name = "STRING", type_text = "STRING" },
+                        },
+                    },
+                },
+                result = new { attachment },
+            });
+            var sessionBody = JsonSerializer.Serialize(new { session_id = "session-1" });
+            var handler = new Mock<HttpMessageHandler>();
+            handler.Protected()
+                .Setup<Task<HttpResponseMessage>>(
+                    "SendAsync",
+                    ItExpr.IsAny<HttpRequestMessage>(),
+                    ItExpr.IsAny<CancellationToken>())
+                .ReturnsAsync((HttpRequestMessage req, CancellationToken _) =>
+                {
+                    var path = req.RequestUri?.AbsolutePath ?? string.Empty;
+                    var body = path.EndsWith("/sessions") ? sessionBody : executeBody;
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body) };
+                });
+            return new HttpClient(handler.Object);
+        }
+
+        [Fact]
+        public async Task GetCrossReference_ImportedKeys_DoesNotFilterBySeededCatalog()
+        {
+            using var http = HttpClientReturningCrossCatalogForeignKey();
+            using var stmt = CreateMetadataStatement(http);
+            stmt.SetOption(ApacheParameters.IsMetadataCommand, "true");
+            stmt.SetOption(ApacheParameters.ForeignCatalogName, "main");
+            stmt.SetOption(ApacheParameters.ForeignSchemaName, "default");
+            stmt.SetOption(ApacheParameters.ForeignTableName, "orders");
+            // No target_catalog / parent identifiers set → the seeded "main" must not filter.
+            stmt.SqlQuery = "getcrossreference";
+
+            var result = await stmt.ExecuteQueryAsync(CancellationToken.None);
+            Assert.Equal(1, result.RowCount);
         }
     }
 }
