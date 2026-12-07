@@ -16,9 +16,13 @@ package databricks
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/apache/arrow-adbc/go/adbc"
 	dbsql "github.com/databricks/databricks-sql-go"
@@ -202,4 +206,174 @@ func connectorSessionParams(c driver.Connector) map[string]string {
 		out[it.Key().String()] = it.Value().String()
 	}
 	return out
+}
+
+// newPoolTestDatabase sets the options for a pool that can be created without
+// a workspace; the tests replace the ping, which is where the login happens.
+func newPoolTestDatabase(t *testing.T) *databaseImpl {
+	db := &databaseImpl{}
+	require.NoError(t, db.SetOptions(context.Background(), map[string]string{
+		OptionServerHostname: "example.cloud.databricks.com",
+		OptionHTTPPath:       "/sql/1.0/warehouses/abc",
+		OptionAccessToken:    "token",
+	}))
+	return db
+}
+
+// Concurrent callers share one start-up, and the pool is reused until an
+// option changes.
+func TestGetOrCreatePoolStartsOnce(t *testing.T) {
+	ctx := context.Background()
+	db := newPoolTestDatabase(t)
+	t.Cleanup(func() { _ = db.Close(ctx) })
+
+	var pings atomic.Int32
+	release := make(chan struct{})
+	ping := func(*sql.DB, context.Context) error {
+		pings.Add(1)
+		<-release
+		return nil
+	}
+
+	const callers = 5
+	pools := make([]*sql.DB, callers)
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+	for i := range callers {
+		wg.Go(func() {
+			var done func()
+			pools[i], done, errs[i] = db.getOrCreatePool(ctx, ping)
+			if done != nil {
+				done()
+			}
+		})
+	}
+	// Let the callers reach the start-up before it ends.
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	for i := range callers {
+		require.NoError(t, errs[i])
+		require.Same(t, pools[0], pools[i])
+	}
+	require.EqualValues(t, 1, pings.Load())
+
+	again, done, err := db.getOrCreatePool(ctx, ping)
+	require.NoError(t, err)
+	done()
+	require.Same(t, pools[0], again)
+	require.EqualValues(t, 1, pings.Load())
+
+	require.NoError(t, db.SetOption(ctx, OptionCatalog, "main"))
+	next, done, err := db.getOrCreatePool(ctx, ping)
+	require.NoError(t, err)
+	done()
+	require.NotSame(t, pools[0], next)
+	require.EqualValues(t, 2, pings.Load())
+}
+
+// A start-up in progress does not block the options. A caller waiting for it,
+// or a Close, gives up when its context ends, and a Close after it ends closes
+// the new pool.
+func TestGetOrCreatePoolWhileStarting(t *testing.T) {
+	ctx := context.Background()
+	db := newPoolTestDatabase(t)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	ping := func(*sql.DB, context.Context) error {
+		close(started)
+		<-release
+		return nil
+	}
+	first := make(chan error, 1)
+	go func() {
+		_, done, err := db.getOrCreatePool(ctx, ping)
+		if done != nil {
+			done()
+		}
+		first <- err
+	}()
+	<-started
+
+	require.NoError(t, db.SetOption(ctx, OptionCatalog, "main"))
+	got, err := db.GetOption(ctx, OptionCatalog)
+	require.NoError(t, err)
+	require.Equal(t, "main", got)
+
+	waitCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	_, _, err = db.getOrCreatePool(waitCtx, ping)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorIs(t, db.Close(waitCtx), context.DeadlineExceeded)
+
+	close(release)
+	require.NoError(t, <-first)
+	require.NoError(t, db.Close(ctx))
+	require.Nil(t, db.pool.db)
+}
+
+// A pool replaced after an option change is closed only once the callers that
+// got it have their connections, so an Open in progress never gets a closed
+// pool.
+func TestGetOrCreatePoolKeepsReplacedPoolForCallers(t *testing.T) {
+	ctx := context.Background()
+	db := newPoolTestDatabase(t)
+	t.Cleanup(func() { _ = db.Close(ctx) })
+	ping := func(*sql.DB, context.Context) error { return nil }
+
+	_, releaseFirst, err := db.getOrCreatePool(ctx, ping)
+	require.NoError(t, err)
+
+	require.NoError(t, db.SetOption(ctx, OptionCatalog, "main"))
+	replaced := make(chan struct{})
+	go func() {
+		_, release, err := db.getOrCreatePool(ctx, ping)
+		if release != nil {
+			release()
+		}
+		require.NoError(t, err)
+		close(replaced)
+	}()
+
+	select {
+	case <-replaced:
+		t.Fatal("the old pool was closed while a caller still held it")
+	case <-time.After(50 * time.Millisecond):
+	}
+	releaseFirst()
+	<-replaced
+}
+
+// sessionConnector counts the sessions a pool opens.
+type sessionConnector struct{ opened atomic.Int32 }
+
+func (c *sessionConnector) Connect(context.Context) (driver.Conn, error) {
+	c.opened.Add(1)
+	return sessionConn{}, nil
+}
+
+func (c *sessionConnector) Driver() driver.Driver { return nil }
+
+type sessionConn struct{}
+
+func (sessionConn) Prepare(string) (driver.Stmt, error) { return nil, driver.ErrSkip }
+func (sessionConn) Close() error                        { return nil }
+func (sessionConn) Begin() (driver.Tx, error)           { return nil, driver.ErrSkip }
+
+// A connection closed after USE CATALOG must not hand its session to the next
+// connection.
+func TestPoolDoesNotReuseSessions(t *testing.T) {
+	ctx := context.Background()
+	connector := &sessionConnector{}
+	db := withoutIdleSessions(sql.OpenDB(connector))
+	defer func() { require.NoError(t, db.Close()) }()
+
+	for range 2 {
+		c, err := db.Conn(ctx)
+		require.NoError(t, err)
+		require.NoError(t, c.Close())
+	}
+	require.Equal(t, int32(2), connector.opened.Load())
 }

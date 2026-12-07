@@ -32,6 +32,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"crypto/tls"
@@ -54,9 +56,8 @@ const (
 type databaseImpl struct {
 	driverbase.DatabaseImplBase
 
-	// Connection Pool
-	db           *sql.DB
-	needsRefresh bool // Whether we need to re-initialize
+	// The connection pool shared by the connections opened from this database
+	pool connPool
 
 	// Connection parameters
 	uri            string
@@ -250,7 +251,7 @@ func (d *databaseImpl) resolveConnectionDSN() (string, error) {
 	return parsed.String(), nil
 }
 
-func (d *databaseImpl) initializeConnectionPool(ctx context.Context) (*sql.DB, error) {
+func (d *databaseImpl) initializeConnectionPool() (*sql.DB, error) {
 	var db *sql.DB
 
 	// Use URI if provided
@@ -277,40 +278,99 @@ func (d *databaseImpl) initializeConnectionPool(ctx context.Context) (*sql.DB, e
 		db = sql.OpenDB(connector)
 	}
 
-	// Test the connection
-	if err := db.PingContext(ctx); err != nil {
-		err = errors.Join(err, db.Close())
-		return nil, adbc.Error{
-			Code: adbc.StatusInternal,
-			Msg:  fmt.Sprintf("failed to ping database: %v", err),
-		}
+	return withoutIdleSessions(db), nil
+}
+
+// withoutIdleSessions makes the pool close a session when its connection
+// closes. A session keeps state such as USE CATALOG, and databricks-sql-go does
+// not reset it, so a reused session would carry one connection's namespace into
+// the next. The login is kept by the connector, so a new session does not sign
+// in again.
+func withoutIdleSessions(db *sql.DB) *sql.DB {
+	db.SetMaxIdleConns(0)
+	return db
+}
+
+// connPool holds a connection pool. Its lock is held while a pool starts, so
+// concurrent callers share one start-up. The lock is a channel rather than a
+// mutex, so that a caller waiting behind a slow login (a browser sign-in can
+// take minutes) gives up when its context ends.
+type connPool struct {
+	once    sync.Once
+	sem     chan struct{}
+	db      *sql.DB
+	opening *sync.WaitGroup // Opens still getting a connection from db
+	stale   atomic.Bool     // an option changed since db started
+}
+
+func (p *connPool) lock(ctx context.Context) error {
+	p.once.Do(func() { p.sem = make(chan struct{}, 1) })
+	select {
+	case p.sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (p *connPool) unlock() { <-p.sem }
+
+// getOrCreatePool returns the connection pool, starting one when there is none
+// or an option changed since it started. ping tests a new pool; this is where
+// the login happens. The caller calls release once it has its connection: a
+// pool that is replaced is closed only after its callers release it.
+func (d *databaseImpl) getOrCreatePool(ctx context.Context, ping func(*sql.DB, context.Context) error) (db *sql.DB, release func(), err error) {
+	p := &d.pool
+	if err := p.lock(ctx); err != nil {
+		return nil, nil, err
+	}
+	if p.db != nil && !p.stale.Load() {
+		db, opening := p.db, p.opening
+		opening.Add(1)
+		p.unlock()
+		return db, opening.Done, nil
 	}
 
-	return db, nil
+	// An option set from now on makes the next caller start another pool.
+	p.stale.Store(false)
+	db, err = d.initializeConnectionPool()
+	if err == nil {
+		if pingErr := ping(db, ctx); pingErr != nil {
+			db, err = nil, adbc.Error{
+				Code: adbc.StatusInternal,
+				Msg:  fmt.Sprintf("failed to ping database: %v", errors.Join(pingErr, db.Close())),
+			}
+		}
+	}
+	if err != nil {
+		p.stale.Store(true)
+		p.unlock()
+		return nil, nil, err
+	}
+	old, oldOpening := p.db, p.opening
+	p.db, p.opening = db, &sync.WaitGroup{}
+	p.opening.Add(1)
+	release = p.opening.Done
+	p.unlock()
+
+	// Closing a pool waits for its callers and queries in progress, so it is
+	// done unlocked. The new pool is ready, so a failed close does not fail
+	// this caller.
+	if old != nil {
+		oldOpening.Wait()
+		_ = old.Close()
+	}
+	return db, release, nil
 }
 
 func (d *databaseImpl) Open(ctx context.Context) (adbc.ConnectionWithContext, error) {
-	// Re-initialize the connection pool and settings if anything
-	// has changed, or we have not initialized yet
-	if d.needsRefresh || d.db == nil {
-		db, err := d.initializeConnectionPool(ctx)
-
-		if err != nil {
-			return nil, err
-		}
-
-		// Close the existing connection pool
-		if d.db != nil {
-			err = d.db.Close()
-			if err != nil {
-				return nil, err
-			}
-		}
-
-		d.db = db
+	db, release, err := d.getOrCreatePool(ctx, (*sql.DB).PingContext)
+	if err != nil {
+		return nil, err
 	}
 
-	c, err := d.db.Conn(ctx)
+	c, err := db.Conn(ctx)
+	release()
 
 	if err != nil {
 		return nil, err
@@ -334,12 +394,16 @@ func (d *databaseImpl) Open(ctx context.Context) (adbc.ConnectionWithContext, er
 }
 
 func (d *databaseImpl) Close(ctx context.Context) error {
-	defer func() {
-		d.needsRefresh = true
-		d.db = nil
-	}()
-	if d.db != nil {
-		return d.db.Close()
+	p := &d.pool
+	if err := p.lock(ctx); err != nil {
+		return err
+	}
+	db, opening := p.db, p.opening
+	p.db, p.opening = nil, nil
+	p.unlock()
+	if db != nil {
+		opening.Wait()
+		return db.Close()
 	}
 	return nil
 }
@@ -424,9 +488,6 @@ func (d *databaseImpl) GetOption(ctx context.Context, key string) (string, error
 }
 
 func (d *databaseImpl) SetOptions(ctx context.Context, options map[string]string) error {
-	// We need to re-initialize the db/connection pool if options change
-	d.needsRefresh = true
-
 	hasURI := false
 	hasOtherOptions := false
 
@@ -455,8 +516,9 @@ func (d *databaseImpl) SetOptions(ctx context.Context, options map[string]string
 }
 
 func (d *databaseImpl) SetOption(ctx context.Context, key, value string) error {
-	// We need to re-initialize the db/connection pool if options change
-	d.needsRefresh = true
+	// Mark the pool stale after the option is written, so that an Open running
+	// meanwhile cannot start a pool with the old value and clear the flag.
+	defer d.pool.stale.Store(true)
 	switch key {
 	case adbc.OptionKeyURI:
 		// Strip the databricks:// scheme since databricks-sql-go expects raw DSN format
