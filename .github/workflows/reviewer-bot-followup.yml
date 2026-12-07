@@ -189,7 +189,7 @@ jobs:
           # SUPPLY-CHAIN PIN: the engine is pinned to an immutable commit SHA — never
           # install from the force-pushable `@main` ref in a secret-bearing job. Bump
           # ENGINE_REF to adopt engine changes; the SDK/CLI locks come from the same commit.
-          ENGINE_REF: fcf69265d182cc884aa732b2fbd7d559556897ce
+          ENGINE_REF: 60fdbede4ccf7a82e035b5d2b0e2b18d8b26a66b
         run: |
           set -euo pipefail
           : "${ENGINE_REF:?pin the engine to a tag/SHA before activation (refusing @main)}"
