@@ -35,7 +35,12 @@ using Metadata = Apache.Arrow.Adbc.Tests.Metadata;
 
 namespace AdbcDrivers.Databricks.Tests
 {
-    // TODO: PECO-3006 - CanExecuteQuery/CanExecuteQueryAsync return 0 rows for SEA; fix result consumption in StatementExecutionStatement
+    // The orderer is declared on the abstract base, but xUnit applies
+    // [TestCaseOrderer] from the concrete class — set it here so [Order(N)]
+    // is honored. Without this, CanExecuteQuery runs before CanExecuteUpdate
+    // and fails because adbc_testing_table doesn't exist yet in the per-run
+    // schema.
+    [TestCaseOrderer("Apache.Arrow.Adbc.Tests.Xunit.TestOrderer", "Apache.Arrow.Adbc.Tests")]
     public class DriverTests : DriverTests<DatabricksTestConfiguration, DatabricksTestEnvironment>
     {
         public DriverTests(ITestOutputHelper? outputHelper)
@@ -86,10 +91,8 @@ namespace AdbcDrivers.Databricks.Tests
             GetObjectsTablesTest(tableNamePattern: tableName, expectedTableName: tableName);
         }
 
-        // TODO: PECO-3006 - SEA CanExecuteQuery returns 0 rows
         protected override void ValidateCanExecuteQuery(double? batchSizeFactor)
         {
-            Skip.If(TestConfiguration.Protocol == "rest", "SEA CanExecuteQuery returns 0 rows (PECO-3006)");
             base.ValidateCanExecuteQuery(batchSizeFactor);
         }
 
@@ -107,19 +110,15 @@ namespace AdbcDrivers.Databricks.Tests
             base.CanExecuteUpdate();
         }
 
-        // TODO: PECO-3006 - SEA CanExecuteQueryAsync returns 0 rows
         [SkippableFact, Order(11)]
         public override async System.Threading.Tasks.Task CanExecuteQueryAsync()
         {
-            Skip.If(TestConfiguration.Protocol == "rest", "SEA CanExecuteQueryAsync returns 0 rows (PECO-3006)");
             await base.CanExecuteQueryAsync();
         }
 
-        // TODO: PECO-3007 - SEA returns UnknownError instead of Unauthorized; fix HTTP status code mapping in StatementExecutionClient
         [SkippableFact, Order(14)]
         public override void CanDetectInvalidServer()
         {
-            Skip.If(TestConfiguration.Protocol == "rest", "SEA throws ArgumentException instead of AdbcException for invalid server (PECO-3007)");
             AdbcDriver driver = NewDriver;
             Assert.NotNull(driver);
             Dictionary<string, string> parameters = GetDriverParameters(TestConfiguration);
@@ -149,11 +148,9 @@ namespace AdbcDrivers.Databricks.Tests
             Assert.InRange(stopwatch.Elapsed, TimeSpan.FromSeconds(0), TimeSpan.FromMinutes(1));
         }
 
-        // TODO: PECO-3007 - SEA returns UnknownError instead of Unauthorized; fix HTTP status code mapping in StatementExecutionClient
         [SkippableFact, Order(13)]
         public override void CanDetectInvalidAuthentication()
         {
-            Skip.If(TestConfiguration.Protocol == "rest", "SEA returns UnknownError status instead of Unauthorized (PECO-3007)");
             AdbcDriver driver = NewDriver;
             Assert.NotNull(driver);
             Dictionary<string, string> parameters = GetDriverParameters(TestConfiguration);

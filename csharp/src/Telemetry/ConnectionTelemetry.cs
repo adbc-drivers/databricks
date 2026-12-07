@@ -27,9 +27,9 @@ using AdbcDrivers.Databricks.Auth;
 using AdbcDrivers.Databricks.Http;
 using AdbcDrivers.Databricks.Telemetry.Models;
 using AdbcDrivers.HiveServer2;
+using AdbcDrivers.HiveServer2.Hive2;
 using AdbcDrivers.HiveServer2.Spark;
 using Apache.Arrow.Adbc;
-using Apache.Hive.Service.Rpc.Thrift;
 
 namespace AdbcDrivers.Databricks.Telemetry
 {
@@ -45,7 +45,9 @@ namespace AdbcDrivers.Databricks.Telemetry
 
         public TelemetrySessionContext? Session { get; }
 
-        private ConnectionTelemetry(
+        // Internal so unit tests can construct an instance with a mock ITelemetryClient
+        // (the public Create() factory always wires up the real TelemetryClientManager).
+        internal ConnectionTelemetry(
             string host,
             ITelemetryClient telemetryClient,
             TelemetrySessionContext session)
@@ -60,16 +62,27 @@ namespace AdbcDrivers.Databricks.Telemetry
         /// Returns <see cref="NoOpConnectionTelemetry"/> if telemetry is disabled, misconfigured, or fails to initialize.
         /// Never throws.
         /// </summary>
+        /// <param name="sessionId">
+        /// The transport-agnostic session id (a GUID string for Thrift, server-assigned id for SEA).
+        /// Callers convert at the boundary so this method has no transport-specific dependency.
+        /// </param>
+        /// <param name="mode">
+        /// Driver transport mode (<c>THRIFT</c> or <c>SEA</c>) stamped onto
+        /// <c>driver_connection_params.mode</c>. Threaded through from the caller so the
+        /// telemetry payload reflects the real transport.
+        /// </param>
         public static IConnectionTelemetry Create(
             IReadOnlyDictionary<string, string> properties,
             string host,
             string assemblyVersion,
             OAuthClientCredentialsProvider? oauthTokenProvider,
-            TSessionHandle? sessionHandle,
+            string sessionId,
+            Proto.DriverMode.Types.Type mode,
             bool enableDirectResults,
-            bool useDescTableExtended,
+            bool enableComplexDatatypeSupport,
             int connectTimeoutMilliseconds,
-            Activity? activity)
+            Activity? activity,
+            bool enableGeospatialSupport)
         {
             try
             {
@@ -113,15 +126,13 @@ namespace AdbcDrivers.Databricks.Telemetry
                     SafeBuildSystemConfiguration(assemblyVersion, activity);
                 Proto.DriverConnectionParameters driverConnectionParams =
                     SafeBuildDriverConnectionParams(
-                        properties, host, enableDirectResults, useDescTableExtended,
-                        connectTimeoutMilliseconds, activity);
+                        properties, host, mode, enableDirectResults, enableComplexDatatypeSupport,
+                        connectTimeoutMilliseconds, activity, enableGeospatialSupport);
                 string authType = SafeDetermineAuthType(properties, activity);
 
                 var session = new TelemetrySessionContext
                 {
-                    SessionId = sessionHandle?.SessionId?.Guid != null
-                        ? new System.Guid(sessionHandle.SessionId.Guid).ToString()
-                        : null,
+                    SessionId = !string.IsNullOrEmpty(sessionId) ? sessionId : null,
                     TelemetryClient = telemetryClient,
                     SystemConfiguration = systemConfiguration,
                     DriverConnectionParams = driverConnectionParams,
@@ -243,6 +254,86 @@ namespace AdbcDrivers.Databricks.Telemetry
             return result;
         }
 
+        public void EmitOperationTelemetry(
+            Proto.Operation.Types.Type operationType,
+            Proto.Statement.Types.Type statementType,
+            string? statementId,
+            long elapsedMs,
+            Exception? error)
+        {
+            // Defensive: never throw into driver paths. Every step is wrapped because the
+            // session context could be partially populated (e.g. CREATE_SESSION fires before
+            // SessionId is set on the proto path) and proto-building must not fail callers.
+            try
+            {
+                ITelemetryClient? client = _telemetryClient;
+                if (client == null || Session == null)
+                {
+                    return;
+                }
+
+                StatementTelemetryContext ctx;
+                try
+                {
+                    ctx = new StatementTelemetryContext(Session)
+                    {
+                        OperationType = operationType,
+                        StatementType = statementType,
+                        StatementId = statementId,
+                        ResultFormat = Proto.ExecutionResult.Types.Format.InlineArrow,
+                        IsCompressed = false,
+                    };
+                }
+                catch
+                {
+                    return;
+                }
+
+                if (error != null)
+                {
+                    ctx.HasError = true;
+                    ctx.ErrorName = error.GetType().Name;
+                    // Note: error.Message is intentionally not captured. The proto's
+                    // DriverErrorInfo only emits error_name today (error_message field 3
+                    // is pending LPP review per sql_driver_telemetry.proto). When the
+                    // proto field lands, capture .Message here behind a try/catch
+                    // (some exceptions throw from their .Message property).
+                }
+
+                Proto.OssSqlDriverTelemetryLog log = ctx.BuildTelemetryLog();
+                // Override the Stopwatch-derived latency with the caller-provided elapsed
+                // time so the recorded latency reflects the actual operation, not the
+                // negligible time spent inside this helper.
+                log.OperationLatencyMs = elapsedMs;
+
+                var frontendLog = new TelemetryFrontendLog
+                {
+                    WorkspaceId = ctx.WorkspaceId,
+                    FrontendLogEventId = System.Guid.NewGuid().ToString(),
+                    Context = new FrontendLogContext
+                    {
+                        TimestampMillis = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    },
+                    Entry = new FrontendLogEntry
+                    {
+                        SqlDriverLog = log,
+                    },
+                };
+
+                client.Enqueue(frontendLog);
+            }
+            catch (Exception ex)
+            {
+                Activity.Current?.AddEvent(new ActivityEvent("telemetry.emit.error",
+                    tags: new ActivityTagsCollection
+                    {
+                        { "error.type", ex.GetType().Name },
+                        { "error.message", ex.Message },
+                        { "operation_type", operationType.ToString() }
+                    }));
+            }
+        }
+
         public async Task DisposeAsync()
         {
             try
@@ -348,16 +439,18 @@ namespace AdbcDrivers.Databricks.Telemetry
         internal static Proto.DriverConnectionParameters SafeBuildDriverConnectionParams(
             IReadOnlyDictionary<string, string> properties,
             string host,
+            Proto.DriverMode.Types.Type mode,
             bool enableDirectResults,
-            bool useDescTableExtended,
+            bool enableComplexDatatypeSupport,
             int connectTimeoutMilliseconds,
-            Activity? activity)
+            Activity? activity,
+            bool enableGeospatialSupport)
         {
             try
             {
                 return BuildDriverConnectionParams(
-                    properties, host, enableDirectResults, useDescTableExtended,
-                    connectTimeoutMilliseconds);
+                    properties, host, mode, enableDirectResults, enableComplexDatatypeSupport,
+                    connectTimeoutMilliseconds, enableGeospatialSupport);
             }
             catch (Exception ex)
             {
@@ -373,7 +466,7 @@ namespace AdbcDrivers.Databricks.Telemetry
                 return new Proto.DriverConnectionParameters
                 {
                     HttpPath = string.Empty,
-                    Mode = Proto.DriverMode.Types.Type.Thrift,
+                    Mode = mode,
                     HostInfo = new Proto.HostDetails
                     {
                         HostUrl = host ?? string.Empty,
@@ -384,7 +477,8 @@ namespace AdbcDrivers.Databricks.Telemetry
                     EnableArrow = true,
                     EnableDirectResults = enableDirectResults,
                     SocketTimeout = connectTimeoutMilliseconds > 0 ? connectTimeoutMilliseconds / 1000 : 0,
-                    EnableComplexDatatypeSupport = useDescTableExtended,
+                    EnableComplexDatatypeSupport = enableComplexDatatypeSupport,
+                    EnableGeospatialSupport = enableGeospatialSupport,
                     AutoCommit = true,
                 };
             }
@@ -542,9 +636,11 @@ namespace AdbcDrivers.Databricks.Telemetry
         internal static Proto.DriverConnectionParameters BuildDriverConnectionParams(
             IReadOnlyDictionary<string, string> properties,
             string host,
+            Proto.DriverMode.Types.Type mode,
             bool enableDirectResults,
-            bool useDescTableExtended,
-            int connectTimeoutMilliseconds)
+            bool enableComplexDatatypeSupport,
+            int connectTimeoutMilliseconds,
+            bool enableGeospatialSupport)
         {
             properties.TryGetValue(SparkParameters.Path, out string? httpPath);
             int port = ResolvePort(properties);
@@ -554,10 +650,10 @@ namespace AdbcDrivers.Databricks.Telemetry
             int batchSize = GetBatchSize(properties);
             int asyncPollIntervalMillis = GetAsyncPollIntervalMillis(properties);
 
-            return new Proto.DriverConnectionParameters
+            var connectionParams = new Proto.DriverConnectionParameters
             {
                 HttpPath = httpPath ?? "",
-                Mode = Proto.DriverMode.Types.Type.Thrift,
+                Mode = mode,
                 HostInfo = new Proto.HostDetails
                 {
                     // Bare hostname, matching JDBC. Scheme is implicit (always https) and
@@ -575,10 +671,116 @@ namespace AdbcDrivers.Databricks.Telemetry
                 RowsFetchedPerBlock = batchSize,
                 SocketTimeout = connectTimeoutMilliseconds > 0 ? connectTimeoutMilliseconds / 1000 : 0,
                 EnableDirectResults = enableDirectResults,
-                EnableComplexDatatypeSupport = useDescTableExtended,
+                EnableComplexDatatypeSupport = enableComplexDatatypeSupport,
+                EnableGeospatialSupport = enableGeospatialSupport,
                 AutoCommit = true,
                 AsyncPollIntervalMillis = asyncPollIntervalMillis,
             };
+
+            // PECO-2995 (TELEM-16): emit discovery_mode_enabled and enable_token_cache.
+            // The C# driver hardcodes the OIDC token endpoint to https://{host}/oidc/v1/token
+            // (see OAuthClientCredentialsProvider and TokenExchangeClient) and never performs
+            // .well-known discovery, so discovery_mode_enabled is always false and
+            // discovery_url is intentionally left unset (no value to report).
+            // enable_token_cache is set to false: the in-memory dictionaries in
+            // TokenRefreshDelegatingHandler and MandatoryTokenExchangeDelegatingHandler are
+            // NOT what JDBC's enableTokenCache refers to (JDBC's feature is a U2M browser-flow
+            // on-disk cache, which this driver does not support). Each setter is wrapped in its
+            // own try/catch so a future per-field source change cannot kill the whole payload.
+            TrySetField(connectionParams, p => p.DiscoveryModeEnabled = false);
+            TrySetField(connectionParams, p => p.EnableTokenCache = false);
+
+            // Map additional ADBC connection properties when present (left unset/null otherwise,
+            // matching JDBC). Each set is wrapped per-field so a parse/lookup problem on one
+            // field cannot drop the whole payload.
+            TrySetField(connectionParams, p =>
+            {
+                if (properties.TryGetValue(DatabricksParameters.QueryTags, out string? queryTags) &&
+                    !string.IsNullOrEmpty(queryTags))
+                {
+                    p.QueryTags = queryTags;
+                }
+            });
+            TrySetField(connectionParams, p =>
+            {
+                if (properties.TryGetValue(DatabricksParameters.OAuthScope, out string? authScope) &&
+                    !string.IsNullOrEmpty(authScope))
+                {
+                    p.AuthScope = authScope;
+                }
+            });
+
+            // Proxy configuration (use_proxy / proxy_host_info / non_proxy_hosts).
+            TrySetField(connectionParams, p =>
+            {
+                if (properties.TryGetValue(HttpProxyOptions.UseProxy, out string? useProxy) &&
+                    bool.TryParse(useProxy, out bool useProxyValue))
+                {
+                    p.UseProxy = useProxyValue;
+                }
+            });
+            TrySetField(connectionParams, p =>
+            {
+                if (properties.TryGetValue(HttpProxyOptions.ProxyHost, out string? proxyHost) &&
+                    !string.IsNullOrEmpty(proxyHost))
+                {
+                    var proxyInfo = new Proto.HostDetails { HostUrl = proxyHost };
+                    if (properties.TryGetValue(HttpProxyOptions.ProxyPort, out string? proxyPort) &&
+                        int.TryParse(proxyPort, out int proxyPortValue))
+                    {
+                        proxyInfo.Port = proxyPortValue;
+                    }
+                    p.ProxyHostInfo = proxyInfo;
+                }
+            });
+            TrySetField(connectionParams, p =>
+            {
+                if (properties.TryGetValue(HttpProxyOptions.ProxyIgnoreList, out string? ignoreList) &&
+                    !string.IsNullOrEmpty(ignoreList))
+                {
+                    foreach (string entry in ignoreList.Split(','))
+                    {
+                        string trimmed = entry.Trim();
+                        if (trimmed.Length > 0)
+                        {
+                            p.NonProxyHosts.Add(trimmed);
+                        }
+                    }
+                }
+            });
+
+            // TLS: only allow_self_signed_support has a C# equivalent. The other TLS proto
+            // fields (use_system_trust_store, ssl_trust_store_type, check_certificate_revocation)
+            // are JDBC-only concepts with no driver setting, so they are intentionally left unset.
+            TrySetField(connectionParams, p =>
+            {
+                if (properties.TryGetValue(HttpTlsOptions.AllowSelfSigned, out string? allowSelfSigned) &&
+                    bool.TryParse(allowSelfSigned, out bool allowSelfSignedValue))
+                {
+                    p.AllowSelfSignedSupport = allowSelfSignedValue;
+                }
+            });
+
+            return connectionParams;
+        }
+
+        /// <summary>
+        /// Resilience helper: applies a single proto setter, swallowing any exception so a
+        /// per-field problem cannot break the entire telemetry payload. Mirrors the pattern
+        /// introduced in PECO-2996 for system-configuration fields.
+        /// </summary>
+        private static void TrySetField(
+            Proto.DriverConnectionParameters connectionParams,
+            Action<Proto.DriverConnectionParameters> setter)
+        {
+            try
+            {
+                setter(connectionParams);
+            }
+            catch
+            {
+                // Intentionally swallowed - telemetry must not impact driver operation.
+            }
         }
 
         // PECO-2997: report the async-execution poll interval (in milliseconds) used by

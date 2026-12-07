@@ -44,7 +44,6 @@ using AdbcDrivers.HiveServer2.Thrift;
 using Apache.Arrow.Adbc.Tracing;
 using Apache.Arrow.Ipc;
 using Apache.Hive.Service.Rpc.Thrift;
-using Thrift.Protocol;
 
 namespace AdbcDrivers.Databricks
 {
@@ -54,6 +53,12 @@ namespace AdbcDrivers.Databricks
         internal static new readonly string s_assemblyName = ApacheUtility.GetAssemblyName(typeof(DatabricksConnection));
         internal static new readonly string s_assemblyVersion = ApacheUtility.GetAssemblyVersion(typeof(DatabricksConnection));
         internal static readonly string DriverVersion = s_assemblyVersion;
+
+        /// <summary>
+        /// The environment variable name that contains the path to the default Databricks configuration file.
+        /// Takes precedence over <see cref="DefaultConfigEnvironmentVariable"/> when both are set.
+        /// </summary>
+        public const string AdbcConfigEnvironmentVariable = "ADBC_DATABRICKS_CONFIG_FILE";
 
         /// <summary>
         /// The environment variable name that contains the path to the default Databricks configuration file.
@@ -69,9 +74,11 @@ namespace AdbcDrivers.Databricks
         private bool _applySSPWithQueries = false;
         private bool _enableDirectResults = true;
         private bool _enableMultipleCatalogSupport = true;
+        private bool _scopeCurrentCatalog = false;
         private bool _enablePKFK = true;
         private bool _runAsyncInThrift = true;
         private bool _enableComplexDatatypeSupport = false;
+        private bool _enableGeospatialSupport;
 
         // DirectQuery configuration
         private const long DefaultDirectResultMaxBytes = 10 * 1024 * 1024; // 10MB for direct query results size limit
@@ -80,7 +87,7 @@ namespace AdbcDrivers.Databricks
         private long _directResultMaxRows = DefaultDirectResultMaxRows;
         // CloudFetch configuration
         private const long DefaultMaxBytesPerFile = 20 * 1024 * 1024; // 20MB
-        private const int DefaultQueryTimeSeconds = 3 * 60 * 60; // 3 hours
+        private const int DefaultQueryTimeSeconds = DatabricksConstants.DefaultQueryTimeoutSeconds; // 3 hours (shared with SEA path)
         private bool _useCloudFetch = true;
         private bool _canDecompressLz4 = true;
         private long _maxBytesPerFile = DefaultMaxBytesPerFile;
@@ -90,6 +97,7 @@ namespace AdbcDrivers.Databricks
         private const bool DefaultRateLimitRetry = true;
         private const bool DefaultTransportErrorRetry = true;
         private bool _useDescTableExtended = false;
+        private bool _enableFastMetadataQuery = false;
 
         // Trace propagation configuration
         private bool _tracePropagationEnabled = true;
@@ -111,8 +119,19 @@ namespace AdbcDrivers.Databricks
         // Shared OAuth token provider for connection-wide token caching
         private OAuthClientCredentialsProvider? _oauthTokenProvider;
 
+        // Shared HttpClient for CloudFetch downloads (created once, reused across queries)
+        private HttpClient? _cloudFetchHttpClient;
+
         // Telemetry
         private IConnectionTelemetry _telemetry = NoOpConnectionTelemetry.Instance;
+        // Stopwatch covering the connection lifetime; started at construction and used to
+        // measure session-open latency for the CREATE_SESSION telemetry event. The wall-clock
+        // time between construction and HandleOpenSessionResponse encompasses transport setup
+        // and the OpenSession RPC. This is wider than the OpenSession RPC alone (which is
+        // what JDBC measures); cross-driver dashboards should account for the difference.
+        private readonly Stopwatch _connectionLifetimeStopwatch = Stopwatch.StartNew();
+        private bool _sessionOpenTelemetryEmitted;
+        private bool _sessionDeleteTelemetryEmitted;
         internal TelemetrySessionContext? TelemetrySession => _telemetry.Session;
 
         /// <summary>
@@ -180,15 +199,11 @@ namespace AdbcDrivers.Databricks
             return tags;
         }
 
-        protected override TCLIService.IAsync CreateTCLIServiceClient(TProtocol protocol)
-        {
-            return new ThreadSafeClient(new TCLIService.Client(protocol));
-        }
-
         private void ValidateProperties()
         {
             _enablePKFK = PropertyHelper.GetBooleanPropertyWithValidation(Properties, DatabricksParameters.EnablePKFK, _enablePKFK);
             _enableMultipleCatalogSupport = PropertyHelper.GetBooleanPropertyWithValidation(Properties, DatabricksParameters.EnableMultipleCatalogSupport, _enableMultipleCatalogSupport);
+            _scopeCurrentCatalog = PropertyHelper.GetBooleanPropertyWithValidation(Properties, DatabricksParameters.ScopeCurrentCatalog, _scopeCurrentCatalog);
             _applySSPWithQueries = PropertyHelper.GetBooleanPropertyWithValidation(Properties, DatabricksParameters.ApplySSPWithQueries, _applySSPWithQueries);
             _enableDirectResults = PropertyHelper.GetBooleanPropertyWithValidation(Properties, DatabricksParameters.EnableDirectResults, _enableDirectResults);
 
@@ -196,8 +211,10 @@ namespace AdbcDrivers.Databricks
             _useCloudFetch = PropertyHelper.GetBooleanPropertyWithValidation(Properties, DatabricksParameters.UseCloudFetch, _useCloudFetch);
             _canDecompressLz4 = PropertyHelper.GetBooleanPropertyWithValidation(Properties, DatabricksParameters.CanDecompressLz4, _canDecompressLz4);
             _useDescTableExtended = PropertyHelper.GetBooleanPropertyWithValidation(Properties, DatabricksParameters.UseDescTableExtended, _useDescTableExtended);
+            _enableFastMetadataQuery = PropertyHelper.GetBooleanPropertyWithValidation(Properties, DatabricksParameters.EnableFastMetadataQuery, _enableFastMetadataQuery);
             _runAsyncInThrift = PropertyHelper.GetBooleanPropertyWithValidation(Properties, DatabricksParameters.EnableRunAsyncInThriftOp, _runAsyncInThrift);
             _enableComplexDatatypeSupport = PropertyHelper.GetBooleanPropertyWithValidation(Properties, DatabricksParameters.EnableComplexDatatypeSupport, _enableComplexDatatypeSupport);
+            _enableGeospatialSupport = PropertyHelper.GetBooleanPropertyWithValidation(Properties, DatabricksParameters.EnableGeospatialSupport, _enableGeospatialSupport);
 
             if (Properties.ContainsKey(DatabricksParameters.MaxBytesPerFile))
             {
@@ -344,6 +361,33 @@ namespace AdbcDrivers.Databricks
         internal TNamespace? DefaultNamespace => _defaultNamespace;
 
         /// <summary>
+        /// Whether statement-level catalog scoping (adbc.databricks.scope_current_catalog) is opted in.
+        /// </summary>
+        internal bool ScopeCurrentCatalog => _scopeCurrentCatalog;
+
+        // The session's current catalog, so a statement-level USE CATALOG (see
+        // DatabricksStatement.EnsureCatalogScopedAsync) is issued only when the target differs —
+        // matching the ODBC driver, which issues USE CATALOG on change, not per query. Seeded once
+        // from the open-time namespace (UpdateCurrentCatalog, called at session open) and thereafter
+        // mutated only by a USE CATALOG the driver itself issues; a user's own USE CATALOG in
+        // native SQL is not observed (accepted, opt-in-only staleness). Volatile for cross-thread
+        // visibility on a shared connection.
+        private string? _currentCatalog;
+
+        /// <summary>
+        /// The session's current catalog, seeded from the open-time namespace and updated whenever
+        /// the driver issues a USE CATALOG on this connection.
+        /// </summary>
+        internal string? CurrentCatalog => Volatile.Read(ref _currentCatalog);
+
+        /// <summary>
+        /// Records the session's current catalog — both the one-time seed from the open-time
+        /// namespace and each subsequent change after the driver issues a USE CATALOG, so a
+        /// statement skips a redundant USE CATALOG to the catalog already in effect.
+        /// </summary>
+        internal void UpdateCurrentCatalog(string? catalog) => Volatile.Write(ref _currentCatalog, HandleSparkCatalog(catalog));
+
+        /// <summary>
         /// Gets the heartbeat interval in seconds for long-running operations.
         /// </summary>
         internal int FetchHeartbeatIntervalSeconds => _fetchHeartbeatIntervalSeconds;
@@ -363,6 +407,44 @@ namespace AdbcDrivers.Databricks
         /// </summary>
         internal bool CanUseDescTableExtended => _useDescTableExtended && ServerProtocolVersion != null && FeatureVersionNegotiator.SupportsDESCTableExtended(ServerProtocolVersion.Value);
 
+        private static readonly System.Text.RegularExpressions.Regex s_warehousePathPattern =
+            new System.Text.RegularExpressions.Regex(@"^/sql/1\.0/(warehouses|endpoints)/[^/]+/?$");
+
+        /// <summary>
+        /// True when the configured connection path targets a DBSQL warehouse
+        /// (/sql/1.0/warehouses/{id} or /sql/1.0/endpoints/{id}). False for general
+        /// clusters (/sql/protocolv1/o/{orgId}/{clusterId}) or when no path is set.
+        /// </summary>
+        internal bool IsWarehousePath
+        {
+            get
+            {
+                string? path = null;
+                if (Properties.TryGetValue(SparkParameters.Path, out string? rawPath) && !string.IsNullOrEmpty(rawPath))
+                {
+                    path = rawPath;
+                    // Only the raw-Path branch can carry a query string; Uri.AbsolutePath strips it.
+                    int q = path!.IndexOf('?');
+                    if (q >= 0) path = path.Substring(0, q);
+                }
+                else if (Properties.TryGetValue(AdbcOptions.Uri, out string? uri)
+                    && !string.IsNullOrEmpty(uri)
+                    && Uri.TryCreate(uri, UriKind.Absolute, out Uri? parsedUri))
+                {
+                    path = parsedUri.AbsolutePath;
+                }
+
+                return !string.IsNullOrEmpty(path) && s_warehousePathPattern.IsMatch(path!);
+            }
+        }
+
+        /// <summary>
+        /// True when the driver should opt into the fast metadata query path. Requires
+        /// both the connection flag and a DBSQL warehouse path; otherwise false.
+        /// See <see cref="DatabricksParameters.EnableFastMetadataQuery"/>.
+        /// </summary>
+        internal bool UseFastMetadataQuery => _enableFastMetadataQuery && IsWarehousePath;
+
         /// <summary>
         /// Gets whether PK/FK metadata call is enabled
         /// </summary>
@@ -377,6 +459,11 @@ namespace AdbcDrivers.Databricks
         /// Whether to return complex types as native Arrow types (true) or JSON strings (false).
         /// </summary>
         internal bool EnableComplexDatatypeSupport => _enableComplexDatatypeSupport;
+
+        /// <summary>
+        /// Whether to return GeoArrow WKB values for GEOMETRY / GEOGRAPHY.
+        /// </summary>
+        internal bool EnableGeospatialSupport => _enableGeospatialSupport;
 
         /// <summary>
         /// Gets a value indicating whether to retry requests that receive retryable responses (408, 502, 503, 504) .
@@ -464,6 +551,10 @@ namespace AdbcDrivers.Databricks
                 _ => Telemetry.Proto.Operation.Types.Type.Unspecified
             };
 
+            // Empty (non-null) tableTypes → match no table types (zero rows); null →
+            // all. This is enforced by the shared HiveServer2 base (see
+            // adbc-drivers/hiveserver2#83), which short-circuits an empty filter before
+            // the RPC. No Databricks-layer handling is required.
             return this.TraceActivity(activity =>
                 _telemetry.ExecuteWithMetadataTelemetry(
                     operationType,
@@ -505,7 +596,8 @@ namespace AdbcDrivers.Databricks
                 databricksStatement.StatementId = new Guid(response.OperationHandle.OperationId.Guid).ToString();
             }
 
-            HttpClient httpClient = HttpClientFactory.CreateCloudFetchHttpClient(Properties);
+            // Reuse the shared CloudFetch HttpClient (created once per connection, disposed with connection)
+            _cloudFetchHttpClient ??= HttpClientFactory.CreateCloudFetchHttpClient(Properties);
             // Forward the in-flight per-statement telemetry context so the operation status poller
             // can populate n_operation_status_calls and operation_status_latency_millis (PECO-2992).
             return new DatabricksCompositeReader(
@@ -513,7 +605,7 @@ namespace AdbcDrivers.Databricks
                 schema,
                 response,
                 isLz4Compressed,
-                httpClient,
+                _cloudFetchHttpClient,
                 telemetryContext: databricksStatement.PendingTelemetryContext);
         }
 
@@ -661,8 +753,56 @@ namespace AdbcDrivers.Databricks
                 await SetSchema(_defaultNamespace.SchemaName);
             }
 
+            // Seed the current-catalog tracker from the open-time namespace so statement-level
+            // catalog scoping (EnsureCatalogScopedAsync) issues USE CATALOG only on a genuine change.
+            UpdateCurrentCatalog(_defaultNamespace?.CatalogName);
+
             // Initialize telemetry after successful session creation
             InitializeTelemetry(activity);
+
+            EmitCreateSessionTelemetry(activity);
+        }
+
+        /// <summary>
+        /// Emits the CREATE_SESSION telemetry event. Internal so unit tests can call this
+        /// directly after injecting a fake <see cref="IConnectionTelemetry"/> via the
+        /// <see cref="TelemetryForTesting"/> seam, without needing to drive a full Thrift
+        /// session-open RPC.
+        /// </summary>
+        internal void EmitCreateSessionTelemetry(Activity? activity = null)
+        {
+            try
+            {
+                long elapsedMs = _connectionLifetimeStopwatch.ElapsedMilliseconds;
+                _telemetry.EmitOperationTelemetry(
+                    Telemetry.Proto.Operation.Types.Type.CreateSession,
+                    Telemetry.Proto.Statement.Types.Type.Unspecified,
+                    statementId: null,
+                    elapsedMs: elapsedMs,
+                    error: null);
+                _sessionOpenTelemetryEmitted = true;
+            }
+            catch (Exception ex)
+            {
+                activity?.AddEvent(new ActivityEvent("telemetry.emit.error",
+                    tags: new ActivityTagsCollection
+                    {
+                        { "error.type", ex.GetType().Name },
+                        { "error.message", ex.Message },
+                        { "operation_type", "CREATE_SESSION" }
+                    }));
+            }
+        }
+
+        /// <summary>
+        /// Test seam allowing unit tests to substitute a fake <see cref="IConnectionTelemetry"/>
+        /// so they can verify the production code calls <c>EmitOperationTelemetry</c> at the
+        /// right lifecycle hooks. Production code never sets this property.
+        /// </summary>
+        internal IConnectionTelemetry TelemetryForTesting
+        {
+            get => _telemetry;
+            set => _telemetry = value;
         }
 
         /// <summary>
@@ -671,16 +811,50 @@ namespace AdbcDrivers.Databricks
         /// </summary>
         private void InitializeTelemetry(Activity? activity = null)
         {
+            // Convert TSessionHandle -> string at the transport boundary so
+            // ConnectionTelemetry.Create stays transport-agnostic. SEA will pass its
+            // server-assigned session id string directly.
+            //
+            // Wrap the byte[] -> Guid conversion locally: `new Guid(byte[])` throws
+            // ArgumentException on a wrong-length array, and that must not propagate
+            // to connection-open.
+            //
+            // Behavior on conversion failure: sessionId stays empty, and
+            // ConnectionTelemetry.Create maps that to SessionId = null on a live
+            // TelemetrySessionContext (see ConnectionTelemetry.cs ~L133). Telemetry
+            // remains enabled — only the session-id field is unset. This is a small,
+            // deliberate behavior change from pre-refactor, where the same conversion
+            // sat inside Create's outer try/catch and a bad GUID returned the NoOp
+            // telemetry instance. Both paths keep the *connection* fail-open; the new
+            // path additionally keeps telemetry on so we still emit driver_connection_params,
+            // driver_system_configuration, and error events for the affected session.
+            string sessionId = string.Empty;
+            try
+            {
+                if (SessionHandle?.SessionId?.Guid != null)
+                {
+                    sessionId = new Guid(SessionHandle.SessionId.Guid).ToString();
+                }
+            }
+            catch
+            {
+                // Intentionally swallowed. Leaves sessionId = string.Empty, which
+                // Create maps to SessionId = null on a live ConnectionTelemetry.
+                // See block comment above for the deliberate behavior choice.
+            }
+
             _telemetry = Telemetry.ConnectionTelemetry.Create(
                 properties: Properties,
                 host: GetHost(),
                 assemblyVersion: s_assemblyVersion,
                 oauthTokenProvider: _oauthTokenProvider,
-                sessionHandle: SessionHandle,
+                sessionId: sessionId,
+                mode: Telemetry.Proto.DriverMode.Types.Type.Thrift,
                 enableDirectResults: _enableDirectResults,
-                useDescTableExtended: _useDescTableExtended,
+                enableComplexDatatypeSupport: _enableComplexDatatypeSupport,
                 connectTimeoutMilliseconds: ConnectTimeoutMilliseconds,
-                activity: activity);
+                activity: activity,
+                enableGeospatialSupport: _enableGeospatialSupport);
         }
 
         // Since Databricks Namespace was introduced in newer versions, we fallback to USE SCHEMA to set default schema
@@ -1011,19 +1185,104 @@ namespace AdbcDrivers.Databricks
         {
             if (disposing)
             {
-                // Clean up telemetry client
-                // This is synchronous because Dispose() cannot be async
-                // We use GetAwaiter().GetResult() to block, which is acceptable in Dispose
-                DisposeTelemetryAsync().GetAwaiter().GetResult();
+                // Dispose the shared CloudFetch HttpClient before closing the session so any
+                // in-flight CloudFetch HTTP work is torn down first (PR #385: concurrent Dispose deadlock fix).
+                _cloudFetchHttpClient?.Dispose();
+                _cloudFetchHttpClient = null;
+
+                // Order matters here:
+                // 1. base.Dispose runs the TCloseSessionReq RPC (in HiveServer2Connection.DisposeClient);
+                //    time it so DELETE_SESSION can report real operation_latency_ms.
+                // 2. Emit DELETE_SESSION with the captured latency (telemetry client is still alive).
+                // 3. Flush + release the telemetry client via DisposeTelemetryAsync so the
+                //    queued event is exported before we return.
+                long closeSessionElapsedMs = 0;
+                Exception? closeSessionError = null;
+                var closeStopwatch = Stopwatch.StartNew();
+                try
+                {
+                    base.Dispose(disposing);
+                }
+                catch (Exception ex)
+                {
+                    closeSessionError = ex;
+                    throw;
+                }
+                finally
+                {
+                    closeStopwatch.Stop();
+                    closeSessionElapsedMs = closeStopwatch.ElapsedMilliseconds;
+                    EmitDeleteSessionTelemetry(closeSessionElapsedMs, closeSessionError);
+
+                    // Clean up telemetry client.
+                    // This is synchronous because Dispose() cannot be async; we block on
+                    // GetAwaiter().GetResult(), which is acceptable in Dispose.
+                    DisposeTelemetryAsync().GetAwaiter().GetResult();
+                }
+                return;
             }
 
             base.Dispose(disposing);
         }
 
         /// <summary>
+        /// Emits the DELETE_SESSION telemetry event when a session was previously opened.
+        /// <paramref name="elapsedMs"/> is the measured duration of <c>base.Dispose</c>,
+        /// which is dominated by the <c>TCloseSessionReq</c> RPC in
+        /// <see cref="AdbcDrivers.HiveServer2.HiveServer2Connection.DisposeClient"/>.
+        /// Idempotent across repeated <see cref="Dispose(bool)"/> calls. Internal for test access.
+        /// </summary>
+        internal void EmitDeleteSessionTelemetry(long elapsedMs = 0, Exception? error = null)
+        {
+            try
+            {
+                if (_sessionOpenTelemetryEmitted && !_sessionDeleteTelemetryEmitted)
+                {
+                    _sessionDeleteTelemetryEmitted = true;
+                    _telemetry.EmitOperationTelemetry(
+                        Telemetry.Proto.Operation.Types.Type.DeleteSession,
+                        Telemetry.Proto.Statement.Types.Type.Unspecified,
+                        statementId: null,
+                        elapsedMs: elapsedMs,
+                        error: error);
+                }
+            }
+            catch (Exception ex)
+            {
+                Activity.Current?.AddEvent(new ActivityEvent("telemetry.emit.error",
+                    tags: new ActivityTagsCollection
+                    {
+                        { "error.type", ex.GetType().Name },
+                        { "error.message", ex.Message },
+                        { "operation_type", "DELETE_SESSION" }
+                    }));
+            }
+        }
+
+        /// <summary>
         /// Disposes telemetry client asynchronously.
         /// </summary>
         private Task DisposeTelemetryAsync() => _telemetry.DisposeAsync();
+
+        /// <summary>
+        /// Statement-facing entry point for emitting telemetry for discrete statement
+        /// operations (CANCEL_STATEMENT, CLOSE_STATEMENT) that don't have their own
+        /// execute path. Delegates to the connection's telemetry implementation.
+        /// </summary>
+        internal void EmitStatementOperationTelemetry(
+            Telemetry.Proto.Operation.Types.Type operationType,
+            Telemetry.Proto.Statement.Types.Type statementType,
+            string? statementId,
+            long elapsedMs,
+            Exception? error)
+        {
+            _telemetry.EmitOperationTelemetry(
+                operationType,
+                statementType,
+                statementId,
+                elapsedMs,
+                error);
+        }
 
         /// <summary>
         /// Gets operating system information.

@@ -44,19 +44,16 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         [Fact]
         public void TestResultCompressionParameterExists()
         {
+            // Deprecated but still a recognized key; validate its stable string value.
+#pragma warning disable CS0618 // Type or member is obsolete
             Assert.Equal("adbc.databricks.rest.result_compression", DatabricksParameters.ResultCompression);
+#pragma warning restore CS0618
         }
 
         [Fact]
         public void TestWaitTimeoutParameterExists()
         {
             Assert.Equal("adbc.databricks.rest.wait_timeout", DatabricksParameters.WaitTimeout);
-        }
-
-        [Fact]
-        public void TestPollingIntervalParameterExists()
-        {
-            Assert.Equal("adbc.databricks.rest.polling_interval_ms", DatabricksParameters.PollingInterval);
         }
 
         [Fact]
@@ -79,14 +76,21 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         }
 
         [Fact]
+        public void TestEnableFastMetadataQueryParameterExists()
+        {
+            Assert.Equal("adbc.databricks.enable_fast_metadata_query", DatabricksParameters.EnableFastMetadataQuery);
+        }
+
+        [Fact]
         public void TestAllRestParametersUseCorrectPrefix()
         {
             // Verify REST-specific parameters use "adbc.databricks.rest." prefix
             Assert.StartsWith("adbc.databricks.rest.", DatabricksParameters.ResultDisposition);
             Assert.StartsWith("adbc.databricks.rest.", DatabricksParameters.ResultFormat);
+#pragma warning disable CS0618 // Type or member is obsolete
             Assert.StartsWith("adbc.databricks.rest.", DatabricksParameters.ResultCompression);
+#pragma warning restore CS0618
             Assert.StartsWith("adbc.databricks.rest.", DatabricksParameters.WaitTimeout);
-            Assert.StartsWith("adbc.databricks.rest.", DatabricksParameters.PollingInterval);
         }
 
         [Fact]

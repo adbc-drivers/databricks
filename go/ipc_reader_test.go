@@ -30,9 +30,12 @@ import (
 	"bytes"
 	"context"
 	"database/sql/driver"
+	"errors"
 	"io"
 	"testing"
 
+	"github.com/adbc-drivers/driverbase-go/driverbase"
+	"github.com/apache/arrow-adbc/go/adbc"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
@@ -47,9 +50,13 @@ type mockIPCStreamIterator struct {
 	streams [][]byte
 	index   int
 	schema  []byte
+	err     error // returned once the streams run out
 }
 
 func (m *mockIPCStreamIterator) Next() (io.Reader, error) {
+	if m.index >= len(m.streams) && m.err != nil {
+		return nil, m.err
+	}
 	if m.index >= len(m.streams) {
 		return nil, io.EOF
 	}
@@ -59,7 +66,7 @@ func (m *mockIPCStreamIterator) Next() (io.Reader, error) {
 }
 
 func (m *mockIPCStreamIterator) HasNext() bool {
-	return m.index < len(m.streams)
+	return m.index < len(m.streams) || m.err != nil
 }
 
 func (m *mockIPCStreamIterator) Close() {
@@ -148,7 +155,7 @@ func TestIPCReaderAdapter(t *testing.T) {
 
 	// Test the IPC reader adapter
 	ctx := context.Background()
-	reader, err := newIPCReaderAdapter(ctx, mockRows)
+	reader, err := newIPCReaderAdapter(ctx, mockRows, driverbase.ErrorHelper{}, "")
 	require.NoError(t, err)
 	defer reader.Release()
 
@@ -198,13 +205,13 @@ func TestIPCReaderAdapterMultipleStreams(t *testing.T) {
 	var streams [][]byte
 	totalRows := 0
 
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		builder := array.NewRecordBuilder(mem, schema)
 
 		// Each batch has different data
 		start := i * 100
 		values := make([]int32, 100)
-		for j := 0; j < 100; j++ {
+		for j := range 100 {
 			values[j] = int32(start + j)
 		}
 		builder.Field(0).(*array.Int32Builder).AppendValues(values, nil)
@@ -245,7 +252,7 @@ func TestIPCReaderAdapterMultipleStreams(t *testing.T) {
 
 	// Test the adapter
 	ctx := context.Background()
-	reader, err := newIPCReaderAdapter(ctx, mockRows)
+	reader, err := newIPCReaderAdapter(ctx, mockRows, driverbase.ErrorHelper{}, "")
 	require.NoError(t, err)
 	defer reader.Release()
 
@@ -266,4 +273,90 @@ func TestIPCReaderAdapterMultipleStreams(t *testing.T) {
 
 	assert.Equal(t, 3, batchCount)
 	assert.Equal(t, 300, rowCount)
+}
+
+func TestIPCReaderAdapterInspectsFetchErrors(t *testing.T) {
+	schema := arrow.NewSchema([]arrow.Field{{Name: "value", Type: arrow.PrimitiveTypes.Int32}}, nil)
+	var stream bytes.Buffer
+	writer := ipc.NewWriter(&stream, ipc.WithSchema(schema))
+	builder := array.NewRecordBuilder(memory.NewGoAllocator(), schema)
+	builder.Field(0).(*array.Int32Builder).Append(1)
+	record := builder.NewRecordBatch()
+	require.NoError(t, writer.Write(record))
+	require.NoError(t, writer.Close())
+	record.Release()
+	builder.Release()
+
+	errorHelper := driverbase.ErrorHelper{ErrorInspector: DatabricksErrorInspector{}}
+	status := func(err error) adbc.Status {
+		var adbcErr adbc.Error
+		require.True(t, errors.As(err, &adbcErr), "not an ADBC error: %v", err)
+		return adbcErr.Code
+	}
+
+	t.Run("first batch", func(t *testing.T) {
+		rows := &mockRows{iterator: &mockIPCStreamIterator{err: context.Canceled}}
+		_, err := newIPCReaderAdapter(context.Background(), rows, errorHelper, "")
+		assert.Equal(t, adbc.StatusCancelled, status(err))
+	})
+
+	t.Run("later batch", func(t *testing.T) {
+		iterator := &mockIPCStreamIterator{streams: [][]byte{stream.Bytes()}, err: context.DeadlineExceeded}
+		reader, err := newIPCReaderAdapter(context.Background(), &mockRows{iterator: iterator}, errorHelper, "")
+		require.NoError(t, err)
+		defer reader.Release()
+		for reader.Next() {
+		}
+		assert.Equal(t, adbc.StatusTimeout, status(reader.Err()))
+	})
+}
+
+// TestIPCReaderAdapterStreamErrors checks that a stream that fails part way
+// reports an error instead of ending the results early, and that an empty
+// stream does not end them either.
+func TestIPCReaderAdapterStreamErrors(t *testing.T) {
+	schema := arrow.NewSchema([]arrow.Field{{Name: "value", Type: arrow.PrimitiveTypes.Int32}}, nil)
+	writeStream := func(values ...int32) []byte {
+		var stream bytes.Buffer
+		writer := ipc.NewWriter(&stream, ipc.WithSchema(schema))
+		for _, v := range values {
+			builder := array.NewRecordBuilder(memory.NewGoAllocator(), schema)
+			builder.Field(0).(*array.Int32Builder).Append(v)
+			record := builder.NewRecordBatch()
+			require.NoError(t, writer.Write(record))
+			record.Release()
+			builder.Release()
+		}
+		require.NoError(t, writer.Close())
+		return stream.Bytes()
+	}
+	read := func(streams ...[]byte) ([]int32, error) {
+		iterator := &mockIPCStreamIterator{streams: streams}
+		reader, err := newIPCReaderAdapter(context.Background(), &mockRows{iterator: iterator}, driverbase.ErrorHelper{}, "")
+		require.NoError(t, err)
+		defer reader.Release()
+		var values []int32
+		for reader.Next() {
+			col := reader.RecordBatch().Column(0).(*array.Int32)
+			for i := range col.Len() {
+				values = append(values, col.Value(i))
+			}
+		}
+		return values, reader.Err()
+	}
+
+	t.Run("truncated stream", func(t *testing.T) {
+		full := writeStream(1, 2)
+		// Cut the stream inside its second batch.
+		truncated := full[:len(full)-20]
+		values, err := read(truncated, writeStream(3))
+		require.Error(t, err)
+		assert.Equal(t, []int32{1}, values)
+	})
+
+	t.Run("empty stream", func(t *testing.T) {
+		values, err := read(writeStream(1), writeStream(), writeStream(2))
+		require.NoError(t, err)
+		assert.Equal(t, []int32{1, 2}, values)
+	})
 }

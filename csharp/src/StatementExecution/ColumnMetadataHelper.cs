@@ -91,39 +91,39 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
         internal static string GetBaseTypeName(string typeName)
         {
-            if (SqlTypeNameParser<SqlTypeNameParserResult>.TryParse(typeName, out SqlTypeNameParserResult? result))
-            {
-                return result!.BaseTypeName;
-            }
+            // Databricks-specific aliases the shared parser does not model. Checked first
+            // because these names (BYTE/SHORT/LONG) are not parseable, so Parse below would
+            // otherwise strip-fall-back to the alias itself instead of its canonical base.
             string upper = typeName.Trim().ToUpperInvariant();
             if (s_aliasToBaseType.TryGetValue(upper, out string? canonical))
                 return canonical;
-            return upper;
+            // Parse returns the matched parser's base name for a recognized type, or a
+            // stripped, upper-cased fallback for a type the registry does not model
+            // (e.g. "geometry(0)" -> "GEOMETRY"), matching SparkConnection's Thrift path so
+            // both metadata paths report an identical BASE_TYPE_NAME. Parse never throws for
+            // the generic result type.
+            return SqlTypeNameParser<SqlTypeNameParserResult>.Parse(typeName).BaseTypeName;
         }
-
-        // Corrections applied on top of GetBaseTypeName to produce the exact names
-        // the Thrift server embeds in Spark:DataType:SqlName Arrow metadata.
-        private static readonly Dictionary<string, string> s_sparkSqlNameOverrides = new(StringComparer.OrdinalIgnoreCase)
-        {
-            { "INTEGER", "INT" },
-            { "REAL", "FLOAT" },
-        };
 
         /// <summary>
-        /// Returns the Spark:DataType:SqlName value for Arrow field metadata.
-        /// Uses the same SqlTypeNameParser as GetBaseTypeName, then applies overrides
-        /// for INTEGER→INT and REAL→FLOAT. TIMESTAMP_NTZ collapses to TIMESTAMP
-        /// (matching the Thrift server and Power BI connector expectations).
+        /// Arrow field metadata key that carries the Spark SQL type name for a column,
+        /// e.g. <c>"INTERVAL YEAR TO MONTH"</c>, <c>"ARRAY&lt;INT&gt;"</c>, <c>"TIMESTAMP_NTZ"</c>.
+        ///
+        /// <para>
+        /// For Thrift results the Databricks server embeds this key directly inside the
+        /// Arrow IPC field metadata. For SEA results we embed it ourselves using
+        /// <c>column.TypeText</c> from the manifest, which matches the Thrift server's
+        /// values exactly (verified on live warehouse). Downstream stream wrappers
+        /// (<see cref="IntervalSerializingStream"/>, <see cref="ComplexTypeSerializingStream"/>)
+        /// can rely on it being present regardless of result path.
+        /// </para>
+        ///
+        /// <para>
+        /// Mirrors <c>ARROW_METADATA_KEY</c> in the JDBC driver
+        /// (<c>DatabricksJdbcConstants.java</c>).
+        /// </para>
         /// </summary>
-        internal static string GetSparkSqlName(string typeName)
-        {
-            string baseName = GetBaseTypeName(typeName);
-
-            if (s_sparkSqlNameOverrides.TryGetValue(baseName, out string? overridden))
-                return overridden;
-
-            return baseName;
-        }
+        internal const string ArrowMetadataKey = "Spark:DataType:SqlName";
 
         internal static int? GetColumnSizeDefault(string typeName)
         {
@@ -184,6 +184,24 @@ namespace AdbcDrivers.Databricks.StatementExecution
             };
         }
 
+        internal static (long ColumnSize, long DecimalDigits) NormalizePrecisionAndScale(
+            string? typeName, long? columnSize, long? decimalDigits)
+        {
+            if (typeName != null)
+            {
+                string baseName = GetBaseTypeName(typeName);
+                if (baseName is "DECIMAL" or "NUMERIC")
+                {
+                    columnSize = GetColumnSizeDefault(typeName);
+                    decimalDigits = GetDecimalDigitsDefault(typeName);
+                }
+                else if (s_charBaseTypes.Contains(baseName))
+                    columnSize = GetColumnSizeDefault(typeName);
+            }
+            // Thrift defaults null sizes and digits to zero before type-specific overrides.
+            return (columnSize ?? 0, decimalDigits ?? 0);
+        }
+
         internal static int? GetBufferLength(string typeName)
         {
             string baseName = GetBaseTypeName(typeName);
@@ -242,19 +260,21 @@ namespace AdbcDrivers.Databricks.StatementExecution
             int ordinalPosition,
             bool isNullable = true,
             string? comment = null,
-            string? columnDefault = null)
+            string? columnDefault = null,
+            bool isAutoIncrement = false)
         {
             tableInfo.ColumnName.Add(columnName);
             tableInfo.TypeName.Add(typeName);
             tableInfo.ColType.Add(GetDataTypeCode(typeName));
             tableInfo.BaseTypeName.Add(GetBaseTypeName(typeName));
-            tableInfo.Precision.Add(GetColumnSizeDefault(typeName));
-            int? scale = GetDecimalDigitsDefault(typeName);
-            tableInfo.Scale.Add(scale.HasValue ? (short)scale.Value : null);
+            var precisionAndScale = NormalizePrecisionAndScale(
+                typeName, GetColumnSizeDefault(typeName), GetDecimalDigitsDefault(typeName));
+            tableInfo.Precision.Add(checked((int)precisionAndScale.ColumnSize));
+            tableInfo.Scale.Add((short)precisionAndScale.DecimalDigits);
             tableInfo.OrdinalPosition.Add(ordinalPosition);
             tableInfo.Nullable.Add(isNullable ? (short)1 : (short)0);
             tableInfo.IsNullable.Add(isNullable ? "YES" : "NO");
-            tableInfo.IsAutoIncrement.Add(false);
+            tableInfo.IsAutoIncrement.Add(isAutoIncrement);
             tableInfo.ColumnDefault.Add(columnDefault ?? "");
         }
 

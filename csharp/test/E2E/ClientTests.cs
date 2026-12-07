@@ -29,6 +29,10 @@ using Xunit.Abstractions;
 
 namespace AdbcDrivers.Databricks.Tests
 {
+    // The orderer is declared on the abstract base, but xUnit applies
+    // [TestCaseOrderer] from the concrete class — set it here so [Order(N)]
+    // is honored. See comment in DriverTests.cs for details.
+    [TestCaseOrderer("Apache.Arrow.Adbc.Tests.Xunit.TestOrderer", "Apache.Arrow.Adbc.Tests")]
     public class ClientTests : ClientTests<DatabricksTestConfiguration, DatabricksTestEnvironment>
     {
         public ClientTests(ITestOutputHelper? outputHelper)
@@ -48,11 +52,9 @@ namespace AdbcDrivers.Databricks.Tests
             base.CanClientExecuteUpdate();
         }
 
-        // TODO: PECO-3006 - SEA CanClientExecuteQuery returns 0 rows
         [SkippableFact, Order(3)]
         public override void CanClientExecuteQuery()
         {
-            Skip.If(TestConfiguration.Protocol == "rest", "SEA CanClientExecuteQuery returns 0 rows (PECO-3006)");
             base.CanClientExecuteQuery();
         }
 

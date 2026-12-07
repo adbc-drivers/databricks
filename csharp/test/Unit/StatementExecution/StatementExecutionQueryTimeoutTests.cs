@@ -63,12 +63,17 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
 
         private StatementExecutionStatement CreateStatement(int queryTimeoutSeconds, int pollingIntervalMs = 50)
         {
+            return CreateStatement(queryTimeoutSeconds.ToString(), pollingIntervalMs);
+        }
+
+        private StatementExecutionStatement CreateStatement(string queryTimeoutSeconds, int pollingIntervalMs = 50)
+        {
             var properties = new Dictionary<string, string>
             {
                 { SparkParameters.HostName, "test.databricks.com" },
                 { DatabricksParameters.WarehouseId, "wh-1" },
                 { SparkParameters.AccessToken, "token" },
-                { ApacheParameters.QueryTimeoutSeconds, queryTimeoutSeconds.ToString() }
+                { ApacheParameters.QueryTimeoutSeconds, queryTimeoutSeconds }
             };
 
             var connection = new StatementExecutionConnection(properties, _httpClient);
@@ -82,7 +87,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
                 resultDisposition: "INLINE_OR_EXTERNAL_LINKS",
                 resultFormat: "ARROW_STREAM",
                 resultCompression: null,
-                waitTimeoutSeconds: 0,
+                waitTimeout: "0s",
                 pollingIntervalMs: pollingIntervalMs,
                 properties: properties,
                 recyclableMemoryStreamManager: _memoryManager,
@@ -92,6 +97,40 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
 
             stmt.SqlQuery = "SELECT 1";
             return stmt;
+        }
+
+        [Theory]
+        [InlineData("zero")]
+        [InlineData("-2147483648")]
+        [InlineData("2147483648")]
+        [InlineData("-1")]
+        public void ConnectionProperty_InvalidQueryTimeout_ThrowsArgumentOutOfRangeException(string value)
+        {
+            Assert.Throws<ArgumentOutOfRangeException>(() => CreateStatement(value));
+        }
+
+        [Theory]
+        [InlineData("0")]
+        [InlineData("1")]
+        [InlineData("2147483647")]
+        public void SetOption_ValidQueryTimeout_DoesNotThrow(string value)
+        {
+            using var statement = CreateStatement(queryTimeoutSeconds: 30);
+
+            statement.SetOption(ApacheParameters.QueryTimeoutSeconds, value);
+        }
+
+        [Theory]
+        [InlineData("zero")]
+        [InlineData("-2147483648")]
+        [InlineData("2147483648")]
+        [InlineData("-1")]
+        public void SetOption_InvalidQueryTimeout_ThrowsArgumentOutOfRangeException(string value)
+        {
+            using var statement = CreateStatement(queryTimeoutSeconds: 30);
+
+            Assert.Throws<ArgumentOutOfRangeException>(() =>
+                statement.SetOption(ApacheParameters.QueryTimeoutSeconds, value));
         }
 
         private void SetupExecuteReturnsRunning()
@@ -156,7 +195,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
         }
 
         [Fact]
-        public async Task ExecuteQueryAsync_TimeoutExpires_ThrowsAdbcExceptionAndCancelsStatement()
+        public async Task ExecuteQueryAsync_TimeoutExpires_ThrowsTimeoutExceptionAndCancelsStatement()
         {
             SetupExecuteReturnsRunning();
 
@@ -175,7 +214,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
 
             using var stmt = CreateStatement(queryTimeoutSeconds: 1, pollingIntervalMs: 50);
 
-            var ex = await Assert.ThrowsAsync<AdbcException>(() =>
+            var ex = await Assert.ThrowsAsync<TimeoutException>(() =>
                 stmt.ExecuteQueryAsync(CancellationToken.None));
 
             Assert.Contains("timed out", ex.Message, StringComparison.OrdinalIgnoreCase);
@@ -243,7 +282,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
         }
 
         [Fact]
-        public async Task ExecuteUpdateAsync_TimeoutExpires_ThrowsAdbcExceptionAndCancelsStatement()
+        public async Task ExecuteUpdateAsync_TimeoutExpires_ThrowsTimeoutExceptionAndCancelsStatement()
         {
             SetupExecuteReturnsRunning();
 
@@ -261,7 +300,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
 
             using var stmt = CreateStatement(queryTimeoutSeconds: 1, pollingIntervalMs: 50);
 
-            var ex = await Assert.ThrowsAsync<AdbcException>(() =>
+            var ex = await Assert.ThrowsAsync<TimeoutException>(() =>
                 stmt.ExecuteUpdateAsync(CancellationToken.None));
 
             Assert.Contains("timed out", ex.Message, StringComparison.OrdinalIgnoreCase);
@@ -290,7 +329,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
 
             using var stmt = CreateStatement(queryTimeoutSeconds: 1, pollingIntervalMs: 50);
 
-            var ex = await Assert.ThrowsAsync<AdbcException>(() =>
+            var ex = await Assert.ThrowsAsync<TimeoutException>(() =>
                 stmt.ExecuteQueryAsync(CancellationToken.None));
 
             Assert.Contains("timed out", ex.Message, StringComparison.OrdinalIgnoreCase);
