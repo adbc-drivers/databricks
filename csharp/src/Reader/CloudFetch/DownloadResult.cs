@@ -37,6 +37,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
         private readonly TaskCompletionSource<bool> _downloadCompletionSource;
         private readonly ICloudFetchMemoryBufferManager _memoryManager;
         private Stream? _dataStream;
+        private readonly object _lock = new object();
         private bool _isDisposed;
         private long _size;
         private string _fileUrl;
@@ -179,46 +180,63 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
         /// <inheritdoc />
         public void SetCompleted(Stream dataStream, long size)
         {
-            ThrowIfDisposed();
-            _dataStream = dataStream ?? throw new ArgumentNullException(nameof(dataStream));
-            _downloadCompletionSource.TrySetResult(true);
-            _size = size;
+            lock (_lock)
+            {
+                if (_isDisposed)
+                {
+                    dataStream?.Dispose();
+                    return;
+                }
+                _dataStream = dataStream ?? throw new ArgumentNullException(nameof(dataStream));
+                _downloadCompletionSource.TrySetResult(true);
+                _size = size;
+            }
         }
 
         /// <inheritdoc />
         public void SetFailed(Exception exception)
         {
-            ThrowIfDisposed();
-            _downloadCompletionSource.TrySetException(exception ?? throw new ArgumentNullException(nameof(exception)));
+            lock (_lock)
+            {
+                if (_isDisposed)
+                {
+                    return;
+                }
+                _downloadCompletionSource.TrySetException(exception ?? throw new ArgumentNullException(nameof(exception)));
+                _ = _downloadCompletionSource.Task.Exception; // marks the fault observed; awaiters still get it
+            }
         }
 
         /// <inheritdoc />
         public void Dispose()
         {
-            if (_isDisposed)
+            lock (_lock)
             {
-                return;
-            }
-
-            if (_dataStream != null)
-            {
-                _dataStream.Dispose();
-                _dataStream = null;
-
-                // Release memory back to the manager
-                if (_size > 0)
+                if (_isDisposed)
                 {
-                    _memoryManager.ReleaseMemory(_size);
+                    return;
                 }
-            }
 
-            // Ensure any waiting tasks are completed if not already
-            if (!_downloadCompletionSource.Task.IsCompleted)
-            {
-                _downloadCompletionSource.TrySetCanceled();
-            }
+                if (_dataStream != null)
+                {
+                    _dataStream.Dispose();
+                    _dataStream = null;
 
-            _isDisposed = true;
+                    // Release memory back to the manager
+                    if (_size > 0)
+                    {
+                        _memoryManager.ReleaseMemory(_size);
+                    }
+                }
+
+                // Ensure any waiting tasks are completed if not already
+                if (!_downloadCompletionSource.Task.IsCompleted)
+                {
+                    _downloadCompletionSource.TrySetCanceled();
+                }
+
+                _isDisposed = true;
+            }
         }
 
         private void ThrowIfDisposed()
