@@ -46,6 +46,7 @@ import (
 
 const (
 	DEFAULT_PORT           = 443
+	DEFAULT_RETRY_COUNT    = 4 // databricks-sql-go's default
 	DEFAULT_RETRY_WAIT_MIN = 1 * time.Second
 	DEFAULT_RETRY_WAIT_MAX = 30 * time.Second
 )
@@ -66,11 +67,12 @@ type databaseImpl struct {
 	port           int
 	catalog        string
 	schema         string
+	userAgent      string
 
 	// Query options
 	queryTimeout        time.Duration
 	maxRows             int
-	queryRetryCount     int
+	queryRetryCount     *int // nil keeps databricks-sql-go's default
 	downloadThreadCount int
 
 	// TLS/SSL options
@@ -87,6 +89,14 @@ type databaseImpl struct {
 
 	// Default query tags, keyed by tag name
 	queryTags map[string]string
+
+	// Session parameters, keyed by parameter name
+	sessionParams map[string]string
+
+	// Azure service principal options
+	azureClientID     string
+	azureClientSecret string
+	azureTenantID     string
 
 	// OIDC token federation options
 	oidcClientID      string
@@ -133,6 +143,10 @@ func (d *databaseImpl) resolveConnectionOptions() ([]dbsql.ConnOption, error) {
 		opts = append(opts, dbsql.WithInitialNamespace(d.catalog, d.schema))
 	}
 
+	if d.userAgent != "" {
+		opts = append(opts, dbsql.WithUserAgentEntry(d.userAgent))
+	}
+
 	if d.queryTimeout > 0 {
 		opts = append(opts, dbsql.WithTimeout(d.queryTimeout))
 	}
@@ -140,8 +154,8 @@ func (d *databaseImpl) resolveConnectionOptions() ([]dbsql.ConnOption, error) {
 	if d.maxRows > 0 {
 		opts = append(opts, dbsql.WithMaxRows(int(d.maxRows)))
 	}
-	if d.queryRetryCount >= 0 {
-		opts = append(opts, dbsql.WithRetries(d.queryRetryCount, DEFAULT_RETRY_WAIT_MIN, DEFAULT_RETRY_WAIT_MAX))
+	if d.queryRetryCount != nil && *d.queryRetryCount >= 0 {
+		opts = append(opts, dbsql.WithRetries(*d.queryRetryCount, DEFAULT_RETRY_WAIT_MIN, DEFAULT_RETRY_WAIT_MAX))
 	}
 	if d.downloadThreadCount > 0 {
 		opts = append(opts, dbsql.WithMaxDownloadThreads(d.downloadThreadCount))
@@ -151,11 +165,31 @@ func (d *databaseImpl) resolveConnectionOptions() ([]dbsql.ConnOption, error) {
 		opts = append(opts, dbsql.WithTransport(transport))
 	}
 
+	// Before the query tags: WithSessionParams replaces the session parameters
+	// and WithQueryTags then adds QUERY_TAGS to them.
+	if params := d.resolveSessionParams(); len(params) > 0 {
+		opts = append(opts, dbsql.WithSessionParams(params))
+	}
+
 	if len(d.queryTags) > 0 {
 		opts = append(opts, dbsql.WithQueryTags(d.queryTags))
 	}
 
 	return opts, nil
+}
+
+// resolveSessionParams returns a copy of the session parameters to send, as
+// databricks-sql-go adds QUERY_TAGS to the map it is given. When query tags are
+// set they are sent as QUERY_TAGS, so a QUERY_TAGS session parameter in any
+// letter case is left out: Databricks reads parameter names case-insensitively.
+func (d *databaseImpl) resolveSessionParams() map[string]string {
+	params := maps.Clone(d.sessionParams)
+	if len(d.queryTags) > 0 {
+		maps.DeleteFunc(params, func(name, _ string) bool {
+			return strings.EqualFold(name, "QUERY_TAGS")
+		})
+	}
+	return params
 }
 
 // customTransport returns the HTTP transport for the TLS settings (a custom
@@ -328,6 +362,8 @@ func (d *databaseImpl) GetOption(ctx context.Context, key string) (string, error
 		return d.catalog, nil
 	case OptionSchema:
 		return d.schema, nil
+	case OptionUserAgent:
+		return d.userAgent, nil
 	case OptionQueryTimeout:
 		if d.queryTimeout > 0 {
 			return d.queryTimeout.String(), nil
@@ -339,10 +375,10 @@ func (d *databaseImpl) GetOption(ctx context.Context, key string) (string, error
 		}
 		return "", nil
 	case OptionQueryRetryCount:
-		if d.queryRetryCount > 0 {
-			return strconv.Itoa(d.queryRetryCount), nil
+		if d.queryRetryCount != nil && *d.queryRetryCount >= 0 {
+			return strconv.Itoa(*d.queryRetryCount), nil
 		}
-		return "", nil
+		return strconv.Itoa(DEFAULT_RETRY_COUNT), nil
 	case OptionDownloadThreadCount:
 		if d.downloadThreadCount > 0 {
 			return strconv.Itoa(d.downloadThreadCount), nil
@@ -360,11 +396,23 @@ func (d *databaseImpl) GetOption(ctx context.Context, key string) (string, error
 		return strings.Join(d.oauthScopes, " "), nil
 	case OptionOAuthRefreshToken:
 		return d.oauthRefreshToken, nil
+	case OptionAzureClientID:
+		return d.azureClientID, nil
+	case OptionAzureClientSecret:
+		return d.azureClientSecret, nil
+	case OptionAzureTenantID:
+		return d.azureTenantID, nil
 	case OptionOIDCClientID:
 		return d.oidcClientID, nil
 	case OptionOIDCTokenFilepath:
 		return d.oidcTokenFilepath, nil
 	default:
+		if name, ok := strings.CutPrefix(key, OptionSessionParamPrefix); ok {
+			if v, ok := d.sessionParams[name]; ok {
+				return v, nil
+			}
+			return "", d.ErrorHelper.Errorf(adbc.StatusNotFound, "session parameter not set: %s", name)
+		}
 		if name, ok := queryTagName(key); ok {
 			if v, ok := d.queryTags[name]; ok {
 				return v, nil
@@ -447,6 +495,8 @@ func (d *databaseImpl) SetOption(ctx context.Context, key, value string) error {
 		d.catalog = value
 	case OptionSchema:
 		d.schema = value
+	case OptionUserAgent:
+		d.userAgent = value
 	case OptionQueryTimeout:
 		if value != "" {
 			timeout, err := time.ParseDuration(value)
@@ -478,7 +528,7 @@ func (d *databaseImpl) SetOption(ctx context.Context, key, value string) error {
 					Msg:  fmt.Sprintf("invalid query retry count: %v", err),
 				}
 			}
-			d.queryRetryCount = retryCount
+			d.queryRetryCount = new(retryCount)
 		}
 	case OptionDownloadThreadCount:
 		if value != "" {
@@ -550,11 +600,34 @@ func (d *databaseImpl) SetOption(ctx context.Context, key, value string) error {
 		d.oauthScopes = scopes
 	case OptionOAuthRefreshToken:
 		d.oauthRefreshToken = value
+	case OptionAzureClientID:
+		d.azureClientID = value
+	case OptionAzureClientSecret:
+		d.azureClientSecret = value
+	case OptionAzureTenantID:
+		d.azureTenantID = value
 	case OptionOIDCClientID:
 		d.oidcClientID = value
 	case OptionOIDCTokenFilepath:
 		d.oidcTokenFilepath = value
 	default:
+		if name, ok := strings.CutPrefix(key, OptionSessionParamPrefix); ok {
+			if strings.TrimSpace(name) == "" {
+				return d.ErrorHelper.Errorf(adbc.StatusInvalidArgument, "session parameter name is required, e.g. '%sansi_mode'", OptionSessionParamPrefix)
+			}
+			// Databricks reads parameter names case-insensitively, so names
+			// that differ only in case would send the same parameter twice.
+			for set := range d.sessionParams {
+				if set != name && strings.EqualFold(set, name) {
+					return d.ErrorHelper.Errorf(adbc.StatusInvalidArgument, "session parameter %q is already set as %q", name, set)
+				}
+			}
+			if d.sessionParams == nil {
+				d.sessionParams = make(map[string]string)
+			}
+			d.sessionParams[name] = value
+			return nil
+		}
 		if name, ok := queryTagName(key); ok {
 			return d.setQueryTag(name, value)
 		}

@@ -50,6 +50,10 @@ class DatabricksQuirks(model.DriverQuirks):
         statement_rows_affected_ddl=True,
         current_catalog="main",
         current_schema="adbc_testing",
+        supported_info_fields={
+            "sql_catalog_term": "catalog",
+            "sql_schema_term": "schema",
+        },
         supported_xdbc_fields=[],
     )
     setup = model.DriverSetup(

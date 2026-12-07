@@ -39,6 +39,7 @@ import (
 
 	"github.com/adbc-drivers/driverbase-go/driverbase"
 	"github.com/apache/arrow-adbc/go/adbc"
+	"github.com/apache/arrow-go/v18/arrow/flight/flightsql"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/rs/zerolog"
 )
@@ -51,6 +52,7 @@ const (
 	OptionPort           = "databricks.port"
 	OptionCatalog        = "databricks.catalog"
 	OptionSchema         = "databricks.schema"
+	OptionUserAgent      = "databricks.user_agent"
 
 	// Query options
 	OptionQueryTimeout        = "databricks.query.timeout"
@@ -69,16 +71,27 @@ const (
 	OptionValueAuthTypeOAuthM2M = "oauth-m2m"
 	OptionValueAuthTypeOIDC     = "oidc"
 
+	OptionValueAuthTypeAzureClientSecret = "azure-client-secret"
+
 	// OAuth options
 	OptionOAuthClientID     = "databricks.oauth.client_id"
 	OptionOAuthClientSecret = "databricks.oauth.client_secret"
 	OptionOAuthScopes       = "databricks.oauth.scopes"
 	OptionOAuthRefreshToken = "databricks.oauth.refresh_token"
 
+	// Session parameters sent when the session opens, e.g.
+	// "databricks.session_param.ansi_mode".
+	OptionSessionParamPrefix = "databricks.session_param."
+
 	// Query tags attached to executed statements, e.g. "databricks.query.query_tag.team".
 	// Settable on the database (defaults), the connection and a statement; each level
 	// overrides the one before it per tag.
 	OptionQueryTagPrefix = "databricks.query.query_tag."
+
+	// Azure service principal (Microsoft Entra ID) options, auth type azure-client-secret
+	OptionAzureClientID     = "databricks.azure.client_id"
+	OptionAzureClientSecret = "databricks.azure.client_secret"
+	OptionAzureTenantID     = "databricks.azure.tenant_id"
 
 	// OIDC token federation options (auth type oidc)
 	OptionOIDCClientID      = "databricks.oidc.client_id"
@@ -102,9 +115,11 @@ type driverImpl struct {
 func NewDriver(alloc memory.Allocator) driverbase.DriverWithContext {
 	info := driverbase.DefaultDriverInfo("Databricks")
 
-	if err := info.RegisterInfoCode(adbc.InfoDriverName, "ADBC Driver Foundry Driver for Databricks"); err != nil {
-		panic(err)
-	}
+	info.MustRegister(map[adbc.InfoCode]any{
+		adbc.InfoDriverName:                         "ADBC Driver Foundry Driver for Databricks",
+		adbc.InfoCode(flightsql.SqlInfoCatalogTerm): "catalog",
+		adbc.InfoCode(flightsql.SqlInfoSchemaTerm):  "schema",
+	})
 
 	base := driverbase.NewDriverImplBase(info, alloc)
 	base.ErrorHelper.ErrorInspector = DatabricksErrorInspector{}
