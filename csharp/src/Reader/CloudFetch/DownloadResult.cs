@@ -203,6 +203,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                     return;
                 }
                 _downloadCompletionSource.TrySetException(exception ?? throw new ArgumentNullException(nameof(exception)));
+                _ = _downloadCompletionSource.Task.Exception; // marks the fault observed; awaiters still get it
             }
         }
 
@@ -232,10 +233,6 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                 if (!_downloadCompletionSource.Task.IsCompleted)
                 {
                     _downloadCompletionSource.TrySetCanceled();
-                }
-                else if (_downloadCompletionSource.Task.IsFaulted)
-                {
-                    _ = _downloadCompletionSource.Task.Exception; // marks the fault observed
                 }
 
                 _isDisposed = true;

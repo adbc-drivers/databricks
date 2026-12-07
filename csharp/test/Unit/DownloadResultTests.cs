@@ -64,7 +64,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         }
 
         [Fact]
-        public void Dispose_AfterSetFailed_ObservesTheFault()
+        public void SetFailed_WithoutAwaiter_DoesNotRaiseUnobservedTaskException()
         {
             var message = Guid.NewGuid().ToString();
             bool unobserved = false;
@@ -73,7 +73,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             TaskScheduler.UnobservedTaskException += handler;
             try
             {
-                FailAndDispose(message);
+                Fail(message);
                 GC.Collect();
                 GC.WaitForPendingFinalizers();
                 GC.Collect();
@@ -87,11 +87,15 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private static void FailAndDispose(string message)
+        private static void Fail(string message) => NewResult().SetFailed(new InvalidOperationException(message));
+
+        [Fact]
+        public async Task SetFailed_AwaiterStillGetsTheException()
         {
             var result = NewResult();
-            result.SetFailed(new InvalidOperationException(message));
-            result.Dispose();
+            result.SetFailed(new InvalidOperationException("boom"));
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() => result.DownloadCompletedTask);
         }
     }
 }
