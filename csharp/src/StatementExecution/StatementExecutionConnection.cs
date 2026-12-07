@@ -143,8 +143,6 @@ namespace AdbcDrivers.Databricks.StatementExecution
             _properties = properties ?? throw new ArgumentNullException(nameof(properties));
             _ownsHttpClient = ownsHttpClient;
 
-            TryInitTracerProvider(out _fileActivityListener);
-
             // Parse configuration - check for URI first (same as Thrift protocol)
             properties.TryGetValue(AdbcOptions.Uri, out var uri);
             properties.TryGetValue(SparkParameters.HostName, out var hostName);
@@ -251,6 +249,10 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
             // Create REST API client
             _client = new StatementExecutionClient(_httpClient, baseUrl);
+
+            // Start the local-trace listener last: everything above can throw, and a constructor that
+            // throws is never disposed, so an earlier start would leak the globally registered listener.
+            TryInitTracerProvider(out _fileActivityListener);
         }
 
         /// <summary>

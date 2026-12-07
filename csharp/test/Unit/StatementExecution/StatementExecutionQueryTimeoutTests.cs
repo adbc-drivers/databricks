@@ -15,13 +15,17 @@
 */
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using AdbcDrivers.Databricks.StatementExecution;
+using AdbcDrivers.Databricks.Telemetry.TagDefinitions;
 using AdbcDrivers.HiveServer2;
 using Apache.Arrow.Adbc;
 using AdbcDrivers.HiveServer2.Spark;
@@ -171,6 +175,48 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
 
             Assert.NotNull(result);
             Assert.Equal(0, result.RowCount);
+        }
+
+        [Fact]
+        public async Task ExecuteQueryAsync_EmitsExecuteAndPollSpans()
+        {
+            SetupExecuteReturnsRunning();
+            var callCount = 0;
+            _mockClient
+                .Setup(c => c.GetStatementAsync(StatementId, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(() => ++callCount == 1
+                    ? new GetStatementResponse { StatementId = StatementId, Status = new StatementStatus { State = "RUNNING" } }
+                    : new GetStatementResponse
+                    {
+                        StatementId = StatementId,
+                        Status = new StatementStatus { State = "SUCCEEDED" },
+                        Manifest = new ResultManifest { Format = "ARROW_STREAM", Chunks = new List<ResultChunk>() }
+                    });
+
+            var stopped = new ConcurrentQueue<Activity>();
+            using var listener = new ActivityListener
+            {
+                ShouldListenTo = source => source.Name == "AdbcDrivers.Databricks",
+                Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+                ActivityStopped = stopped.Enqueue
+            };
+            ActivitySource.AddActivityListener(listener);
+
+            using var stmt = CreateStatement(queryTimeoutSeconds: 0);
+            await stmt.ExecuteQueryAsync(CancellationToken.None);
+
+            Activity execute = Assert.Single(stopped, a =>
+                a.OperationName.EndsWith(".ExecuteQueryInternalAsync")
+                && Equals(a.GetTagItem(StatementExecutionEvent.StatementId), StatementId));
+            Assert.Equal("ARROW_STREAM", execute.GetTagItem(StatementExecutionEvent.ResultFormat));
+            Assert.Equal(false, execute.GetTagItem(StatementExecutionEvent.ResultCompressionEnabled));
+            Assert.Contains(execute.Events, e => e.Name == "statement.execute.submitted");
+            Assert.Contains(execute.Events, e => e.Name == "statement.execute.completed");
+
+            var polls = stopped.Where(a => a.OperationName == "PollOperationStatus" && a.ParentSpanId == execute.SpanId).ToList();
+            Assert.Equal(2, polls.Count);
+            Assert.All(polls, p => Assert.NotNull(p.GetTagItem(StatementExecutionEvent.PollLatencyMs)));
+            Assert.Contains(polls, p => Equals(p.GetTagItem(StatementExecutionEvent.PollCount), 2));
         }
 
         [Fact]

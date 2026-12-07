@@ -400,12 +400,12 @@ namespace AdbcDrivers.Databricks.StatementExecution
         {
             // Named span so the SEA execute path is traced like Thrift's ExecuteQueryAsyncInternal.
             return this.TraceActivityAsync(
-                _ => ExecuteQueryInternalCoreAsync(cancellationToken, isMetadataExecution, metadataOperation),
+                activity => ExecuteQueryInternalCoreAsync(activity, cancellationToken, isMetadataExecution, metadataOperation),
                 activityName: nameof(StatementExecutionStatement) + "." + nameof(ExecuteQueryInternalAsync));
         }
 
         private async Task<QueryResult> ExecuteQueryInternalCoreAsync(
-            CancellationToken cancellationToken, bool isMetadataExecution, MetadataOperation? metadataOperation)
+            Activity? activity, CancellationToken cancellationToken, bool isMetadataExecution, MetadataOperation? metadataOperation)
         {
             // If the caller explicitly scoped this statement to a catalog, set the session's
             // current catalog first via USE CATALOG so a 2-level `schema`.`table` name
@@ -435,6 +435,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
             // Execute the statement
             var response = await _client.ExecuteStatementAsync(request, cancellationToken).ConfigureAwait(false);
+            TraceExecuteSubmitted(activity, response);
             bool? initialNativeMetadata = response.Manifest?.IsNativeMetadataResult;
             _currentStatementId = response.StatementId;
             // Reset per-execution: statements are reusable, so this must reflect the CURRENT
@@ -537,7 +538,19 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
             // Return query result - use 0 if row count is not available
             long rowCount = response.Manifest?.TotalRowCount ?? 0;
+            activity?.AddEvent(new ActivityEvent("statement.execute.completed",
+                tags: new ActivityTagsCollection { { "operation_state", response.Status?.State } }));
             return new QueryResult(rowCount, reader);
+        }
+
+        private void TraceExecuteSubmitted(Activity? activity, ExecuteStatementResponse response)
+        {
+            if (activity == null) return;
+            activity.SetTag(StatementExecutionEvent.StatementId, response.StatementId);
+            activity.SetTag(StatementExecutionEvent.ResultFormat, _resultFormat);
+            activity.SetTag(StatementExecutionEvent.ResultCompressionEnabled, !string.IsNullOrEmpty(_resultCompression) && !string.Equals(_resultCompression, "NONE", StringComparison.OrdinalIgnoreCase));
+            activity.AddEvent(new ActivityEvent("statement.execute.submitted",
+                tags: new ActivityTagsCollection { { "operation_state", response.Status?.State } }));
         }
 
         /// <summary>
@@ -597,8 +610,10 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 // Trace each poll like the Thrift path's DatabricksOperationStatusPoller.
                 var response = await this.TraceActivityAsync(async pollActivity =>
                 {
+                    var pollStopwatch = Stopwatch.StartNew();
                     var r = await _client.GetStatementAsync(statementId, cancellationToken).ConfigureAwait(false);
                     pollActivity?.SetTag(StatementExecutionEvent.PollCount, ++pollCount);
+                    pollActivity?.SetTag(StatementExecutionEvent.PollLatencyMs, pollStopwatch.ElapsedMilliseconds);
                     pollActivity?.AddEvent(new ActivityEvent("operation_status_poller.poll_success",
                         tags: new ActivityTagsCollection
                         {
@@ -811,11 +826,11 @@ namespace AdbcDrivers.Databricks.StatementExecution
         {
             // Named span so the SEA update path is traced like the query path above.
             return this.TraceActivityAsync(
-                _ => ExecuteUpdateInternalCoreAsync(cancellationToken),
+                activity => ExecuteUpdateInternalCoreAsync(activity, cancellationToken),
                 activityName: nameof(StatementExecutionStatement) + "." + nameof(ExecuteUpdateInternalAsync));
         }
 
-        private async Task<UpdateResult> ExecuteUpdateInternalCoreAsync(CancellationToken cancellationToken)
+        private async Task<UpdateResult> ExecuteUpdateInternalCoreAsync(Activity? activity, CancellationToken cancellationToken)
         {
             // Scope the session to the caller's catalog first (see ExecuteQueryInternalAsync), so a
             // DML statement with a bare 2-level `schema`.`table` name resolves against it too.
@@ -841,6 +856,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
             // Execute the statement
             var response = await _client.ExecuteStatementAsync(request, cancellationToken).ConfigureAwait(false);
+            TraceExecuteSubmitted(activity, response);
             _currentStatementId = response.StatementId;
             // Reset per-execution (see ExecuteQueryInternalAsync): must reflect the CURRENT
             // execution so a reused statement doesn't inherit a prior CLOSED flag.
@@ -886,7 +902,10 @@ namespace AdbcDrivers.Databricks.StatementExecution
             // yields no batch; return -1 per the ADBC convention for "unknown or not
             // applicable", matching what the Thrift path does.
             using var reader = CreateReader(response, cancellationToken);
-            return new UpdateResult(await ReadNumAffectedRowsAsync(reader, cancellationToken).ConfigureAwait(false));
+            var updateResult = new UpdateResult(await ReadNumAffectedRowsAsync(reader, cancellationToken).ConfigureAwait(false));
+            activity?.AddEvent(new ActivityEvent("statement.execute.completed",
+                tags: new ActivityTagsCollection { { "operation_state", response.Status?.State } }));
+            return updateResult;
         }
 
         private static async Task<long> ReadNumAffectedRowsAsync(IArrowArrayStream reader, CancellationToken cancellationToken)
