@@ -764,6 +764,12 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                         await Task.Delay(waitMs, cancellationToken).ConfigureAwait(false);
                         currentBackoffMs = (int)Math.Min((long)currentBackoffMs * 2L, 32_000L);
                     }
+                    catch (ObjectDisposedException ex)
+                    {
+                        // The connection was closed and disposed the HttpClient; retrying can't succeed.
+                        lastException = ex;
+                        break;
+                    }
                     catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
                     {
                         lastException = ex;
