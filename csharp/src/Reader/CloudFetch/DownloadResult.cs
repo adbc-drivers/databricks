@@ -233,6 +233,10 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                 {
                     _downloadCompletionSource.TrySetCanceled();
                 }
+                else if (_downloadCompletionSource.Task.IsFaulted)
+                {
+                    _ = _downloadCompletionSource.Task.Exception; // marks the fault observed
+                }
 
                 _isDisposed = true;
             }

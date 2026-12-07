@@ -16,6 +16,8 @@
 
 using System;
 using System.IO;
+using System.Runtime.CompilerServices;
+using System.Threading.Tasks;
 using AdbcDrivers.Databricks.Reader.CloudFetch;
 using Moq;
 using Xunit;
@@ -26,7 +28,13 @@ namespace AdbcDrivers.Databricks.Tests.Unit
     {
         private static DownloadResult NewDisposedResult()
         {
-            var result = new DownloadResult(
+            var result = NewResult();
+            result.Dispose();
+            return result;
+        }
+
+        private static DownloadResult NewResult() =>
+            new DownloadResult(
                 chunkIndex: 0,
                 fileUrl: "https://example.com/chunk0.arrow",
                 startRowOffset: 0,
@@ -35,9 +43,6 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 expirationTime: DateTime.UtcNow.AddHours(1),
                 memoryManager: new Mock<ICloudFetchMemoryBufferManager>().Object,
                 httpHeaders: null);
-            result.Dispose();
-            return result;
-        }
 
         [Fact]
         public void SetFailed_AfterDispose_DoesNotThrow()
@@ -56,6 +61,37 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             result.SetCompleted(stream, stream.Length);
 
             Assert.False(stream.CanRead);
+        }
+
+        [Fact]
+        public void Dispose_AfterSetFailed_ObservesTheFault()
+        {
+            var message = Guid.NewGuid().ToString();
+            bool unobserved = false;
+            EventHandler<UnobservedTaskExceptionEventArgs> handler = (_, e) =>
+                unobserved |= e.Exception.InnerException?.Message == message;
+            TaskScheduler.UnobservedTaskException += handler;
+            try
+            {
+                FailAndDispose(message);
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+            }
+            finally
+            {
+                TaskScheduler.UnobservedTaskException -= handler;
+            }
+
+            Assert.False(unobserved);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void FailAndDispose(string message)
+        {
+            var result = NewResult();
+            result.SetFailed(new InvalidOperationException(message));
+            result.Dispose();
         }
     }
 }
