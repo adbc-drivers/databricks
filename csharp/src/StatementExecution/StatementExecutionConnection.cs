@@ -56,6 +56,8 @@ namespace AdbcDrivers.Databricks.StatementExecution
         private readonly bool _ownsHttpClient;
         private OAuthClientCredentialsProvider? _oauthTokenProvider;
         private IConnectionTelemetry _telemetry = NoOpConnectionTelemetry.Instance;
+        // The shared metadata provider interface cannot carry an observer; AsyncLocal keeps concurrent parents isolated.
+        private static readonly AsyncLocal<IStatementOperationObserver?> s_metadataParent = new AsyncLocal<IStatementOperationObserver?>();
 
         internal TelemetrySessionContext? TelemetrySession => _telemetry.Session;
         internal IConnectionTelemetry Telemetry => _telemetry;
@@ -655,22 +657,30 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 tableNamePattern = tableNamePattern?.ToLower();
                 columnNamePattern = columnNamePattern?.ToLower();
 
-                using var cts = CreateMetadataTimeoutCts();
-                try
+                Proto.Operation.Types.Type operation = depth switch
                 {
-                    return GetObjectsResultBuilder.BuildGetObjectsResultAsync(
-                        this, depth, catalogPattern, schemaPattern,
-                        tableNamePattern, tableTypes, columnNamePattern,
-                        cts.Token).GetAwaiter().GetResult();
-                }
-                catch (Exception ex) when (cts.IsCancellationRequested && ex is not TimeoutException)
+                    GetObjectsDepth.Catalogs => Proto.Operation.Types.Type.ListCatalogs,
+                    GetObjectsDepth.DbSchemas => Proto.Operation.Types.Type.ListSchemas,
+                    GetObjectsDepth.Tables => Proto.Operation.Types.Type.ListTables,
+                    GetObjectsDepth.All => Proto.Operation.Types.Type.ListColumns,
+                    _ => Proto.Operation.Types.Type.Unspecified
+                };
+                return RunMetadataOperationAsync(operation, async () =>
                 {
-                    // The aggregate metadata timeout fired: the CTS cancelled the underlying HTTP
-                    // request, surfacing a raw TaskCanceledException. Translate it to TimeoutException
-                    // for parity with HiveServer2Connection.GetObjects (Thrift base).
-                    throw new TimeoutException(
-                        "The metadata query execution timed out. Consider increasing the query timeout value.", ex);
-                }
+                    using var cts = CreateMetadataTimeoutCts();
+                    try
+                    {
+                        return await GetObjectsResultBuilder.BuildGetObjectsResultAsync(
+                            this, depth, catalogPattern, schemaPattern,
+                            tableNamePattern, tableTypes, columnNamePattern,
+                            cts.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (cts.IsCancellationRequested && ex is not TimeoutException)
+                    {
+                        throw new TimeoutException(
+                            "The metadata query execution timed out. Consider increasing the query timeout value.", ex);
+                    }
+                }).GetAwaiter().GetResult();
             }, nameof(GetObjects));
         }
 
@@ -709,14 +719,39 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
         public override IArrowArrayStream GetTableTypes()
         {
-            return this.TraceActivity(activity =>
+            return this.TraceActivity(activity => RunMetadataOperationAsync(Proto.Operation.Types.Type.ListTableTypes, () =>
             {
                 var builder = new StringArray.Builder();
                 builder.Append("TABLE");
                 builder.Append("VIEW");
                 var schema = new Schema(new[] { new Field("table_type", StringType.Default, false) }, null);
-                return new HiveInfoArrowStream(schema, new IArrowArray[] { builder.Build() });
-            }, nameof(GetTableTypes));
+                return Task.FromResult<IArrowArrayStream>(new HiveInfoArrowStream(schema, new IArrowArray[] { builder.Build() }));
+            }).GetAwaiter().GetResult(), nameof(GetTableTypes));
+        }
+
+        internal async Task<T> RunMetadataOperationAsync<T>(Proto.Operation.Types.Type operation, Func<Task<T>> body)
+        {
+            IStatementOperationObserver? observer = TelemetryObserver.TryCreate(
+                TelemetrySession, Proto.Statement.Types.Type.Metadata, operation, false);
+            IStatementOperationObserver? previous = s_metadataParent.Value;
+            s_metadataParent.Value = observer;
+            try
+            {
+                T result = await body().ConfigureAwait(false);
+                observer?.OnResultMetadata(Proto.ExecutionResult.Types.Format.InlineArrow, false, null);
+                observer?.OnFirstBatchReady();
+                return result;
+            }
+            catch (Exception error)
+            {
+                observer?.OnError(error);
+                throw;
+            }
+            finally
+            {
+                s_metadataParent.Value = previous;
+                observer?.OnFinalized();
+            }
         }
 
         public override Schema GetTableSchema(string? catalog, string? dbSchema, string tableName)
@@ -838,6 +873,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
         {
             var batches = new List<RecordBatch>();
             using var stmt = (StatementExecutionStatement)CreateStatement();
+            stmt.MarkAsMetadataChild(s_metadataParent.Value);
             stmt.SqlQuery = sql;
             var result = await stmt.ExecuteQueryAsync(
                 cancellationToken, isMetadataExecution: true, metadataOperation: operation).ConfigureAwait(false);
