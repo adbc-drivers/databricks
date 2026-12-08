@@ -166,6 +166,7 @@ func defaultResolveConfig(ctx context.Context, c browserLoginConfig) (oauth2.Con
 	if redirect == "" {
 		redirect = defaultBrowserRedirectURL
 	}
+	// TODO: https://github.com/adbc-drivers/databricks/issues/815
 	return u2m.GetConfig(ctx, c.host, clientID, "", redirect, c.scopes)
 }
 
