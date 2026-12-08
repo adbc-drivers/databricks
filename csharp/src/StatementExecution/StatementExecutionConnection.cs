@@ -17,6 +17,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.Linq;
 using System.Net.Http;
 using System.Threading;
@@ -1135,10 +1136,28 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
         private bool TryInitTracerProvider(out FileActivityListener? fileActivityListener)
         {
-            _properties.TryGetValue(ListenersOptions.Exporter, out string? exporterOption);
             // This listener only listens for activity from this specific connection instance.
             bool shouldListenTo(ActivitySource source) => source.Tags?.Any(t => ReferenceEquals(t.Key, _traceInstanceId)) == true;
-            return FileActivityListener.TryActivateFileListener(AssemblyName, exporterOption, out fileActivityListener, shouldListenTo: shouldListenTo);
+
+            _properties.TryGetValue(ListenersOptions.Exporter, out string? exporterOption);
+            _properties.TryGetValue(ListenersOptions.AdbcFile.Location, out string? adbcFileLocation);
+            _properties.TryGetValue(ListenersOptions.AdbcFile.MaxTraceFileSizeKb, out string? maxTraceFileSizeKbOption);
+            _properties.TryGetValue(ListenersOptions.AdbcFile.MaxTraceFiles, out string? maxTraceFilesOption);
+            long maxTraceFileSizeKb = long.TryParse(maxTraceFileSizeKbOption, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedMaxTraceFileSizeKb) && parsedMaxTraceFileSizeKb > 0
+                ? parsedMaxTraceFileSizeKb
+                : FileActivityListener.MaxFileSizeKbDefault;
+            int maxTraceFiles = int.TryParse(maxTraceFilesOption, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedMaxTraceFiles) && parsedMaxTraceFiles > 0
+                ? parsedMaxTraceFiles
+                : FileActivityListener.MaxTraceFilesDefault;
+
+            return FileActivityListener.TryActivateFileListener(
+                AssemblyName,
+                exporterOption,
+                out fileActivityListener,
+                shouldListenTo: shouldListenTo,
+                tracesLocation: adbcFileLocation,
+                maxTraceFileSizeKb: maxTraceFileSizeKb,
+                maxTraceFiles: maxTraceFiles);
         }
     }
 }

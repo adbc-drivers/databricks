@@ -399,9 +399,11 @@ namespace AdbcDrivers.Databricks.StatementExecution
             CancellationToken cancellationToken, bool isMetadataExecution, MetadataOperation? metadataOperation = null)
         {
             // Named span so the SEA execute path is traced like Thrift's ExecuteQueryAsyncInternal.
-            return this.TraceActivityAsync(
+            // Task.Run: TraceActivityAsync awaits without ConfigureAwait(false), which would deadlock the
+            // blocking ExecuteQuery() under a single-threaded SynchronizationContext.
+            return Task.Run(() => this.TraceActivityAsync(
                 activity => ExecuteQueryInternalCoreAsync(activity, cancellationToken, isMetadataExecution, metadataOperation),
-                activityName: nameof(StatementExecutionStatement) + "." + nameof(ExecuteQueryInternalAsync));
+                activityName: nameof(StatementExecutionStatement) + "." + nameof(ExecuteQueryInternalAsync)));
         }
 
         private async Task<QueryResult> ExecuteQueryInternalCoreAsync(
@@ -547,7 +549,6 @@ namespace AdbcDrivers.Databricks.StatementExecution
         {
             if (activity == null) return;
             activity.SetTag(StatementExecutionEvent.StatementId, response.StatementId);
-            activity.SetTag(StatementExecutionEvent.ResultFormat, _resultFormat);
             activity.SetTag(StatementExecutionEvent.ResultCompressionEnabled, !string.IsNullOrEmpty(_resultCompression) && !string.Equals(_resultCompression, "NONE", StringComparison.OrdinalIgnoreCase));
             activity.AddEvent(new ActivityEvent("statement.execute.submitted",
                 tags: new ActivityTagsCollection { { "operation_state", response.Status?.State } }));
@@ -824,10 +825,10 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
         private Task<UpdateResult> ExecuteUpdateInternalAsync(CancellationToken cancellationToken)
         {
-            // Named span so the SEA update path is traced like the query path above.
-            return this.TraceActivityAsync(
+            // Named span so the SEA update path is traced like the query path above (Task.Run: see there).
+            return Task.Run(() => this.TraceActivityAsync(
                 activity => ExecuteUpdateInternalCoreAsync(activity, cancellationToken),
-                activityName: nameof(StatementExecutionStatement) + "." + nameof(ExecuteUpdateInternalAsync));
+                activityName: nameof(StatementExecutionStatement) + "." + nameof(ExecuteUpdateInternalAsync)));
         }
 
         private async Task<UpdateResult> ExecuteUpdateInternalCoreAsync(Activity? activity, CancellationToken cancellationToken)

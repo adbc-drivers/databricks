@@ -208,7 +208,6 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
             Activity execute = Assert.Single(stopped, a =>
                 a.OperationName.EndsWith(".ExecuteQueryInternalAsync")
                 && Equals(a.GetTagItem(StatementExecutionEvent.StatementId), StatementId));
-            Assert.Equal("ARROW_STREAM", execute.GetTagItem(StatementExecutionEvent.ResultFormat));
             Assert.Equal(false, execute.GetTagItem(StatementExecutionEvent.ResultCompressionEnabled));
             Assert.Contains(execute.Events, e => e.Name == "statement.execute.submitted");
             Assert.Contains(execute.Events, e => e.Name == "statement.execute.completed");
@@ -217,6 +216,39 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
             Assert.Equal(2, polls.Count);
             Assert.All(polls, p => Assert.NotNull(p.GetTagItem(StatementExecutionEvent.PollLatencyMs)));
             Assert.Contains(polls, p => Equals(p.GetTagItem(StatementExecutionEvent.PollCount), 2));
+        }
+
+        [Fact]
+        public void ExecuteQuery_UnderBlockedSynchronizationContext_DoesNotDeadlock()
+        {
+            SetupExecuteReturnsRunning();
+            _mockClient
+                .Setup(c => c.GetStatementAsync(StatementId, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new GetStatementResponse
+                {
+                    StatementId = StatementId,
+                    Status = new StatementStatus { State = "SUCCEEDED" },
+                    Manifest = new ResultManifest { Format = "ARROW_STREAM", Chunks = new List<ResultChunk>() }
+                });
+            using var stmt = CreateStatement(queryTimeoutSeconds: 0);
+
+            Exception? error = null;
+            var thread = new Thread(() =>
+            {
+                SynchronizationContext.SetSynchronizationContext(new NeverRunsPostedWorkContext());
+                try { stmt.ExecuteQuery(); }
+                catch (Exception ex) { error = ex; }
+            }) { IsBackground = true };
+            thread.Start();
+
+            Assert.True(thread.Join(TimeSpan.FromSeconds(10)), "ExecuteQuery deadlocked on the caller's SynchronizationContext.");
+            Assert.Null(error);
+        }
+
+        // Like a UI thread blocked in ExecuteQuery(): work posted back to it never runs.
+        private sealed class NeverRunsPostedWorkContext : SynchronizationContext
+        {
+            public override void Post(SendOrPostCallback d, object? state) { }
         }
 
         [Fact]
