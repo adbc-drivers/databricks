@@ -141,6 +141,11 @@ Examples:
 
   The scopes `oauth-m2m` and `external-browser` request. For `oauth-m2m`, set it when the service principal is limited to specific scopes and cannot log in to `all-apis`. For `external-browser`, `offline_access` and the cloud's SQL scope are always added.
 
+`databricks.oauth.redirect_url`
+: **Values:** a loopback address with a port, such as `localhost:9000` or `http://localhost:9000/callback`. **Default:** `localhost:8020`
+
+  Where `external-browser` login listens for the redirect. Use it when port 8020 is taken or your OAuth app registers another redirect. The same URL must be registered on the OAuth app.
+
 `databricks.oauth.external_browser.timeout`
 : **Values:** a positive Go duration such as `90s` or `2m`. **Default:** `1m`
 
