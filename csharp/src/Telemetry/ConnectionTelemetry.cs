@@ -82,7 +82,8 @@ namespace AdbcDrivers.Databricks.Telemetry
             bool enableComplexDatatypeSupport,
             int connectTimeoutMilliseconds,
             Activity? activity,
-            bool enableGeospatialSupport)
+            bool enableGeospatialSupport,
+            int? asyncPollIntervalMillis = null)
         {
             try
             {
@@ -127,7 +128,7 @@ namespace AdbcDrivers.Databricks.Telemetry
                 Proto.DriverConnectionParameters driverConnectionParams =
                     SafeBuildDriverConnectionParams(
                         properties, host, mode, enableDirectResults, enableComplexDatatypeSupport,
-                        connectTimeoutMilliseconds, activity, enableGeospatialSupport);
+                        connectTimeoutMilliseconds, activity, enableGeospatialSupport, asyncPollIntervalMillis);
                 string authType = SafeDetermineAuthType(properties, activity);
 
                 var session = new TelemetrySessionContext
@@ -444,13 +445,14 @@ namespace AdbcDrivers.Databricks.Telemetry
             bool enableComplexDatatypeSupport,
             int connectTimeoutMilliseconds,
             Activity? activity,
-            bool enableGeospatialSupport)
+            bool enableGeospatialSupport,
+            int? asyncPollIntervalMillis = null)
         {
             try
             {
                 return BuildDriverConnectionParams(
                     properties, host, mode, enableDirectResults, enableComplexDatatypeSupport,
-                    connectTimeoutMilliseconds, enableGeospatialSupport);
+                    connectTimeoutMilliseconds, enableGeospatialSupport, asyncPollIntervalMillis);
             }
             catch (Exception ex)
             {
@@ -640,7 +642,8 @@ namespace AdbcDrivers.Databricks.Telemetry
             bool enableDirectResults,
             bool enableComplexDatatypeSupport,
             int connectTimeoutMilliseconds,
-            bool enableGeospatialSupport)
+            bool enableGeospatialSupport,
+            int? asyncPollIntervalMillis = null)
         {
             properties.TryGetValue(SparkParameters.Path, out string? httpPath);
             int port = ResolvePort(properties);
@@ -648,7 +651,6 @@ namespace AdbcDrivers.Databricks.Telemetry
             AuthDescriptors auth = DetermineAuthDescriptors(properties);
 
             int batchSize = GetBatchSize(properties);
-            int asyncPollIntervalMillis = GetAsyncPollIntervalMillis(properties);
 
             var connectionParams = new Proto.DriverConnectionParameters
             {
@@ -674,7 +676,7 @@ namespace AdbcDrivers.Databricks.Telemetry
                 EnableComplexDatatypeSupport = enableComplexDatatypeSupport,
                 EnableGeospatialSupport = enableGeospatialSupport,
                 AutoCommit = true,
-                AsyncPollIntervalMillis = asyncPollIntervalMillis,
+                AsyncPollIntervalMillis = asyncPollIntervalMillis ?? GetAsyncPollIntervalMillis(properties),
             };
 
             // PECO-2995 (TELEM-16): emit discovery_mode_enabled and enable_token_cache.
