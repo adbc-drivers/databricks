@@ -38,6 +38,7 @@ import (
 
 type statementImpl struct {
 	driverbase.StatementImplBase
+
 	conn              *connectionImpl
 	query             string
 	prepared          *sql.Stmt

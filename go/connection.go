@@ -263,7 +263,7 @@ func (c *connectionImpl) GetDBSchemasForCatalog(ctx context.Context, catalog str
 	return schemas, errors.Join(err, c.ErrorHelper.WrapInternal(rows.Err(), "failed to read schemas"))
 }
 
-func (c *connectionImpl) GetTablesForDBSchema(ctx context.Context, catalog string, schema string, tableFilter *string, columnFilter *string, includeColumns bool) (tables []driverbase.TableInfo, err error) {
+func (c *connectionImpl) GetTablesForDBSchema(ctx context.Context, catalog string, schema string, tableFilter *string, columnFilter *string, _ []string, includeColumns bool) (tables []driverbase.TableInfo, err error) {
 	if includeColumns {
 		return c.getTablesWithColumns(ctx, catalog, schema, tableFilter, columnFilter)
 	}
