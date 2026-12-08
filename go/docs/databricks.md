@@ -151,7 +151,7 @@ Examples:
 
   Where `external-browser` login keeps its token.
 
-  - `keyring`: also save the token in the OS keyring, so that later processes reuse it, refreshing it when it expires. If no keyring is available, the token is only kept in memory.
+  - `keyring`: also save the token in the OS keyring, so that later processes reuse it, refreshing it when it expires. If no keyring is available, login fails: set `memory` instead.
   - `memory`: keep the token in memory only, for the lifetime of the process.
 
 `databricks.oauth.external_browser.timeout`

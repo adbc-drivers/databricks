@@ -15,13 +15,11 @@
 package databricks
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"io"
-	"log/slog"
 	"maps"
 	"net/http"
 	"net/url"
@@ -84,10 +82,12 @@ func (k *memoryKeyring) Delete(service, user string) error {
 	return nil
 }
 
-// bufferLogger returns a logger whose output the test can inspect.
-func bufferLogger() (*slog.Logger, *bytes.Buffer) {
-	var buf bytes.Buffer
-	return slog.New(slog.NewTextHandler(&buf, nil)), &buf
+// cachedToken returns the token in c, failing the test on a keyring error.
+func cachedToken(t *testing.T, c *tokenCache) *oauth2.Token {
+	t.Helper()
+	token, err := c.Token()
+	require.NoError(t, err)
+	return token
 }
 
 const testHost = "x.cloud.databricks.com"
@@ -107,39 +107,55 @@ func TestTokenCacheKeyringChunksLargeTokens(t *testing.T) {
 	// About 4500 bytes, like an Entra ID token.
 	token := &oauth2.Token{AccessToken: strings.Repeat("abcdefghij", 400), RefreshToken: strings.Repeat("r", 500), TokenType: "Bearer", Expiry: time.Now().Add(time.Hour).Round(0)}
 
-	newTokenCache(key, k, nil).SetToken(token)
+	require.NoError(t, newTokenCache(key, k).SetToken(token))
 	assert.Equal(t, keyringChunksPrefix+"5", k.entries[testKey])
 	assert.Len(t, k.entries, 6, "5 chunks and their count")
 
 	// A new process reads the chunks back.
-	got := newTokenCache(key, k, nil).Token()
+	got := cachedToken(t, newTokenCache(key, k))
 	require.NotNil(t, got)
 	assert.Equal(t, token.AccessToken, got.AccessToken)
 	assert.Equal(t, token.RefreshToken, got.RefreshToken)
 	assert.True(t, token.Expiry.Equal(got.Expiry))
 
 	small := &oauth2.Token{AccessToken: "small-token"}
-	newTokenCache(key, k, nil).SetToken(small)
+	require.NoError(t, newTokenCache(key, k).SetToken(small))
 	assert.Equal(t, map[string]string{testKey: tokenJSON(t, small)}, k.entries, "the chunks are removed")
 }
 
+// A keyring that cannot be used is an error that names the memory mode.
 func TestTokenCacheKeyringUnavailable(t *testing.T) {
 	k := newMemoryKeyring()
 	k.err = errors.New("no secret service")
-	logger, logs := bufferLogger()
 
-	cache := newTokenCache(tokenCacheKey(testHost, "", nil), k, logger)
-	assert.Nil(t, cache.Token())
-	token := &oauth2.Token{AccessToken: "a", RefreshToken: "r"}
-	cache.SetToken(token)
-	assert.Same(t, token, cache.Token(), "the token is still reused within the process")
-	for _, warning := range []string{
-		"could not read the Databricks login token from the keyring",
-		"could not remove the Databricks login token from the keyring",
-		"could not save the Databricks login token to the keyring",
-	} {
-		assert.Contains(t, logs.String(), warning)
-	}
+	cache := newTokenCache(tokenCacheKey(testHost, "", nil), k)
+	_, err := cache.Token()
+	require.ErrorContains(t, err, "could not read the Databricks login token in the OS keyring: no secret service")
+	assert.ErrorContains(t, err, `set databricks.oauth.token_cache to "memory"`)
+	require.ErrorContains(t, cache.SetToken(&oauth2.Token{AccessToken: "a"}), "could not remove the Databricks login token")
+
+	k.err = nil
+	setErr := errors.New("keyring locked")
+	failSet := &failingSetKeyring{memoryKeyring: k, err: setErr}
+	require.ErrorIs(t, newTokenCache(tokenCacheKey(testHost, "", nil), failSet).SetToken(&oauth2.Token{AccessToken: "a"}), setErr)
+}
+
+// failingSetKeyring reads and deletes, but cannot save.
+type failingSetKeyring struct {
+	*memoryKeyring
+
+	err error
+}
+
+func (k *failingSetKeyring) Set(string, string, string) error { return k.err }
+
+// With no keyring, the browser does not open: the login fails first.
+func TestBrowserLoginFailsBeforeTheBrowserWithoutKeyring(t *testing.T) {
+	k := newMemoryKeyring()
+	k.err = errors.New("no secret service")
+
+	_, err := authenticate(t, testAuthenticator(t, browserLoginConfig{host: testHost, tokenCache: tokenCacheKeyring, keyring: k}))
+	require.ErrorContains(t, err, `set databricks.oauth.token_cache to "memory"`)
 }
 
 // A process that stops while saving a token in chunks leaves them incomplete;
@@ -148,12 +164,10 @@ func TestTokenCacheKeyringIncompleteToken(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		entries map[string]string
-		warning string
 	}{
 		{
 			name:    "missing chunk",
 			entries: map[string]string{testKey: keyringChunksPrefix + "2", testKey + "#0": "first-half"},
-			warning: "reading token chunk 2 of 2",
 		},
 		{
 			name:    "chunks without their number",
@@ -162,20 +176,17 @@ func TestTokenCacheKeyringIncompleteToken(t *testing.T) {
 		{
 			name:    "invalid chunk count",
 			entries: map[string]string{testKey: keyringChunksPrefix + "x"},
-			warning: "invalid token chunk count",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			k := newMemoryKeyring()
 			maps.Copy(k.entries, tc.entries)
-			logger, logs := bufferLogger()
 
-			cache := newTokenCache(tokenCacheKey(testHost, "", nil), k, logger)
-			assert.Nil(t, cache.Token(), "the user logs in again")
-			assert.Contains(t, logs.String(), tc.warning)
+			cache := newTokenCache(tokenCacheKey(testHost, "", nil), k)
+			assert.Nil(t, cachedToken(t, cache), "the user logs in again")
 
 			token := &oauth2.Token{AccessToken: "new-token"}
-			cache.SetToken(token)
+			require.NoError(t, cache.SetToken(token))
 			assert.Equal(t, map[string]string{testKey: tokenJSON(t, token)}, k.entries)
 		})
 	}
@@ -208,14 +219,14 @@ func TestTokenCacheOSKeyring(t *testing.T) {
 	forgetToken(t, k, key)
 
 	for _, access := range []string{"small-token", strings.Repeat("abcdefghij", 450)} {
-		newTokenCache(key, k, nil).SetToken(&oauth2.Token{AccessToken: access, RefreshToken: "r"})
+		require.NoError(t, newTokenCache(key, k).SetToken(&oauth2.Token{AccessToken: access, RefreshToken: "r"}))
 
-		got := newTokenCache(key, k, nil).Token()
+		got := cachedToken(t, newTokenCache(key, k))
 		require.NotNil(t, got, "a new process reads the token from the OS keyring")
 		assert.Equal(t, access, got.AccessToken)
 	}
 
-	newTokenCache(key, k, nil).SetToken(nil)
+	require.NoError(t, newTokenCache(key, k).SetToken(nil))
 	for _, user := range []string{key, chunkKey(key, 0), chunkKey(key, 4)} {
 		_, err := keyring.Get(keyringService, user)
 		require.ErrorIs(t, err, keyring.ErrNotFound, user)
@@ -338,7 +349,7 @@ func TestBrowserLoginKeepsTokenWhenRefreshFails(t *testing.T) {
 func TestBrowserLoginWaitsForAnotherDatabase(t *testing.T) {
 	cfg := browserLoginConfig{host: "wait.cloud.databricks.com", tokenCache: tokenCacheMemory}
 	first := testAuthenticator(t, cfg)
-	first.cache.SetToken(nil)
+	require.NoError(t, first.cache.SetToken(nil))
 	// The first database is logging in.
 	release, err := acquireBrowserFlow(context.Background())
 	require.NoError(t, err)
@@ -355,7 +366,7 @@ func TestBrowserLoginWaitsForAnotherDatabase(t *testing.T) {
 		done <- header
 	}()
 	<-waiting
-	first.cache.SetToken(&oauth2.Token{AccessToken: "first", TokenType: "Bearer", Expiry: time.Now().Add(time.Hour)})
+	require.NoError(t, first.cache.SetToken(&oauth2.Token{AccessToken: "first", TokenType: "Bearer", Expiry: time.Now().Add(time.Hour)}))
 	release()
 	assert.Equal(t, "Bearer first", <-done)
 }

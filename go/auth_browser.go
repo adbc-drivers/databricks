@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"html"
 	"io"
-	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -123,7 +122,6 @@ func (d *databaseImpl) newBrowserAuthenticator() auth.Authenticator {
 		tokenCache:  cmp.Or(d.tokenCache, tokenCacheKeyring),
 		timeout:     d.oauthU2MTimeout,
 		transport:   transport,
-		logger:      d.Logger,
 	}
 	// Open can run on several goroutines: they must share one login, or they
 	// would fight over the redirect port.
@@ -154,7 +152,6 @@ type browserLoginConfig struct {
 	transport http.RoundTripper
 	// tokenCache is tokenCacheKeyring or tokenCacheMemory.
 	tokenCache string
-	logger     *slog.Logger
 
 	// Seams for tests; nil means the real implementation.
 	resolveConfig func(ctx context.Context, c browserLoginConfig) (oauth2.Config, error)
@@ -234,9 +231,11 @@ func (a *browserAuthenticator) Authenticate(r *http.Request) error {
 		return fmt.Errorf("interrupted while waiting for another login: %w", ctx.Err())
 	}
 
-	token := a.cache.Token()
+	token, err := a.cache.Token()
+	if err != nil {
+		return fmt.Errorf("browser login failed: %w", err)
+	}
 	if !token.Valid() {
-		var err error
 		token, err = a.login(ctx)
 		if err != nil {
 			return fmt.Errorf("browser login failed: %w", err)
@@ -314,14 +313,19 @@ func (a *browserAuthenticator) login(ctx context.Context) (*oauth2.Token, error)
 	}
 	defer release()
 
-	cached := a.cache.Token()
+	cached, err := a.cache.Token()
+	if err != nil {
+		return nil, err
+	}
 	if cached.Valid() {
 		return cached, nil // another database got a token while we waited
 	}
 	if cached != nil {
 		token, err := a.oauthConfig.TokenSource(a.tokenContext(ctx), cached).Token()
 		if err == nil {
-			a.cache.SetToken(token)
+			if err := a.cache.SetToken(token); err != nil {
+				return nil, err
+			}
 			return token, nil
 		}
 		if !isRejectedGrant(err) {
@@ -330,13 +334,17 @@ func (a *browserAuthenticator) login(ctx context.Context) (*oauth2.Token, error)
 			return nil, fmt.Errorf("unable to refresh the login token: %w", err)
 		}
 		// The refresh token no longer works: sign in again.
-		a.cache.SetToken(nil)
+		if err := a.cache.SetToken(nil); err != nil {
+			return nil, err
+		}
 	}
 	token, err := a.runBrowserFlow(ctx, *a.oauthConfig)
 	if err != nil {
 		return nil, err
 	}
-	a.cache.SetToken(token)
+	if err := a.cache.SetToken(token); err != nil {
+		return nil, err
+	}
 	return token, nil
 }
 

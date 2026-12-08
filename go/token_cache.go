@@ -18,7 +18,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,8 +29,10 @@ import (
 
 // The token cache is ported from the Trino driver
 // (https://github.com/adbc-drivers/trino/blob/main/go/token_cache.go), so the
-// drivers keep their login tokens the same way. The token is stored as JSON,
-// because a Databricks login also has a refresh token and an expiry.
+// drivers keep their login tokens the same way, except that a keyring that
+// cannot be used is an error here rather than a fallback to memory. The token
+// is stored as JSON, because a Databricks login also has a refresh token and
+// an expiry.
 const (
 	// tokenCacheKeyring also keeps the token in the OS keyring, so that later
 	// processes reuse it. This is the default.
@@ -45,6 +46,17 @@ const (
 	keyringChunkSize    = 1000
 	keyringChunksPrefix = "adbc-databricks-chunks:"
 )
+
+// errCorruptToken marks a stored token that cannot be read back, such as one a
+// process stopped saving halfway. It counts as no token: the user logs in
+// again and the new token replaces it.
+var errCorruptToken = errors.New("the stored login token is incomplete or invalid")
+
+// keyringError reports a keyring that cannot be used, and how to do without it.
+func keyringError(action string, err error) error {
+	return fmt.Errorf("could not %s the Databricks login token in the OS keyring: %w; set %s to %q to keep it in memory only",
+		action, err, OptionTokenCache, tokenCacheMemory)
+}
 
 // keyringBackend is the subset of the go-keyring API the token cache uses.
 type keyringBackend interface {
@@ -66,7 +78,6 @@ func (osKeyring) Delete(service, user string) error        { return keyring.Dele
 type tokenCache struct {
 	key     string
 	keyring keyringBackend
-	logger  *slog.Logger
 
 	mu     sync.Mutex
 	token  *oauth2.Token
@@ -88,7 +99,7 @@ func tokenCacheFor(cfg browserLoginConfig) *tokenCache {
 			backend = osKeyring{}
 		}
 	}
-	cache := newTokenCache(tokenCacheKey(cfg.host, cfg.clientID, cfg.scopes), backend, cfg.logger)
+	cache := newTokenCache(tokenCacheKey(cfg.host, cfg.clientID, cfg.scopes), backend)
 	if cfg.keyring != nil {
 		return cache
 	}
@@ -99,11 +110,8 @@ func tokenCacheFor(cfg browserLoginConfig) *tokenCache {
 
 // newTokenCache returns a cache for the token stored under key, which also
 // keeps it in backend unless that is nil.
-func newTokenCache(key string, backend keyringBackend, logger *slog.Logger) *tokenCache {
-	if logger == nil {
-		logger = slog.Default()
-	}
-	return &tokenCache{key: key, keyring: backend, logger: logger}
+func newTokenCache(key string, backend keyringBackend) *tokenCache {
+	return &tokenCache{key: key, keyring: backend}
 }
 
 // tokenCacheKey identifies the workspace, client and scopes a token belongs to.
@@ -113,47 +121,47 @@ func tokenCacheKey(host, clientID string, scopes []string) string {
 }
 
 // Token returns the cached token, or nil. Its access token may have expired:
-// the refresh token can still be used.
-func (c *tokenCache) Token() *oauth2.Token {
+// the refresh token can still be used. It fails when the keyring cannot be
+// read, which is checked before any browser login.
+func (c *tokenCache) Token() (*oauth2.Token, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.loaded {
-		c.loaded = true
-		if c.keyring != nil {
-			token, err := c.load()
-			if err != nil && !errors.Is(err, keyring.ErrNotFound) {
-				c.logger.Warn("could not read the Databricks login token from the keyring", "error", err)
-			}
-			c.token = token
+	if !c.loaded && c.keyring != nil {
+		token, err := c.load()
+		if err != nil && !errors.Is(err, keyring.ErrNotFound) && !errors.Is(err, errCorruptToken) {
+			return nil, keyringError("read", err)
 		}
+		c.token = token
 	}
-	return c.token
+	c.loaded = true
+	return c.token, nil
 }
 
 // SetToken is called with nil when the identity provider rejects the token,
 // before logging in again, so the rejected token is removed from the keyring
 // too.
-func (c *tokenCache) SetToken(token *oauth2.Token) {
+func (c *tokenCache) SetToken(token *oauth2.Token) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.token = token
 	c.loaded = true
 	if c.keyring == nil {
-		return
+		return nil
 	}
 	if err := c.delete(); err != nil && !errors.Is(err, keyring.ErrNotFound) {
-		c.logger.Warn("could not remove the Databricks login token from the keyring", "error", err)
+		return keyringError("remove", err)
 	}
 	if token == nil {
-		return
+		return nil
 	}
 	value, err := json.Marshal(token)
-	if err == nil {
-		err = c.store(string(value))
-	}
 	if err != nil {
-		c.logger.Warn("could not save the Databricks login token to the keyring; it will only be reused within this process", "error", err)
+		return fmt.Errorf("could not encode the Databricks login token: %w", err)
 	}
+	if err := c.store(string(value)); err != nil {
+		return keyringError("save", err)
+	}
+	return nil
 }
 
 func (c *tokenCache) load() (*oauth2.Token, error) {
@@ -163,7 +171,7 @@ func (c *tokenCache) load() (*oauth2.Token, error) {
 	}
 	var token oauth2.Token
 	if err := json.Unmarshal([]byte(value), &token); err != nil {
-		return nil, fmt.Errorf("the stored token is not valid: %v", err)
+		return nil, fmt.Errorf("%w: %v", errCorruptToken, err)
 	}
 	return &token, nil
 }
@@ -195,7 +203,7 @@ func (c *tokenCache) loadValue() (string, error) {
 	}
 	n, chunked, err := chunkCount(value)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %v", errCorruptToken, err)
 	}
 	if !chunked {
 		return value, nil
@@ -203,10 +211,11 @@ func (c *tokenCache) loadValue() (string, error) {
 	var b strings.Builder
 	for i := range n {
 		chunk, err := c.keyring.Get(keyringService, chunkKey(c.key, i))
+		if errors.Is(err, keyring.ErrNotFound) {
+			return "", fmt.Errorf("%w: token chunk %d of %d is missing", errCorruptToken, i+1, n)
+		}
 		if err != nil {
-			// Not wrapped: a missing chunk is a corrupt token, which is
-			// reported, rather than no token.
-			return "", fmt.Errorf("reading token chunk %d of %d: %v", i+1, n, err)
+			return "", err
 		}
 		b.WriteString(chunk)
 	}
