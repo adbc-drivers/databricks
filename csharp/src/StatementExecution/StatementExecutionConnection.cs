@@ -491,8 +491,18 @@ namespace AdbcDrivers.Databricks.StatementExecution
         /// Opens the connection and creates a session.
         /// Session management is always enabled for REST API connections.
         /// </summary>
-        public async Task OpenAsync(CancellationToken cancellationToken = default)
+        public Task OpenAsync(CancellationToken cancellationToken = default)
         {
+            // Named span like Thrift's HiveServer2Connection.OpenAsync (Task.Run: see
+            // StatementExecutionStatement.ExecuteQueryInternalAsync).
+            return Task.Run(() => this.TraceActivityAsync(
+                activity => OpenCoreAsync(activity, cancellationToken),
+                activityName: nameof(StatementExecutionConnection) + "." + nameof(OpenAsync)));
+        }
+
+        private async Task OpenCoreAsync(Activity? activity, CancellationToken cancellationToken)
+        {
+            activity?.SetTag("warehouse_id", _warehouseId);
             if (_sessionId == null)
             {
                 // PECO-3059: bound the session bring-up with adbc.spark.connect_timeout_ms.
@@ -536,6 +546,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
                         {
                             var response = await _client.CreateSessionAsync(request, openToken).ConfigureAwait(false);
                             _sessionId = response.SessionId;
+                            activity?.SetTag("session_id", _sessionId);
                         }
                         // PECO-3059: when the connect-timeout fired before the caller's token,
                         // translate any exception (including DatabricksException-wrapped OAuth

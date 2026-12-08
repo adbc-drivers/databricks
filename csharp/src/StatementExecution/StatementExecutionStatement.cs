@@ -682,8 +682,13 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 // Pass the manifest schema so the reader reports it instead of the IPC-embedded schema,
                 // keeping inline consistent with CloudFetch (which also uses the manifest schema).
                 int totalChunks = response.Manifest?.Chunks?.Count ?? 1;
-                return new InlineArrowStreamReader(_client, _currentStatementId!, response.Result.Attachment,
-                    isLz4Compressed, totalChunks, _recyclableMemoryStreamManager, _lz4BufferPool, cancellationToken, GetSchemaFromManifest(response.Manifest));
+                return this.TraceActivity(activity =>
+                {
+                    activity?.SetTag("inline.chunk_count", totalChunks);
+                    activity?.SetTag("inline.lz4_compressed", isLz4Compressed);
+                    return new InlineArrowStreamReader(_client, _currentStatementId!, response.Result.Attachment,
+                        isLz4Compressed, totalChunks, _recyclableMemoryStreamManager, _lz4BufferPool, cancellationToken, GetSchemaFromManifest(response.Manifest));
+                }, activityName: nameof(StatementExecutionStatement) + ".CreateInlineReader");
             }
             else
             {
@@ -987,17 +992,21 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
         public override void Cancel()
         {
-            string? statementId;
-            lock (_cancelLock)
+            this.TraceActivity(activity =>
             {
-                _executeCts?.Cancel();
-                statementId = _currentStatementId;
-            }
-            if (statementId != null)
-            {
-                try { _client.CancelStatementAsync(statementId, CancellationToken.None).GetAwaiter().GetResult(); }
-                catch { /* best-effort */ }
-            }
+                string? statementId;
+                lock (_cancelLock)
+                {
+                    _executeCts?.Cancel();
+                    statementId = _currentStatementId;
+                }
+                activity?.SetTag(StatementExecutionEvent.StatementId, statementId);
+                if (statementId != null)
+                {
+                    try { _client.CancelStatementAsync(statementId, CancellationToken.None).GetAwaiter().GetResult(); }
+                    catch (Exception ex) { activity?.AddException(ex); /* best-effort */ }
+                }
+            }, activityName: nameof(StatementExecutionStatement) + "." + nameof(Cancel));
         }
 
         /// <summary>
