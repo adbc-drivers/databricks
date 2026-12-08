@@ -125,7 +125,7 @@ Examples:
 
   - `pat`: personal access token. Requires `databricks.access_token`.
   - `oauth-m2m`: OAuth machine-to-machine. Requires `databricks.oauth.client_id` and `databricks.oauth.client_secret`.
-  - `external-browser`: OAuth user-to-machine (U2M) login through the system browser. On AWS and GCP, the login does not use `databricks.ssl_root_cert` yet, so it fails when the workspace needs a custom CA certificate ([#815](https://github.com/adbc-drivers/databricks/issues/815)).
+  - `external-browser`: OAuth user-to-machine (U2M) login through the system browser.[^custom-ca]
   - `oidc`: OIDC token federation. The ID token is exchanged for a Databricks token. It is read from the file named by `databricks.oidc.token_filepath` if that is set, and otherwise from the `DATABRICKS_OIDC_TOKEN` environment variable (or the variable named by `DATABRICKS_OIDC_TOKEN_ENV`). Requires `databricks.oidc.client_id`.
   - `azure-client-secret`: Microsoft Entra ID service principal on Azure Databricks. Requires `databricks.azure.client_id`, `databricks.azure.client_secret` and `databricks.azure.tenant_id`.
 
@@ -204,6 +204,8 @@ Examples:
 To see documentation for previous versions of this driver, see the following:
 
 - [v0.1.2](./v0.1.2.md)
+
+[^custom-ca]: On AWS and GCP, `external-browser` does not support a custom CA certificate yet ([#815](https://github.com/adbc-drivers/databricks/issues/815)).
 
 {{ footnotes|safe }}
 
