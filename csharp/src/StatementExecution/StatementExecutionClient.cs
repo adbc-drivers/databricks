@@ -297,6 +297,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
                     errorMessage += $". Error Code: {error.ErrorCode}, Message: {error.Message}";
                 }
                 var ex = new DatabricksException(errorMessage, AdbcStatusCode.InternalError);
+                ex.SetStatementId(executeResponse.StatementId);
                 // The SEA response carries sql_state at the status level (sibling of error),
                 // not inside error; fall back to error.SqlState only if the status-level one is
                 // absent (defensive against future response shapes).
