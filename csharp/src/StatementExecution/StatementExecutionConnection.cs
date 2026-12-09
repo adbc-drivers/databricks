@@ -22,7 +22,9 @@ using System.Linq;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
+using AdbcDrivers.Databricks.Auth;
 using AdbcDrivers.Databricks.Http;
+using AdbcDrivers.Databricks.Telemetry;
 using AdbcDrivers.HiveServer2;
 using AdbcDrivers.HiveServer2.Hive2;
 using AdbcDrivers.Databricks.StatementExecution.MetadataCommands;
@@ -34,6 +36,7 @@ using Apache.Arrow.Adbc.Telemetry.Traces.Listeners;
 using Apache.Arrow.Adbc.Telemetry.Traces.Listeners.FileListener;
 using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
+using Proto = AdbcDrivers.Databricks.Telemetry.Proto;
 using static Apache.Arrow.Adbc.AdbcConnection;
 
 namespace AdbcDrivers.Databricks.StatementExecution
@@ -54,6 +57,11 @@ namespace AdbcDrivers.Databricks.StatementExecution
         private readonly HttpClient _cloudFetchHttpClient; // Separate HttpClient without auth headers for CloudFetch downloads
         private readonly IReadOnlyDictionary<string, string> _properties;
         private readonly bool _ownsHttpClient;
+        private OAuthClientCredentialsProvider? _oauthTokenProvider;
+        private IConnectionTelemetry _telemetry = NoOpConnectionTelemetry.Instance;
+
+        internal TelemetrySessionContext? TelemetrySession => _telemetry.Session;
+        internal IConnectionTelemetry Telemetry => _telemetry;
 
         // Session management
         private string? _sessionId;
@@ -303,9 +311,10 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 AddThriftErrorHandler = false
             };
 
-            var result = HttpHandlerFactory.CreateHandlers(config);
+            HttpHandlerFactory.HandlerCreationResult result = HttpHandlerFactory.CreateHandlersWithTokenProvider(config);
+            _oauthTokenProvider = result.TokenProvider;
 
-            var httpClient = new HttpClient(result)
+            var httpClient = new HttpClient(result.Handler)
             {
                 Timeout = TimeSpan.FromMinutes(timeoutMinutes)
             };
@@ -502,6 +511,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
         private async Task OpenCoreAsync(Activity? activity, CancellationToken cancellationToken)
         {
+            Stopwatch stopwatch = Stopwatch.StartNew();
             activity?.SetTag("warehouse_id", _warehouseId);
             if (_sessionId == null)
             {
@@ -586,6 +596,12 @@ namespace AdbcDrivers.Databricks.StatementExecution
                         // Seed the current-catalog tracker from the resolved open-time catalog so
                         // statement-level catalog scoping issues USE CATALOG only on a genuine change.
                         UpdateCurrentCatalog(_catalog);
+
+                        InitializeTelemetry();
+                        _telemetry.EmitOperationTelemetry(
+                            Proto.Operation.Types.Type.CreateSession,
+                            Proto.Statement.Types.Type.Unspecified,
+                            null, stopwatch.ElapsedMilliseconds, null);
                     }
                 }
                 catch (OperationCanceledException ex) when (
@@ -1083,6 +1099,23 @@ namespace AdbcDrivers.Databricks.StatementExecution
             }
         }
 
+        private void InitializeTelemetry()
+        {
+            _telemetry = ConnectionTelemetry.Create(
+                properties: _properties,
+                host: GetHost(_properties),
+                assemblyVersion: DatabricksConnection.DriverVersion,
+                oauthTokenProvider: _oauthTokenProvider,
+                sessionId: _sessionId ?? string.Empty,
+                mode: Proto.DriverMode.Types.Type.Sea,
+                enableDirectResults: _waitTimeout == null,
+                enableComplexDatatypeSupport: _enableComplexDatatypeSupport,
+                connectTimeoutMilliseconds: _connectTimeoutMilliseconds,
+                activity: Activity.Current,
+                enableGeospatialSupport: _enableGeospatialSupport,
+                asyncPollIntervalMillis: _pollingIntervalMs);
+        }
+
         /// <summary>
         /// Disposes the connection and deletes the session if it exists.
         /// </summary>
@@ -1095,6 +1128,8 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
                 if (_sessionId != null)
                 {
+                    Stopwatch stopwatch = Stopwatch.StartNew();
+                    Exception? closeError = null;
                     try
                     {
                         activity?.AddEvent(new System.Diagnostics.ActivityEvent("session.delete.start"));
@@ -1104,6 +1139,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
                     }
                     catch (Exception ex)
                     {
+                        closeError = ex;
                         // Best effort - ignore errors during dispose but trace them
                         activity?.AddEvent(new System.Diagnostics.ActivityEvent("session.delete.error",
                             tags: new System.Diagnostics.ActivityTagsCollection { { "error", ex.Message } }));
@@ -1111,6 +1147,27 @@ namespace AdbcDrivers.Databricks.StatementExecution
                     finally
                     {
                         _sessionId = null;
+                    }
+
+                    try
+                    {
+                        _telemetry.EmitOperationTelemetry(
+                            Proto.Operation.Types.Type.DeleteSession,
+                            Proto.Statement.Types.Type.Unspecified,
+                            null, stopwatch.ElapsedMilliseconds, closeError);
+                        if (!_telemetry.DisposeAsync().Wait(TimeSpan.FromSeconds(5)))
+                        {
+                            activity?.AddEvent(new System.Diagnostics.ActivityEvent("telemetry.dispose.timeout"));
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        activity?.AddEvent(new System.Diagnostics.ActivityEvent("telemetry.dispose.error",
+                            tags: new System.Diagnostics.ActivityTagsCollection { { "error", ex.GetType().Name } }));
+                    }
+                    finally
+                    {
+                        _telemetry = NoOpConnectionTelemetry.Instance;
                     }
                 }
 
