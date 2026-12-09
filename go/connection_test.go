@@ -59,6 +59,7 @@ func TestSetCurrentCatalogKeepsSQLState(t *testing.T) {
 // catalogsConn is a session whose queries return the given catalogs.
 type catalogsConn struct {
 	failingConn
+
 	catalogs []string
 }
 
