@@ -15,6 +15,7 @@
 package databricks
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -177,8 +178,8 @@ func (c *tokenCache) SetToken(token *oauth2.Token) error {
 }
 
 // save writes token to the keyring, or removes it when token is nil. A new
-// token is written before the old one's leftover chunks are removed, so other
-// processes always find a token.
+// token is fully written before the old one's chunks are removed, so other
+// processes always find a whole token.
 func (c *tokenCache) save(token *oauth2.Token) error {
 	if token == nil {
 		if err := c.delete(); err != nil && !errors.Is(err, keyring.ErrNotFound) {
@@ -190,12 +191,15 @@ func (c *tokenCache) save(token *oauth2.Token) error {
 	if err != nil {
 		return fmt.Errorf("could not encode the Databricks login token: %w", err)
 	}
-	n, err := c.store(string(value))
+	old := c.storedChunks()
+	written, err := c.store(string(value))
 	if err != nil {
 		return keyringError("save", err)
 	}
-	if err := c.deleteChunksFrom(n); err != nil {
-		return keyringError("remove", err)
+	if old != written {
+		if err := c.deleteChunks(old); err != nil {
+			return keyringError("remove", err)
+		}
 	}
 	return nil
 }
@@ -212,24 +216,49 @@ func (c *tokenCache) load() (*oauth2.Token, error) {
 	return &token, nil
 }
 
+// chunkSet names the chunks of one saved token: each save writes its chunks
+// under a new id, so a reader never combines chunks from two saves.
+type chunkSet struct {
+	id string
+	n  int
+}
+
 // store saves value under the key, or in chunks when it is too big for one
-// keyring entry, with the key holding the number of chunks. Big values are
-// not tried in one entry first: on macOS, go-keyring leaves the security
-// process it started running when it rejects them. The number of chunks is
-// saved last, so that other processes do not read chunks that are not saved
-// yet.
-func (c *tokenCache) store(value string) (chunks int, err error) {
+// keyring entry, with the key naming the chunks. Big values are not tried in
+// one entry first: on macOS, go-keyring leaves the security process it
+// started running when it rejects them. The key is written last, so that
+// other processes only find chunks that are saved, and a failed save removes
+// the chunks it wrote.
+func (c *tokenCache) store(value string) (chunkSet, error) {
 	if len(value) <= keyringChunkSize {
-		return 0, c.keyring.Set(keyringService, c.key, value)
+		return chunkSet{}, c.keyring.Set(keyringService, c.key, value)
 	}
-	n := (len(value) + keyringChunkSize - 1) / keyringChunkSize
-	for i := range n {
+	set := chunkSet{id: strings.ToLower(rand.Text())[:8], n: (len(value) + keyringChunkSize - 1) / keyringChunkSize}
+	for i := range set.n {
 		chunk := value[i*keyringChunkSize : min((i+1)*keyringChunkSize, len(value))]
-		if err := c.keyring.Set(keyringService, chunkKey(c.key, i), chunk); err != nil {
-			return 0, err
+		if err := c.keyring.Set(keyringService, chunkKey(c.key, set.id, i), chunk); err != nil {
+			_ = c.deleteChunks(chunkSet{id: set.id, n: i})
+			return chunkSet{}, err
 		}
 	}
-	return n, c.keyring.Set(keyringService, c.key, keyringChunksPrefix+strconv.Itoa(n))
+	if err := c.keyring.Set(keyringService, c.key, keyringChunksPrefix+set.id+":"+strconv.Itoa(set.n)); err != nil {
+		_ = c.deleteChunks(set)
+		return chunkSet{}, err
+	}
+	return set, nil
+}
+
+// storedChunks returns the chunks the saved token uses, if any.
+func (c *tokenCache) storedChunks() chunkSet {
+	value, err := c.keyring.Get(keyringService, c.key)
+	if err != nil {
+		return chunkSet{}
+	}
+	set, _, err := parseChunkSet(value)
+	if err != nil {
+		return chunkSet{}
+	}
+	return set
 }
 
 func (c *tokenCache) loadValue() (string, error) {
@@ -237,7 +266,7 @@ func (c *tokenCache) loadValue() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	n, chunked, err := chunkCount(value)
+	set, chunked, err := parseChunkSet(value)
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", errCorruptToken, err)
 	}
@@ -245,10 +274,10 @@ func (c *tokenCache) loadValue() (string, error) {
 		return value, nil
 	}
 	var b strings.Builder
-	for i := range n {
-		chunk, err := c.keyring.Get(keyringService, chunkKey(c.key, i))
+	for i := range set.n {
+		chunk, err := c.keyring.Get(keyringService, chunkKey(c.key, set.id, i))
 		if errors.Is(err, keyring.ErrNotFound) {
-			return "", fmt.Errorf("%w: token chunk %d of %d is missing", errCorruptToken, i+1, n)
+			return "", fmt.Errorf("%w: token chunk %d of %d is missing", errCorruptToken, i+1, set.n)
 		}
 		if err != nil {
 			return "", err
@@ -258,41 +287,39 @@ func (c *tokenCache) loadValue() (string, error) {
 	return b.String(), nil
 }
 
-// delete removes the token, and its chunks until one is missing, which also
-// removes the chunks that an interrupted store left without their number.
+// delete removes the token and its chunks.
 func (c *tokenCache) delete() error {
-	if err := c.deleteChunksFrom(0); err != nil {
+	if err := c.deleteChunks(c.storedChunks()); err != nil {
 		return err
 	}
 	return c.keyring.Delete(keyringService, c.key)
 }
 
-// deleteChunksFrom removes the chunks from number first on, until one is
-// missing.
-func (c *tokenCache) deleteChunksFrom(first int) error {
-	for i := first; ; i++ {
-		err := c.keyring.Delete(keyringService, chunkKey(c.key, i))
-		if errors.Is(err, keyring.ErrNotFound) {
-			return nil
-		}
-		if err != nil {
+// deleteChunks removes the chunks of set that are still there.
+func (c *tokenCache) deleteChunks(set chunkSet) error {
+	for i := range set.n {
+		err := c.keyring.Delete(keyringService, chunkKey(c.key, set.id, i))
+		if err != nil && !errors.Is(err, keyring.ErrNotFound) {
 			return err
 		}
 	}
+	return nil
 }
 
-func chunkKey(key string, i int) string {
-	return key + "#" + strconv.Itoa(i)
+func chunkKey(key, id string, i int) string {
+	return key + "#" + id + "." + strconv.Itoa(i)
 }
 
-func chunkCount(value string) (n int, chunked bool, err error) {
-	count, ok := strings.CutPrefix(value, keyringChunksPrefix)
+// parseChunkSet reads the chunks a saved key names, as written by store.
+func parseChunkSet(value string) (set chunkSet, chunked bool, err error) {
+	rest, ok := strings.CutPrefix(value, keyringChunksPrefix)
 	if !ok {
-		return 0, false, nil
+		return chunkSet{}, false, nil
 	}
-	n, err = strconv.Atoi(count)
-	if err != nil || n < 1 {
-		return 0, true, fmt.Errorf("invalid token chunk count %q", count)
+	id, count, ok := strings.Cut(rest, ":")
+	n, err := strconv.Atoi(count)
+	if !ok || id == "" || err != nil || n < 1 {
+		return chunkSet{}, true, fmt.Errorf("invalid token chunks %q", rest)
 	}
-	return n, true, nil
+	return chunkSet{id: id, n: n}, true, nil
 }

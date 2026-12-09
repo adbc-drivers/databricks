@@ -109,8 +109,11 @@ func TestTokenCacheKeyringChunksLargeTokens(t *testing.T) {
 	token := &oauth2.Token{AccessToken: strings.Repeat("abcdefghij", 400), RefreshToken: strings.Repeat("r", 500), TokenType: "Bearer", Expiry: time.Now().Add(time.Hour).Round(0)}
 
 	require.NoError(t, newTokenCache(key, k).SetToken(token))
-	assert.Equal(t, keyringChunksPrefix+"5", k.entries[testKey])
-	assert.Len(t, k.entries, 6, "5 chunks and their count")
+	set, chunked, err := parseChunkSet(k.entries[testKey])
+	require.NoError(t, err)
+	require.True(t, chunked)
+	assert.Equal(t, 5, set.n)
+	assert.Len(t, k.entries, 6, "5 chunks and the key naming them")
 
 	// A new process reads the chunks back.
 	got := cachedToken(t, newTokenCache(key, k))
@@ -168,15 +171,15 @@ func TestTokenCacheKeyringIncompleteToken(t *testing.T) {
 	}{
 		{
 			name:    "missing chunk",
-			entries: map[string]string{testKey: keyringChunksPrefix + "2", testKey + "#0": "first-half"},
-		},
-		{
-			name:    "chunks without their number",
-			entries: map[string]string{testKey + "#0": "first-half", testKey + "#1": "second-half"},
+			entries: map[string]string{testKey: keyringChunksPrefix + "g1:2", testKey + "#g1.0": "first-half"},
 		},
 		{
 			name:    "invalid chunk count",
-			entries: map[string]string{testKey: keyringChunksPrefix + "x"},
+			entries: map[string]string{testKey: keyringChunksPrefix + "g1:x"},
+		},
+		{
+			name:    "chunks without an id",
+			entries: map[string]string{testKey: keyringChunksPrefix + "2"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -227,8 +230,10 @@ func TestTokenCacheOSKeyring(t *testing.T) {
 		assert.Equal(t, access, got.AccessToken)
 	}
 
+	set := (&tokenCache{key: key, keyring: k}).storedChunks()
+	require.Equal(t, 5, set.n)
 	require.NoError(t, newTokenCache(key, k).SetToken(nil))
-	for _, user := range []string{key, chunkKey(key, 0), chunkKey(key, 4)} {
+	for _, user := range []string{key, chunkKey(key, set.id, 0), chunkKey(key, set.id, 4)} {
 		_, err := keyring.Get(keyringService, user)
 		require.ErrorIs(t, err, keyring.ErrNotFound, user)
 	}
@@ -469,7 +474,9 @@ func (k *failingChunkDeleteKeyring) Delete(service, user string) error {
 func TestTokenCacheReportsChunkDeleteFailure(t *testing.T) {
 	deleteErr := errors.New("keyring locked")
 	k := &failingChunkDeleteKeyring{memoryKeyring: newMemoryKeyring(), err: deleteErr}
-	err := newTokenCache(tokenCacheKey(testHost, "", nil), k).SetToken(&oauth2.Token{AccessToken: "a"})
+	key := tokenCacheKey(testHost, "", nil)
+	require.NoError(t, newTokenCache(key, k.memoryKeyring).SetToken(&oauth2.Token{AccessToken: strings.Repeat("a", 2*keyringChunkSize)}))
+	err := newTokenCache(key, k).SetToken(&oauth2.Token{AccessToken: "a"})
 	require.ErrorIs(t, err, deleteErr)
 	assert.ErrorContains(t, err, "could not remove the Databricks login token")
 }
@@ -546,4 +553,74 @@ func TestTokenCacheReplacesTokenWithoutGap(t *testing.T) {
 	require.NoError(t, cache.SetToken(&oauth2.Token{AccessToken: "small"}))
 	assert.Len(t, k.entries, 1, "the old chunks are removed")
 	assert.Equal(t, "small", cachedToken(t, newTokenCache(tokenCacheKey(testHost, "", nil), k.memoryKeyring)).AccessToken)
+}
+
+// A reader never combines chunks from two saves: a save writes new chunks and
+// only then switches the key to them, so a reader that read the old key still
+// finds the old chunks, and one that reads the new key finds the new ones.
+func TestTokenCacheReaderNeverMixesSaves(t *testing.T) {
+	k := newMemoryKeyring()
+	key := tokenCacheKey(testHost, "", nil)
+	first := &oauth2.Token{AccessToken: strings.Repeat("a", 2*keyringChunkSize), RefreshToken: "r1"}
+	require.NoError(t, newTokenCache(key, k).SetToken(first))
+	oldKey := k.entries[testKey]
+
+	writer := &pausingKeyring{memoryKeyring: k, pauseBefore: keyringService + "/" + key}
+	second := &oauth2.Token{AccessToken: strings.Repeat("b", 2*keyringChunkSize), RefreshToken: "r2"}
+	writer.onPause = func() {
+		// The new chunks are written and the key still names the old ones.
+		assert.Equal(t, oldKey, k.entries[testKey])
+		got := cachedToken(t, newTokenCache(key, k))
+		require.NotNil(t, got)
+		assert.Equal(t, first.AccessToken, got.AccessToken, "a reader now gets the whole old token")
+		assert.Equal(t, "r1", got.RefreshToken)
+	}
+	require.NoError(t, newTokenCache(key, writer).SetToken(second))
+
+	got := cachedToken(t, newTokenCache(key, k))
+	require.NotNil(t, got)
+	assert.Equal(t, second.AccessToken, got.AccessToken)
+	set, _, err := parseChunkSet(k.entries[testKey])
+	require.NoError(t, err)
+	assert.Len(t, k.entries, set.n+1, "only the new chunks and their key remain")
+}
+
+// pausingKeyring calls onPause once, before it sets pauseBefore.
+type pausingKeyring struct {
+	*memoryKeyring
+
+	pauseBefore string
+	onPause     func()
+}
+
+func (k *pausingKeyring) Set(service, user, password string) error {
+	if service+"/"+user == k.pauseBefore && k.onPause != nil {
+		pause := k.onPause
+		k.onPause = nil
+		pause()
+	}
+	return k.memoryKeyring.Set(service, user, password)
+}
+
+// A save that fails partway removes the chunks it already wrote.
+func TestTokenCacheFailedSaveRemovesItsChunks(t *testing.T) {
+	k := &failAfterSetsKeyring{memoryKeyring: newMemoryKeyring(), left: 2}
+	err := newTokenCache(tokenCacheKey(testHost, "", nil), k).SetToken(&oauth2.Token{AccessToken: strings.Repeat("a", 3*keyringChunkSize)})
+	require.Error(t, err)
+	assert.Empty(t, k.entries)
+}
+
+// failAfterSetsKeyring fails every Set after the first left ones.
+type failAfterSetsKeyring struct {
+	*memoryKeyring
+
+	left int
+}
+
+func (k *failAfterSetsKeyring) Set(service, user, password string) error {
+	if k.left == 0 {
+		return errors.New("keyring full")
+	}
+	k.left--
+	return k.memoryKeyring.Set(service, user, password)
 }
