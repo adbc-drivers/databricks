@@ -82,6 +82,9 @@ type tokenCache struct {
 	mu     sync.Mutex
 	token  *oauth2.Token
 	loaded bool
+	// unsaved is set when the keyring did not take token: it is kept in
+	// memory, so a rotated refresh token is not lost, and saved again later.
+	unsaved bool
 }
 
 // tokenCaches holds a cache per mode, workspace, client and scopes.
@@ -126,6 +129,13 @@ func tokenCacheKey(host, clientID string, scopes []string) string {
 func (c *tokenCache) Token() (*oauth2.Token, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.unsaved {
+		// The save failed earlier and was reported then: try it again.
+		if err := c.save(c.token); err == nil {
+			c.unsaved = false
+		}
+		return c.token, nil
+	}
 	if !c.loaded && c.keyring != nil {
 		token, err := c.load()
 		if err != nil && !errors.Is(err, keyring.ErrNotFound) && !errors.Is(err, errCorruptToken) {
@@ -141,7 +151,7 @@ func (c *tokenCache) Token() (*oauth2.Token, error) {
 // refreshed it since it was read. A memory cache keeps its token.
 func (c *tokenCache) Reload() (*oauth2.Token, error) {
 	c.mu.Lock()
-	if c.keyring != nil {
+	if c.keyring != nil && !c.unsaved {
 		c.loaded = false
 	}
 	c.mu.Unlock()
@@ -155,22 +165,38 @@ func (c *tokenCache) SetToken(token *oauth2.Token) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.keyring != nil {
+		if err := c.save(token); err != nil {
+			if token != nil {
+				c.token, c.loaded, c.unsaved = token, true, true
+			}
+			return err
+		}
+	}
+	c.token, c.loaded, c.unsaved = token, true, false
+	return nil
+}
+
+// save writes token to the keyring, or removes it when token is nil. A new
+// token is written before the old one's leftover chunks are removed, so other
+// processes always find a token.
+func (c *tokenCache) save(token *oauth2.Token) error {
+	if token == nil {
 		if err := c.delete(); err != nil && !errors.Is(err, keyring.ErrNotFound) {
 			return keyringError("remove", err)
 		}
-		if token != nil {
-			value, err := json.Marshal(token)
-			if err != nil {
-				return fmt.Errorf("could not encode the Databricks login token: %w", err)
-			}
-			if err := c.store(string(value)); err != nil {
-				return keyringError("save", err)
-			}
-		}
+		return nil
 	}
-	// Only now, so that a token the keyring did not take is not reused.
-	c.token = token
-	c.loaded = true
+	value, err := json.Marshal(token)
+	if err != nil {
+		return fmt.Errorf("could not encode the Databricks login token: %w", err)
+	}
+	n, err := c.store(string(value))
+	if err != nil {
+		return keyringError("save", err)
+	}
+	if err := c.deleteChunksFrom(n); err != nil {
+		return keyringError("remove", err)
+	}
 	return nil
 }
 
@@ -192,18 +218,18 @@ func (c *tokenCache) load() (*oauth2.Token, error) {
 // process it started running when it rejects them. The number of chunks is
 // saved last, so that other processes do not read chunks that are not saved
 // yet.
-func (c *tokenCache) store(value string) error {
+func (c *tokenCache) store(value string) (chunks int, err error) {
 	if len(value) <= keyringChunkSize {
-		return c.keyring.Set(keyringService, c.key, value)
+		return 0, c.keyring.Set(keyringService, c.key, value)
 	}
 	n := (len(value) + keyringChunkSize - 1) / keyringChunkSize
 	for i := range n {
 		chunk := value[i*keyringChunkSize : min((i+1)*keyringChunkSize, len(value))]
 		if err := c.keyring.Set(keyringService, chunkKey(c.key, i), chunk); err != nil {
-			return err
+			return 0, err
 		}
 	}
-	return c.keyring.Set(keyringService, c.key, keyringChunksPrefix+strconv.Itoa(n))
+	return n, c.keyring.Set(keyringService, c.key, keyringChunksPrefix+strconv.Itoa(n))
 }
 
 func (c *tokenCache) loadValue() (string, error) {
@@ -235,16 +261,24 @@ func (c *tokenCache) loadValue() (string, error) {
 // delete removes the token, and its chunks until one is missing, which also
 // removes the chunks that an interrupted store left without their number.
 func (c *tokenCache) delete() error {
-	for i := 0; ; i++ {
+	if err := c.deleteChunksFrom(0); err != nil {
+		return err
+	}
+	return c.keyring.Delete(keyringService, c.key)
+}
+
+// deleteChunksFrom removes the chunks from number first on, until one is
+// missing.
+func (c *tokenCache) deleteChunksFrom(first int) error {
+	for i := first; ; i++ {
 		err := c.keyring.Delete(keyringService, chunkKey(c.key, i))
 		if errors.Is(err, keyring.ErrNotFound) {
-			break
+			return nil
 		}
 		if err != nil {
 			return err
 		}
 	}
-	return c.keyring.Delete(keyringService, c.key)
 }
 
 func chunkKey(key string, i int) string {

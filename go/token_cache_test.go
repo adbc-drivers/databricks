@@ -133,7 +133,7 @@ func TestTokenCacheKeyringUnavailable(t *testing.T) {
 	_, err := cache.Token()
 	require.ErrorContains(t, err, "could not read the Databricks login token in the OS keyring: no secret service")
 	assert.ErrorContains(t, err, `set databricks.oauth.token_cache to "memory"`)
-	require.ErrorContains(t, cache.SetToken(&oauth2.Token{AccessToken: "a"}), "could not remove the Databricks login token")
+	require.ErrorContains(t, cache.SetToken(&oauth2.Token{AccessToken: "a"}), "could not save the Databricks login token")
 
 	k.err = nil
 	setErr := errors.New("keyring locked")
@@ -474,11 +474,76 @@ func TestTokenCacheReportsChunkDeleteFailure(t *testing.T) {
 	assert.ErrorContains(t, err, "could not remove the Databricks login token")
 }
 
-// A token the keyring did not save is not kept in memory either, so the next
-// request does not use a token that later processes cannot find.
-func TestTokenCacheDoesNotKeepUnsavedToken(t *testing.T) {
-	k := &failingSetKeyring{memoryKeyring: newMemoryKeyring(), err: errors.New("keyring locked")}
+// flakySetKeyring cannot save while failing is set.
+type flakySetKeyring struct {
+	*memoryKeyring
+
+	failing bool
+}
+
+func (k *flakySetKeyring) Set(service, user, password string) error {
+	if k.failing {
+		return errors.New("keyring locked")
+	}
+	return k.memoryKeyring.Set(service, user, password)
+}
+
+// A token the keyring did not take is kept, so a refresh token the identity
+// provider rotated is not lost, and it is saved once the keyring works again.
+// The old entry stays until then.
+func TestTokenCacheRetriesUnsavedToken(t *testing.T) {
+	k := &flakySetKeyring{memoryKeyring: newMemoryKeyring(), failing: true}
+	old := tokenJSON(t, &oauth2.Token{AccessToken: "old", RefreshToken: "r1"})
+	k.entries[testKey] = old
 	cache := newTokenCache(tokenCacheKey(testHost, "", nil), k)
-	require.Error(t, cache.SetToken(&oauth2.Token{AccessToken: "a"}))
-	assert.Nil(t, cachedToken(t, cache))
+	rotated := &oauth2.Token{AccessToken: "new", RefreshToken: "r2"}
+
+	require.ErrorContains(t, cache.SetToken(rotated), "could not save the Databricks login token")
+	assert.Equal(t, "r2", cachedToken(t, cache).RefreshToken)
+	assert.Equal(t, old, k.entries[testKey], "the old entry is not removed before the new one is saved")
+
+	k.failing = false
+	assert.Equal(t, "r2", cachedToken(t, cache).RefreshToken)
+	assert.Equal(t, tokenJSON(t, rotated), k.entries[testKey])
+}
+
+// gapKeyring fails the test if the token's main entry is ever missing.
+type gapKeyring struct {
+	*memoryKeyring
+
+	t   *testing.T
+	key string
+}
+
+func (k *gapKeyring) check() {
+	k.t.Helper()
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if _, ok := k.entries[k.key]; !ok {
+		k.t.Error("the token was missing from the keyring while it was replaced")
+	}
+}
+
+func (k *gapKeyring) Set(service, user, password string) error {
+	defer k.check()
+	return k.memoryKeyring.Set(service, user, password)
+}
+
+func (k *gapKeyring) Delete(service, user string) error {
+	defer k.check()
+	return k.memoryKeyring.Delete(service, user)
+}
+
+// Replacing a token never leaves the keyring without one, so another process
+// never finds it missing, and the old token's extra chunks are removed.
+func TestTokenCacheReplacesTokenWithoutGap(t *testing.T) {
+	k := &gapKeyring{memoryKeyring: newMemoryKeyring(), t: t, key: testKey}
+	cache := newTokenCache(tokenCacheKey(testHost, "", nil), k)
+	big := &oauth2.Token{AccessToken: strings.Repeat("a", 3*keyringChunkSize)}
+	require.NoError(t, newTokenCache(tokenCacheKey(testHost, "", nil), k.memoryKeyring).SetToken(big))
+	require.Greater(t, len(k.entries), 1, "the first token is chunked")
+
+	require.NoError(t, cache.SetToken(&oauth2.Token{AccessToken: "small"}))
+	assert.Len(t, k.entries, 1, "the old chunks are removed")
+	assert.Equal(t, "small", cachedToken(t, newTokenCache(tokenCacheKey(testHost, "", nil), k.memoryKeyring)).AccessToken)
 }
