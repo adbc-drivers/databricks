@@ -22,6 +22,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
@@ -369,4 +370,115 @@ func TestBrowserLoginWaitsForAnotherDatabase(t *testing.T) {
 	require.NoError(t, first.cache.SetToken(&oauth2.Token{AccessToken: "first", TokenType: "Bearer", Expiry: time.Now().Add(time.Hour)}))
 	release()
 	assert.Equal(t, "Bearer first", <-done)
+}
+
+// tokenServer is a token endpoint that answers every refresh with respond,
+// counting the requests.
+func tokenServer(t *testing.T, respond func(w http.ResponseWriter)) (url string, requests *int) {
+	t.Helper()
+	n := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n++
+		w.Header().Set("Content-Type", "application/json")
+		respond(w)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL, &n
+}
+
+func tokenEndpointConfig(tokenURL string) func(context.Context, browserLoginConfig) (oauth2.Config, error) {
+	return func(context.Context, browserLoginConfig) (oauth2.Config, error) {
+		return oauth2.Config{ClientID: "c", Endpoint: oauth2.Endpoint{AuthURL: tokenURL + "/authorize", TokenURL: tokenURL + "/token"}}, nil
+	}
+}
+
+// An expired token is refreshed without the browser, and the rotated refresh
+// token is saved in the keyring for the next process.
+func TestBrowserLoginSavesRefreshedToken(t *testing.T) {
+	k := newMemoryKeyring()
+	k.entries[testKey] = tokenJSON(t, &oauth2.Token{AccessToken: "expired", RefreshToken: "r1", Expiry: time.Now().Add(-time.Hour)})
+	tokenURL, _ := tokenServer(t, func(w http.ResponseWriter) {
+		_, _ = w.Write([]byte(`{"access_token":"new","token_type":"Bearer","refresh_token":"r2","expires_in":3600}`))
+	})
+	a := testAuthenticator(t, browserLoginConfig{host: testHost, tokenCache: tokenCacheKeyring, keyring: k, resolveConfig: tokenEndpointConfig(tokenURL)})
+
+	header, err := authenticate(t, a)
+	require.NoError(t, err)
+	assert.Equal(t, "Bearer new", header)
+	var saved oauth2.Token
+	require.NoError(t, json.Unmarshal([]byte(k.entries[testKey]), &saved))
+	assert.Equal(t, "r2", saved.RefreshToken)
+}
+
+// When another process refreshed the token after this one read it, this one
+// uses the newer token instead of refreshing with its stale refresh token.
+func TestBrowserLoginUsesTokenAnotherProcessRefreshed(t *testing.T) {
+	k := newMemoryKeyring()
+	k.entries[testKey] = tokenJSON(t, &oauth2.Token{AccessToken: "expired", RefreshToken: "r1", Expiry: time.Now().Add(-time.Hour)})
+	tokenURL, requests := tokenServer(t, func(w http.ResponseWriter) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+	})
+	a := testAuthenticator(t, browserLoginConfig{host: testHost, tokenCache: tokenCacheKeyring, keyring: k, resolveConfig: tokenEndpointConfig(tokenURL)})
+	require.Equal(t, "r1", cachedToken(t, a.cache).RefreshToken)
+
+	k.entries[testKey] = tokenJSON(t, &oauth2.Token{AccessToken: "fresh", TokenType: "Bearer", RefreshToken: "r2", Expiry: time.Now().Add(time.Hour)})
+	header, err := authenticate(t, a)
+	require.NoError(t, err)
+	assert.Equal(t, "Bearer fresh", header)
+	assert.Zero(t, *requests, "no refresh with the stale token")
+}
+
+// A refresh token rotated by another process while this refresh was in flight
+// is kept, not cleared, when this refresh is rejected.
+func TestBrowserLoginKeepsTokenRotatedDuringRefresh(t *testing.T) {
+	k := newMemoryKeyring()
+	k.entries[testKey] = tokenJSON(t, &oauth2.Token{AccessToken: "expired", RefreshToken: "r1", Expiry: time.Now().Add(-time.Hour)})
+	rotated := tokenJSON(t, &oauth2.Token{AccessToken: "fresh", TokenType: "Bearer", RefreshToken: "r2", Expiry: time.Now().Add(time.Hour)})
+	tokenURL, _ := tokenServer(t, func(w http.ResponseWriter) {
+		k.mu.Lock()
+		k.entries[testKey] = rotated // the other process saves its token meanwhile
+		k.mu.Unlock()
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+	})
+	a := testAuthenticator(t, browserLoginConfig{host: testHost, tokenCache: tokenCacheKeyring, keyring: k, resolveConfig: tokenEndpointConfig(tokenURL)})
+
+	header, err := authenticate(t, a)
+	require.NoError(t, err)
+	assert.Equal(t, "Bearer fresh", header)
+	assert.Equal(t, rotated, k.entries[testKey], "the newer token stays in the keyring")
+}
+
+// failingChunkDeleteKeyring cannot delete token chunks.
+type failingChunkDeleteKeyring struct {
+	*memoryKeyring
+
+	err error
+}
+
+func (k *failingChunkDeleteKeyring) Delete(service, user string) error {
+	if strings.Contains(user, "#") {
+		return k.err
+	}
+	return k.memoryKeyring.Delete(service, user)
+}
+
+// A chunk that cannot be removed is reported, instead of leaving part of the
+// old token in the keyring.
+func TestTokenCacheReportsChunkDeleteFailure(t *testing.T) {
+	deleteErr := errors.New("keyring locked")
+	k := &failingChunkDeleteKeyring{memoryKeyring: newMemoryKeyring(), err: deleteErr}
+	err := newTokenCache(tokenCacheKey(testHost, "", nil), k).SetToken(&oauth2.Token{AccessToken: "a"})
+	require.ErrorIs(t, err, deleteErr)
+	assert.ErrorContains(t, err, "could not remove the Databricks login token")
+}
+
+// A token the keyring did not save is not kept in memory either, so the next
+// request does not use a token that later processes cannot find.
+func TestTokenCacheDoesNotKeepUnsavedToken(t *testing.T) {
+	k := &failingSetKeyring{memoryKeyring: newMemoryKeyring(), err: errors.New("keyring locked")}
+	cache := newTokenCache(tokenCacheKey(testHost, "", nil), k)
+	require.Error(t, cache.SetToken(&oauth2.Token{AccessToken: "a"}))
+	assert.Nil(t, cachedToken(t, cache))
 }

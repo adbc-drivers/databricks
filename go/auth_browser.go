@@ -313,14 +313,16 @@ func (a *browserAuthenticator) login(ctx context.Context) (*oauth2.Token, error)
 	}
 	defer release()
 
-	cached, err := a.cache.Token()
+	// Read the keyring again: another process may have refreshed the token
+	// since this one read it, and its refresh token may have been rotated.
+	cached, err := a.cache.Reload()
 	if err != nil {
 		return nil, err
 	}
 	if cached.Valid() {
 		return cached, nil // another database got a token while we waited
 	}
-	if cached != nil {
+	for retried := false; cached != nil; retried = true {
 		token, err := a.oauthConfig.TokenSource(a.tokenContext(ctx), cached).Token()
 		if err == nil {
 			if err := a.cache.SetToken(token); err != nil {
@@ -333,10 +335,24 @@ func (a *browserAuthenticator) login(ctx context.Context) (*oauth2.Token, error)
 			// token: report it instead of opening a browser.
 			return nil, fmt.Errorf("unable to refresh the login token: %w", err)
 		}
+		// Another process may have saved a newer token while this refresh
+		// was in flight: use it once rather than clearing it.
+		current, err := a.cache.Reload()
+		if err != nil {
+			return nil, err
+		}
+		if !retried && current != nil && current.RefreshToken != cached.RefreshToken {
+			if current.Valid() {
+				return current, nil
+			}
+			cached = current
+			continue
+		}
 		// The refresh token no longer works: sign in again.
 		if err := a.cache.SetToken(nil); err != nil {
 			return nil, err
 		}
+		break
 	}
 	token, err := a.runBrowserFlow(ctx, *a.oauthConfig)
 	if err != nil {

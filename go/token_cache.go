@@ -137,30 +137,40 @@ func (c *tokenCache) Token() (*oauth2.Token, error) {
 	return c.token, nil
 }
 
+// Reload reads the token from the keyring again, as another process may have
+// refreshed it since it was read. A memory cache keeps its token.
+func (c *tokenCache) Reload() (*oauth2.Token, error) {
+	c.mu.Lock()
+	if c.keyring != nil {
+		c.loaded = false
+	}
+	c.mu.Unlock()
+	return c.Token()
+}
+
 // SetToken is called with nil when the identity provider rejects the token,
 // before logging in again, so the rejected token is removed from the keyring
 // too.
 func (c *tokenCache) SetToken(token *oauth2.Token) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.keyring != nil {
+		if err := c.delete(); err != nil && !errors.Is(err, keyring.ErrNotFound) {
+			return keyringError("remove", err)
+		}
+		if token != nil {
+			value, err := json.Marshal(token)
+			if err != nil {
+				return fmt.Errorf("could not encode the Databricks login token: %w", err)
+			}
+			if err := c.store(string(value)); err != nil {
+				return keyringError("save", err)
+			}
+		}
+	}
+	// Only now, so that a token the keyring did not take is not reused.
 	c.token = token
 	c.loaded = true
-	if c.keyring == nil {
-		return nil
-	}
-	if err := c.delete(); err != nil && !errors.Is(err, keyring.ErrNotFound) {
-		return keyringError("remove", err)
-	}
-	if token == nil {
-		return nil
-	}
-	value, err := json.Marshal(token)
-	if err != nil {
-		return fmt.Errorf("could not encode the Databricks login token: %w", err)
-	}
-	if err := c.store(string(value)); err != nil {
-		return keyringError("save", err)
-	}
 	return nil
 }
 
@@ -225,7 +235,14 @@ func (c *tokenCache) loadValue() (string, error) {
 // delete removes the token, and its chunks until one is missing, which also
 // removes the chunks that an interrupted store left without their number.
 func (c *tokenCache) delete() error {
-	for i := 0; c.keyring.Delete(keyringService, chunkKey(c.key, i)) == nil; i++ {
+	for i := 0; ; i++ {
+		err := c.keyring.Delete(keyringService, chunkKey(c.key, i))
+		if errors.Is(err, keyring.ErrNotFound) {
+			break
+		}
+		if err != nil {
+			return err
+		}
 	}
 	return c.keyring.Delete(keyringService, c.key)
 }
