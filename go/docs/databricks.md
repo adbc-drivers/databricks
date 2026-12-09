@@ -146,6 +146,14 @@ Examples:
 
   Where `external-browser` login listens for the redirect. Use it when port 8020 is taken or your OAuth app registers another redirect. The same URL must be registered on the OAuth app.
 
+`databricks.oauth.token_cache`
+: **Values:** `keyring` or `memory`. **Default:** `keyring`
+
+  Where `external-browser` login keeps its token.
+
+  - `keyring`: also save the token in the OS keyring, so that later processes reuse it, refreshing it when it expires. If no keyring is available, login fails: set `memory` instead.
+  - `memory`: keep the token in memory only, for the lifetime of the process.
+
 `databricks.oauth.external_browser.timeout`
 : **Values:** a positive Go duration such as `90s` or `2m`. **Default:** `1m`
 

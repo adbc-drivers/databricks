@@ -269,9 +269,10 @@ func TestWaitingBehindALoginStopsWhenTheRequestIsCancelled(t *testing.T) {
 	addr := freeLoopbackAddr(t)
 	signIn := make(chan struct{}) // never closed: nobody signs in
 	a := newBrowserAuthenticator(browserLoginConfig{
-		host:    "x.cloud.databricks.com",
-		timeout: time.Minute,
-		out:     io.Discard,
+		host:       "x.cloud.databricks.com",
+		timeout:    time.Minute,
+		out:        io.Discard,
+		tokenCache: tokenCacheMemory, // never the OS keyring
 		resolveConfig: func(context.Context, browserLoginConfig) (oauth2.Config, error) {
 			return oauth2.Config{ClientID: "c", RedirectURL: "http://" + addr, Endpoint: oauth2.Endpoint{AuthURL: "https://x.cloud.databricks.com/authorize", TokenURL: "https://x.cloud.databricks.com/token"}}, nil
 		},
@@ -410,4 +411,22 @@ func TestRedirectURLReachesTheAuthorizationRequest(t *testing.T) {
 		require.NoError(t, err, given)
 		require.Equal(t, want, conf.RedirectURL, given)
 	}
+}
+
+func TestTokenCacheOption(t *testing.T) {
+	ctx := context.Background()
+	db := &databaseImpl{}
+	got, err := db.GetOption(ctx, OptionTokenCache)
+	require.NoError(t, err)
+	require.Equal(t, tokenCacheKeyring, got)
+
+	require.NoError(t, db.SetOption(ctx, OptionTokenCache, tokenCacheMemory))
+	got, _ = db.GetOption(ctx, OptionTokenCache)
+	require.Equal(t, tokenCacheMemory, got)
+
+	var adbcErr adbc.Error
+	require.ErrorAs(t, db.SetOption(ctx, OptionTokenCache, "disk"), &adbcErr)
+	require.Equal(t, adbc.StatusInvalidArgument, adbcErr.Code)
+	got, _ = db.GetOption(ctx, OptionTokenCache)
+	require.Equal(t, tokenCacheMemory, got, "a bad value does not change the setting")
 }

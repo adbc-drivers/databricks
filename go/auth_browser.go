@@ -15,6 +15,7 @@
 package databricks
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -51,6 +52,11 @@ const (
 	// "http://localhost:9000/callback". It must be registered on the OAuth app.
 	// The default is "localhost:8020".
 	OptionOAuthRedirectURL = "databricks.oauth.redirect_url"
+
+	// OptionTokenCache selects where the token of external-browser login is
+	// kept: "keyring" (the default) also keeps it in the OS keyring, so that
+	// later processes reuse it, and "memory" keeps it in the process only.
+	OptionTokenCache = "databricks.oauth.token_cache"
 
 	// OptionExternalBrowserTimeout is how long browser login waits for the
 	// sign-in to finish, as a Go duration such as "2m".
@@ -113,6 +119,7 @@ func (d *databaseImpl) newBrowserAuthenticator() auth.Authenticator {
 		clientID:    d.oauthClientID,
 		scopes:      d.oauthScopes,
 		redirectURL: d.oauthRedirectURL,
+		tokenCache:  cmp.Or(d.tokenCache, tokenCacheKeyring),
 		timeout:     d.oauthU2MTimeout,
 		transport:   transport,
 	}
@@ -125,7 +132,7 @@ func (d *databaseImpl) newBrowserAuthenticator() auth.Authenticator {
 	if timeout <= 0 {
 		timeout = DefaultBrowserLoginTimeout
 	}
-	key := fmt.Sprintf("%q|%v|%q|%v|%q|%q|%q", cfg.host, timeout, d.sslRootCert, d.sslInsecure, cfg.clientID, cfg.scopes, cfg.redirectURL)
+	key := fmt.Sprintf("%q|%v|%q|%v|%q|%q|%q|%s", cfg.host, timeout, d.sslRootCert, d.sslInsecure, cfg.clientID, cfg.scopes, cfg.redirectURL, cfg.tokenCache)
 	if d.browserLogin == nil || d.browserLoginKey != key {
 		d.browserLogin = newBrowserAuthenticator(cfg)
 		d.browserLoginKey = key
@@ -143,11 +150,14 @@ type browserLoginConfig struct {
 	timeout     time.Duration
 	// transport carries the database's TLS settings; nil means the default.
 	transport http.RoundTripper
+	// tokenCache is tokenCacheKeyring or tokenCacheMemory.
+	tokenCache string
 
 	// Seams for tests; nil means the real implementation.
 	resolveConfig func(ctx context.Context, c browserLoginConfig) (oauth2.Config, error)
 	openBrowser   func(loginURL string) error
 	out           io.Writer
+	keyring       keyringBackend
 }
 
 // resolveBrowserClientID returns the configured client ID, or the built-in
@@ -189,7 +199,9 @@ type browserAuthenticator struct {
 	// context ends.
 	lock        chan struct{}
 	oauthConfig *oauth2.Config
-	tokenSource oauth2.TokenSource
+	// cache holds the token, shared with every database of the same
+	// workspace, client and scopes.
+	cache *tokenCache
 }
 
 func newBrowserAuthenticator(cfg browserLoginConfig) *browserAuthenticator {
@@ -205,12 +217,11 @@ func newBrowserAuthenticator(cfg browserLoginConfig) *browserAuthenticator {
 	if cfg.out == nil {
 		cfg.out = os.Stderr // stdout may carry query results
 	}
-	return &browserAuthenticator{cfg: cfg, lock: make(chan struct{}, 1)}
+	return &browserAuthenticator{cfg: cfg, cache: tokenCacheFor(cfg), lock: make(chan struct{}, 1)}
 }
 
-// Authenticate adds a bearer token to the request. The first call runs the
-// browser login; later calls reuse the token and refresh it with the refresh
-// token when it expires. If the refresh is rejected, the login runs again.
+// Authenticate adds a bearer token to the request: the cached token while it
+// is valid, and otherwise a new one from login.
 func (a *browserAuthenticator) Authenticate(r *http.Request) error {
 	ctx := r.Context()
 	select {
@@ -220,24 +231,15 @@ func (a *browserAuthenticator) Authenticate(r *http.Request) error {
 		return fmt.Errorf("interrupted while waiting for another login: %w", ctx.Err())
 	}
 
-	if a.tokenSource != nil {
-		token, err := a.tokenSource.Token()
-		if err == nil {
-			token.SetAuthHeader(r)
-			return nil
-		}
-		if !isRejectedGrant(err) {
-			// A network or server failure says nothing about the refresh
-			// token: report it instead of opening a browser.
-			return fmt.Errorf("unable to refresh the login token: %w", err)
-		}
-		// The refresh token no longer works: sign in again.
-		a.tokenSource = nil
-	}
-
-	token, err := a.login(ctx)
+	token, err := a.cache.Token()
 	if err != nil {
 		return fmt.Errorf("browser login failed: %w", err)
+	}
+	if !token.Valid() {
+		token, err = a.login(ctx)
+		if err != nil {
+			return fmt.Errorf("browser login failed: %w", err)
+		}
 	}
 	token.SetAuthHeader(r)
 	return nil
@@ -260,6 +262,7 @@ func isRejectedGrant(err error) bool {
 
 // browserFlowSlot lets one browser login run at a time in a process: the
 // redirect port is fixed, so two at once would fail with "address in use".
+// Refreshes take it too, so two databases never use one refresh token at once.
 var browserFlowSlot = make(chan struct{}, 1)
 
 // acquireBrowserFlow waits for the slot, or for ctx to end.
@@ -272,9 +275,9 @@ func acquireBrowserFlow(ctx context.Context) (release func(), err error) {
 	}
 }
 
-// tokenContext is the context the token source keeps for later refreshes. It
-// must outlive the request that triggered the login, so it drops that
-// request's cancellation, and it bounds each token request with a timeout.
+// tokenContext is the context of a refresh. It drops the request's
+// cancellation, so that a refresh token the identity provider rotates is not
+// lost when the request stops, and it bounds the request with a timeout.
 func (a *browserAuthenticator) tokenContext(ctx context.Context) context.Context {
 	return a.requestContext(context.WithoutCancel(ctx))
 }
@@ -288,6 +291,10 @@ func (a *browserAuthenticator) requestContext(ctx context.Context) context.Conte
 	})
 }
 
+// login refreshes the cached token or, when there is none or the identity
+// provider rejects it, runs the browser login. Logins and refreshes in the
+// process take turns, so when several databases need a token at once, one gets
+// it and the others find it in the cache.
 func (a *browserAuthenticator) login(ctx context.Context) (*oauth2.Token, error) {
 	if a.oauthConfig == nil {
 		// Discovery stops when the request does, and never takes longer than
@@ -300,11 +307,60 @@ func (a *browserAuthenticator) login(ctx context.Context) (*oauth2.Token, error)
 		}
 		a.oauthConfig = &conf
 	}
+	release, err := acquireBrowserFlow(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	// Read the keyring again: another process may have refreshed the token
+	// since this one read it, and its refresh token may have been rotated.
+	cached, err := a.cache.Reload()
+	if err != nil {
+		return nil, err
+	}
+	if cached.Valid() {
+		return cached, nil // another database got a token while we waited
+	}
+	for retried := false; cached != nil; retried = true {
+		token, err := a.oauthConfig.TokenSource(a.tokenContext(ctx), cached).Token()
+		if err == nil {
+			if err := a.cache.SetToken(token); err != nil {
+				return nil, err
+			}
+			return token, nil
+		}
+		if !isRejectedGrant(err) {
+			// A network or server failure says nothing about the refresh
+			// token: report it instead of opening a browser.
+			return nil, fmt.Errorf("unable to refresh the login token: %w", err)
+		}
+		// Another process may have saved a newer token while this refresh
+		// was in flight: use it once rather than clearing it.
+		current, err := a.cache.Reload()
+		if err != nil {
+			return nil, err
+		}
+		if !retried && current != nil && current.RefreshToken != cached.RefreshToken {
+			if current.Valid() {
+				return current, nil
+			}
+			cached = current
+			continue
+		}
+		// The refresh token no longer works: sign in again.
+		if err := a.cache.SetToken(nil); err != nil {
+			return nil, err
+		}
+		break
+	}
 	token, err := a.runBrowserFlow(ctx, *a.oauthConfig)
 	if err != nil {
 		return nil, err
 	}
-	a.tokenSource = a.oauthConfig.TokenSource(a.tokenContext(ctx), token)
+	if err := a.cache.SetToken(token); err != nil {
+		return nil, err
+	}
 	return token, nil
 }
 
@@ -316,12 +372,6 @@ type callbackResult struct {
 // the redirect address, sends the user to the login page, and exchanges the
 // code the identity provider calls back with.
 func (a *browserAuthenticator) runBrowserFlow(ctx context.Context, conf oauth2.Config) (*oauth2.Token, error) {
-	release, err := acquireBrowserFlow(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-
 	redirect, err := url.Parse(conf.RedirectURL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid redirect URL '%s': %w", conf.RedirectURL, err)
