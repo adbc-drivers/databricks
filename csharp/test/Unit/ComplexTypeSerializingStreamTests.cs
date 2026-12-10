@@ -17,7 +17,9 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
+using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -331,6 +333,460 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 Assert.Same(scalar, result.Column(1));
             }
             Assert.Null(await stream.ReadNextRecordBatchAsync());
+        }
+
+        [Fact]
+        public async Task InvalidUtf8Bytes_InStringsStructsListsAndMapKeys_MatchReference()
+        {
+            byte[][] rawSamples =
+            {
+                Encoding.UTF8.GetBytes("ascii"),
+                Encoding.UTF8.GetBytes("valid雪😀"),
+                new byte[] { 0x61, 0xFF, 0x62 },       // stray 0xFF
+                new byte[] { 0xED, 0xA0, 0x80 },       // UTF-8 encoded lone high surrogate U+D800
+                new byte[] { 0xC0, 0xAF },             // overlong '/'
+                new byte[] { 0xE2, 0x82 },             // truncated 3-byte
+                new byte[] { 0xF0, 0x9F, 0x98 },       // truncated 4-byte
+                new byte[] { 0xEF, 0xBF, 0xBD },       // valid U+FFFD
+                Encoding.UTF8.GetBytes(new string('x', 70)).Concat(new byte[] { 0xFF }).ToArray(), // >64 bytes + invalid UTF-8
+            };
+
+            using StringArray rawStrings = BuildRawStringArray(rawSamples);
+
+            // As ARRAY<STRING>
+            ArrowBuffer.Builder<int> listOffsets = new ArrowBuffer.Builder<int>();
+            listOffsets.Append(0);
+            listOffsets.Append(rawSamples.Length);
+            using ListArray list = new ListArray(new ListType(StringType.Default), 1, listOffsets.Build(), rawStrings, ArrowBuffer.Empty);
+            await AssertMatchesReference(list, "ARRAY<STRING>");
+
+            // As STRUCT<s:STRING>
+            StructType st = new StructType(new[] { new Field("s", StringType.Default, true) });
+            using StructArray structs = new StructArray(st, rawSamples.Length, new IArrowArray[] { rawStrings }, ArrowBuffer.Empty);
+            await AssertMatchesReference(structs, "STRUCT<s:STRING>");
+
+            // As MAP<STRING,STRING> (single-entry long invalid key + multi-entry mixed invalid keys)
+            StructType entryType = new StructType(new[]
+            {
+                new Field("key", StringType.Default, true),
+                new Field("value", StringType.Default, true),
+            });
+            using StructArray mapEntries = new StructArray(entryType, rawSamples.Length, new IArrowArray[] { rawStrings, rawStrings }, ArrowBuffer.Empty);
+            ArrowBuffer.Builder<int> mapOffsets = new ArrowBuffer.Builder<int>();
+            mapOffsets.Append(0);
+            mapOffsets.Append(rawSamples.Length - 1);
+            mapOffsets.Append(rawSamples.Length);
+            using MapArray maps = new MapArray(new MapType(StringType.Default, StringType.Default), 2, mapOffsets.Build(), mapEntries, ArrowBuffer.Empty);
+            await AssertMatchesReference(maps, "MAP<STRING,STRING>");
+        }
+
+        [Fact]
+        public void Utf8FallbackValidator_MatchesRuntimeUtf8IsValid()
+        {
+            byte[][] cases =
+            {
+                System.Array.Empty<byte>(),
+                Encoding.UTF8.GetBytes("plain ascii 0123456789"),
+                Encoding.UTF8.GetBytes("日本語😀雪"),
+                new byte[] { 0xC2, 0x80 },             // U+0080 valid 2-byte lower bound
+                new byte[] { 0xC1, 0xBF },             // overlong 2-byte
+                new byte[] { 0xDF, 0xBF },             // U+07FF valid 2-byte upper bound
+                new byte[] { 0xDF },                   // truncated 2-byte
+                new byte[] { 0xE0, 0xA0, 0x80 },       // U+0800 valid 3-byte
+                new byte[] { 0xE0, 0x9F, 0xBF },       // overlong 3-byte
+                new byte[] { 0xED, 0x9F, 0xBF },       // U+D7FF valid
+                new byte[] { 0xED, 0xA0, 0x80 },       // U+D800 surrogate invalid
+                new byte[] { 0xED, 0xBF, 0xBF },       // U+DFFF surrogate invalid
+                new byte[] { 0xEE, 0x80, 0x80 },       // U+E000 valid
+                new byte[] { 0xF0, 0x90, 0x80, 0x80 }, // U+10000 valid 4-byte
+                new byte[] { 0xF0, 0x8F, 0xBF, 0xBF }, // overlong 4-byte
+                new byte[] { 0xF4, 0x8F, 0xBF, 0xBF }, // U+10FFFF valid upper bound
+                new byte[] { 0xF4, 0x90, 0x80, 0x80 }, // U+110000 out of range
+                new byte[] { 0xF5, 0x80, 0x80, 0x80 }, // > 0xF4 invalid
+                new byte[] { 0x80 },                   // stray continuation
+                new byte[] { 0xF0, 0x90, 0x80 },       // truncated 4-byte
+            };
+
+            foreach (byte[] sample in cases)
+            {
+                bool expected = System.Text.Unicode.Utf8.IsValid(sample);
+                bool actual = ComplexTypeSerializingStream.IsValidUtf8Fallback(sample);
+                Assert.Equal(expected, actual);
+            }
+        }
+
+        [Fact]
+        public async Task Maps_InvalidateKeyCacheWhenCultureChangesAcrossBatches()
+        {
+            CultureInfo original = CultureInfo.CurrentCulture;
+            try
+            {
+                MapType mapType = new MapType(StringType.Default, Int32Type.Default);
+                Schema schema = new Schema(new[]
+                {
+                    new Field("m", mapType, true, new Dictionary<string, string> { ["Spark:DataType:SqlName"] = "MAP<STRING,INT>" })
+                }, null);
+
+                RecordBatch MakeBatch()
+                {
+                    MapArray.Builder b = new MapArray.Builder(mapType);
+                    StringArray.Builder kb = (StringArray.Builder)b.KeyBuilder;
+                    Int32Array.Builder vb = (Int32Array.Builder)b.ValueBuilder;
+                    b.Append();
+                    // In en-US: a < ä < z; in sv-SE: a < z < ä; in tr-TR: I/ı/i/İ order differs.
+                    string[] keys = { "z", "ä", "a", "I", "ı", "i", "İ" };
+                    for (int i = 0; i < keys.Length; i++)
+                    {
+                        kb.Append(keys[i]);
+                        vb.Append(i);
+                    }
+                    return new RecordBatch(schema, new IArrowArray[] { b.Build() }, 1);
+                }
+
+                string[] cultures = { "en-US", "sv-SE", "tr-TR", "de-DE", "ja-JP", "cs-CZ", "hu-HU", "" };
+                RecordBatch[] batches = cultures.Select(_ => MakeBatch()).ToArray();
+                using StubArrowArrayStream inner = new StubArrowArrayStream(schema, batches);
+                using ComplexTypeSerializingStream stream = new ComplexTypeSerializingStream(inner);
+                JsonSerializerOptions options = new JsonSerializerOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+                for (int i = 0; i < cultures.Length; i++)
+                {
+                    CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(cultures[i]);
+                    byte[] expected = JsonSerializer.SerializeToUtf8Bytes(ReferenceValue(batches[i].Column(0), 0), options);
+                    using RecordBatch? actualBatch = await stream.ReadNextRecordBatchAsync();
+                    StringArray actual = Assert.IsType<StringArray>(actualBatch!.Column(0));
+                    Assert.Equal(expected, actual.GetBytes(0).ToArray());
+                }
+                Assert.Null(await stream.ReadNextRecordBatchAsync());
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = original;
+            }
+        }
+
+        [Theory]
+        [InlineData("en-US")]
+        [InlineData("sv-SE")]
+        [InlineData("tr-TR")]
+        public async Task Maps_Int32AndInt64Keys_IncludingNegativesNullsAndOverflowMatchReference(string culture)
+        {
+            CultureInfo original = CultureInfo.CurrentCulture;
+            try
+            {
+                CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(culture);
+
+                // INT32 keys: negatives (sv-SE uses Unicode minus U+2212), single-entry, empty, duplicates, null, and >1024 overflow
+                MapArray.Builder b32 = new MapArray.Builder(new MapType(Int32Type.Default, Int32Type.Default));
+                Int32Array.Builder k32 = (Int32Array.Builder)b32.KeyBuilder;
+                Int32Array.Builder v32 = (Int32Array.Builder)b32.ValueBuilder;
+                b32.Append(); // empty
+                b32.Append(); k32.Append(-42); v32.Append(1); // single negative
+                b32.Append(); k32.AppendNull(); v32.Append(2); // single null
+                b32.Append();
+                foreach (int key in new[] { 10, -5, int.MinValue, int.MaxValue, 0, -5, 2 })
+                {
+                    k32.Append(key);
+                    v32.Append(key == -5 ? 99 : key);
+                }
+                k32.AppendNull(); v32.Append(7);
+                b32.Append();
+                for (int i = 1100; i >= 0; i--)
+                {
+                    k32.Append(i - 550);
+                    v32.Append(i);
+                }
+                using MapArray m32 = b32.Build();
+                await AssertMatchesReference(m32, "MAP<INT,INT>");
+
+                // INT64 keys: negatives, Min/Max, single-entry, duplicates, null, and >1024 overflow
+                MapArray.Builder b64 = new MapArray.Builder(new MapType(Int64Type.Default, StringType.Default));
+                Int64Array.Builder k64 = (Int64Array.Builder)b64.KeyBuilder;
+                StringArray.Builder v64 = (StringArray.Builder)b64.ValueBuilder;
+                b64.Append(); k64.Append(long.MinValue); v64.Append("min");
+                b64.Append();
+                foreach (long key in new[] { long.MaxValue, -1L, long.MinValue, 0L, -1L, 100L })
+                {
+                    k64.Append(key);
+                    v64.Append("v" + key);
+                }
+                k64.AppendNull(); v64.AppendNull();
+                b64.Append();
+                for (long i = 1100; i >= 0; i--)
+                {
+                    k64.Append(i - 550);
+                    v64.Append("x" + i);
+                }
+                using MapArray m64 = b64.Build();
+                await AssertMatchesReference(m64, "MAP<BIGINT,STRING>");
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = original;
+            }
+        }
+
+        [Fact]
+        public async Task Maps_StringKeyCacheOverflowLongKeysAndEmbeddedNulMatchReference()
+        {
+            MapArray.Builder builder = new MapArray.Builder(new MapType(StringType.Default, Int32Type.Default));
+            StringArray.Builder keys = (StringArray.Builder)builder.KeyBuilder;
+            Int32Array.Builder values = (Int32Array.Builder)builder.ValueBuilder;
+
+            // Row 0: >1024 distinct string keys (fills cache to capacity 1024 and exercises fallback)
+            builder.Append();
+            for (int i = 1150; i >= 0; i--)
+            {
+                keys.Append("key_" + i);
+                values.Append(i);
+            }
+
+            // Row 1: keys > 64 bytes (bypasses cache) + empty string + embedded NUL + duplicate
+            builder.Append();
+            string longKeyA = new string('a', 70) + "1";
+            string longKeyB = new string('b', 70) + "2";
+            keys.Append(longKeyB); values.Append(1);
+            keys.Append(longKeyA); values.Append(2);
+            keys.Append(""); values.Append(3);
+            keys.Append("a\0b"); values.Append(4);
+            keys.Append("ab"); values.Append(5);
+            keys.Append(longKeyA); values.Append(6);
+
+            // Row 2: single-entry null key after cache is full
+            builder.Append();
+            keys.AppendNull(); values.Append(7);
+
+            // Row 3: single-entry >64 byte key
+            builder.Append();
+            keys.Append(longKeyB); values.Append(8);
+
+            // Row 4: >16 cached keys in unsorted order (exercises Span/Array.Sort on cached entries)
+            builder.Append();
+            for (int i = 24; i >= 0; i--)
+            {
+                keys.Append("key_" + i);
+                values.Append(i * 10);
+            }
+            keys.Append("key_5"); values.Append(999);
+
+            using MapArray maps = builder.Build();
+            await AssertMatchesReference(maps, "MAP<STRING,INT>");
+        }
+
+        [Theory]
+        [InlineData("en-US")]
+        [InlineData("th-TH")]
+        public async Task Date32_GregorianAndNonGregorianCalendarsMatchReference(string culture)
+        {
+            CultureInfo original = CultureInfo.CurrentCulture;
+            try
+            {
+                CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(culture);
+                Date32Array dates = new Date32Array.Builder()
+                    .Append(new DateTime(1960, 1, 2))
+                    .AppendNull()
+                    .Append(new DateTime(2024, 2, 29))
+                    .Append(new DateTime(1, 1, 1))
+                    .Build();
+
+                StructType st = new StructType(new[] { new Field("dt", Date32Type.Default, true) });
+                using StructArray structs = new StructArray(st, 4, new IArrowArray[] { dates }, ArrowBuffer.Empty);
+                await AssertMatchesReference(structs, "STRUCT<dt:DATE>");
+
+                ArrowBuffer.Builder<int> offsets = new ArrowBuffer.Builder<int>();
+                offsets.Append(0);
+                offsets.Append(4);
+                using ListArray list = new ListArray(new ListType(Date32Type.Default), 1, offsets.Build(), dates, ArrowBuffer.Empty);
+                await AssertMatchesReference(list, "ARRAY<DATE>");
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = original;
+            }
+        }
+
+        [Fact]
+        public async Task DirectPooledBuffers_RetainBatchesEmptyAllNullMultiColumnAndIpcRoundTrip()
+        {
+            StructType st = new StructType(new[]
+            {
+                new Field("i", Int32Type.Default, true),
+                new Field("s", StringType.Default, true),
+            });
+            ListType lt = new ListType(Int64Type.Default);
+            Schema schema = new Schema(new[]
+            {
+                new Field("col_struct", st, true, new Dictionary<string, string> { ["Spark:DataType:SqlName"] = "STRUCT<i:INT,s:STRING>" }),
+                new Field("col_list", lt, true, new Dictionary<string, string> { ["Spark:DataType:SqlName"] = "ARRAY<BIGINT>" }),
+            }, null);
+
+            // Batch 0: empty (0 rows)
+            RecordBatch emptyBatch = new RecordBatch(schema, new IArrowArray[]
+            {
+                new StructArray(st, 0, new IArrowArray[] { new Int32Array.Builder().Build(), new StringArray.Builder().Build() }, ArrowBuffer.Empty),
+                new ListArray.Builder(Int64Type.Default).Build(),
+            }, 0);
+
+            // Batch 1: all nulls (3 rows)
+            ArrowBuffer allNullBitmap = new ArrowBuffer.BitmapBuilder().Append(false).Append(false).Append(false).Build();
+            ListArray.Builder nullListB = new ListArray.Builder(Int64Type.Default);
+            nullListB.AppendNull(); nullListB.AppendNull(); nullListB.AppendNull();
+            RecordBatch allNullBatch = new RecordBatch(schema, new IArrowArray[]
+            {
+                new StructArray(st, 3, new IArrowArray[]
+                {
+                    new Int32Array.Builder().Append(1).Append(2).Append(3).Build(),
+                    new StringArray.Builder().Append("a").Append("b").Append("c").Build(),
+                }, allNullBitmap, 3),
+                nullListB.Build(),
+            }, 3);
+
+            // Batch 2 & 3: distinct non-null data retained simultaneously (tests builder reuse isolation)
+            RecordBatch MakeDataBatch(int seed)
+            {
+                ListArray.Builder lb = new ListArray.Builder(Int64Type.Default);
+                Int64Array.Builder vb = (Int64Array.Builder)lb.ValueBuilder;
+                lb.Append(); vb.Append(seed); vb.Append(seed + 1L);
+                lb.Append(); vb.AppendNull(); vb.Append(seed + 2L);
+                return new RecordBatch(schema, new IArrowArray[]
+                {
+                    new StructArray(st, 2, new IArrowArray[]
+                    {
+                        new Int32Array.Builder().Append(seed).Append(seed + 10).Build(),
+                        new StringArray.Builder().Append("row_" + seed).Append("next_" + seed).Build(),
+                    }, ArrowBuffer.Empty),
+                    lb.Build(),
+                }, 2);
+            }
+
+            RecordBatch dataBatch1 = MakeDataBatch(100);
+            RecordBatch dataBatch2 = MakeDataBatch(200);
+
+            using StubArrowArrayStream inner = new StubArrowArrayStream(schema, new[] { emptyBatch, allNullBatch, dataBatch1, dataBatch2 });
+            using ComplexTypeSerializingStream stream = new ComplexTypeSerializingStream(inner);
+
+            // Read all batches BEFORE disposing any of them to verify pooled buffers do not alias.
+            List<RecordBatch> retained = new List<RecordBatch>();
+            while (true)
+            {
+                RecordBatch? b = await stream.ReadNextRecordBatchAsync();
+                if (b == null) break;
+                retained.Add(b);
+            }
+
+            try
+            {
+                Assert.Equal(4, retained.Count);
+                Assert.Equal(0, retained[0].Length);
+                Assert.Equal(0, retained[0].Column(0).Length);
+
+                Assert.Equal(3, retained[1].Length);
+                Assert.Equal(3, retained[1].Column(0).NullCount);
+                Assert.Equal(3, retained[1].Column(1).NullCount);
+                for (int r = 0; r < 3; r++)
+                {
+                    Assert.True(retained[1].Column(0).IsNull(r));
+                    Assert.True(retained[1].Column(1).IsNull(r));
+                }
+
+                // Verify batch 2 was NOT overwritten when batch 3 was serialized.
+                Assert.Equal("{\"i\":100,\"s\":\"row_100\"}", ((StringArray)retained[2].Column(0)).GetString(0));
+                Assert.Equal("[100,101]", ((StringArray)retained[2].Column(1)).GetString(0));
+                Assert.Equal("[null,102]", ((StringArray)retained[2].Column(1)).GetString(1));
+
+                Assert.Equal("{\"i\":200,\"s\":\"row_200\"}", ((StringArray)retained[3].Column(0)).GetString(0));
+                Assert.Equal("[200,201]", ((StringArray)retained[3].Column(1)).GetString(0));
+
+                // Verify Arrow IPC round-trip and zeroed 64-byte padding tail.
+                StringArray col0 = (StringArray)retained[2].Column(0);
+                int dataEnd = col0.ValueOffsets[col0.Length];
+                ReadOnlySpan<byte> tail = col0.ValueBuffer.Span.Slice(dataEnd);
+                for (int i = 0; i < tail.Length; i++)
+                {
+                    Assert.Equal(0, tail[i]);
+                }
+
+                using MemoryStream ms = new MemoryStream();
+                using (ArrowStreamWriter ipcWriter = new ArrowStreamWriter(ms, stream.Schema, leaveOpen: true))
+                {
+                    await ipcWriter.WriteStartAsync();
+                    foreach (RecordBatch rb in retained)
+                    {
+                        await ipcWriter.WriteRecordBatchAsync(rb);
+                    }
+                    await ipcWriter.WriteEndAsync();
+                }
+
+                ms.Position = 0;
+                using ArrowStreamReader ipcReader = new ArrowStreamReader(ms);
+                int readBatches = 0;
+                while (true)
+                {
+                    using RecordBatch? roundTripped = await ipcReader.ReadNextRecordBatchAsync();
+                    if (roundTripped == null) break;
+                    readBatches++;
+                }
+                Assert.Equal(4, readBatches);
+            }
+            finally
+            {
+                foreach (RecordBatch rb in retained)
+                {
+                    rb.Dispose();
+                }
+            }
+        }
+
+        [Fact]
+        public async Task SpecializedLists_NonNullAndNullableInt32Int64DoubleStringMatchReference()
+        {
+            ListArray.Builder i32 = new ListArray.Builder(Int32Type.Default);
+            i32.Append(); ((Int32Array.Builder)i32.ValueBuilder).Append(1).Append(2);
+            i32.Append();
+            await AssertMatchesReference(i32.Build(), "ARRAY<INT>");
+
+            ListArray.Builder i32Null = new ListArray.Builder(Int32Type.Default);
+            i32Null.Append(); ((Int32Array.Builder)i32Null.ValueBuilder).Append(1).AppendNull().Append(-5);
+            await AssertMatchesReference(i32Null.Build(), "ARRAY<INT>");
+
+            ListArray.Builder i64 = new ListArray.Builder(Int64Type.Default);
+            i64.Append(); ((Int64Array.Builder)i64.ValueBuilder).Append(long.MinValue).Append(long.MaxValue);
+            await AssertMatchesReference(i64.Build(), "ARRAY<BIGINT>");
+
+            ListArray.Builder i64Null = new ListArray.Builder(Int64Type.Default);
+            i64Null.Append(); ((Int64Array.Builder)i64Null.ValueBuilder).AppendNull().Append(42L);
+            await AssertMatchesReference(i64Null.Build(), "ARRAY<BIGINT>");
+
+            ListArray.Builder dbl = new ListArray.Builder(DoubleType.Default);
+            dbl.Append(); ((DoubleArray.Builder)dbl.ValueBuilder).Append(0.0).Append(-1.5).Append(3.25);
+            await AssertMatchesReference(dbl.Build(), "ARRAY<DOUBLE>");
+
+            ListArray.Builder dblNull = new ListArray.Builder(DoubleType.Default);
+            dblNull.Append(); ((DoubleArray.Builder)dblNull.ValueBuilder).Append(1.25).AppendNull();
+            await AssertMatchesReference(dblNull.Build(), "ARRAY<DOUBLE>");
+
+            ListArray.Builder str = new ListArray.Builder(StringType.Default);
+            str.Append(); ((StringArray.Builder)str.ValueBuilder).Append("hello").Append("quote\"雪");
+            await AssertMatchesReference(str.Build(), "ARRAY<STRING>");
+
+            ListArray.Builder strNull = new ListArray.Builder(StringType.Default);
+            strNull.Append(); ((StringArray.Builder)strNull.ValueBuilder).AppendNull().Append("ok");
+            await AssertMatchesReference(strNull.Build(), "ARRAY<STRING>");
+        }
+
+        private static StringArray BuildRawStringArray(byte[][] values)
+        {
+            ArrowBuffer.Builder<int> offsets = new ArrowBuffer.Builder<int>();
+            ArrowBuffer.Builder<byte> data = new ArrowBuffer.Builder<byte>();
+            int pos = 0;
+            offsets.Append(0);
+            foreach (byte[] v in values)
+            {
+                data.Append(v);
+                pos += v.Length;
+                offsets.Append(pos);
+            }
+            return new StringArray(values.Length, offsets.Build(), data.Build(), ArrowBuffer.Empty, 0, 0);
         }
 
         // ----- helpers -----------------------------------------------------
