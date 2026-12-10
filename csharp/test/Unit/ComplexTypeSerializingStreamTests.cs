@@ -19,7 +19,6 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Encodings.Web;
@@ -383,37 +382,38 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         }
 
         [Fact]
-        public void Utf8FallbackValidator_MatchesRuntimeUtf8IsValid()
+        public void Utf8FallbackValidator_MatchesRfc3629ValidityRules()
         {
-            byte[][] cases =
+            (byte[] Sample, bool Expected)[] cases =
             {
-                System.Array.Empty<byte>(),
-                Encoding.UTF8.GetBytes("plain ascii 0123456789"),
-                Encoding.UTF8.GetBytes("日本語😀雪"),
-                new byte[] { 0xC2, 0x80 },             // U+0080 valid 2-byte lower bound
-                new byte[] { 0xC1, 0xBF },             // overlong 2-byte
-                new byte[] { 0xDF, 0xBF },             // U+07FF valid 2-byte upper bound
-                new byte[] { 0xDF },                   // truncated 2-byte
-                new byte[] { 0xE0, 0xA0, 0x80 },       // U+0800 valid 3-byte
-                new byte[] { 0xE0, 0x9F, 0xBF },       // overlong 3-byte
-                new byte[] { 0xED, 0x9F, 0xBF },       // U+D7FF valid
-                new byte[] { 0xED, 0xA0, 0x80 },       // U+D800 surrogate invalid
-                new byte[] { 0xED, 0xBF, 0xBF },       // U+DFFF surrogate invalid
-                new byte[] { 0xEE, 0x80, 0x80 },       // U+E000 valid
-                new byte[] { 0xF0, 0x90, 0x80, 0x80 }, // U+10000 valid 4-byte
-                new byte[] { 0xF0, 0x8F, 0xBF, 0xBF }, // overlong 4-byte
-                new byte[] { 0xF4, 0x8F, 0xBF, 0xBF }, // U+10FFFF valid upper bound
-                new byte[] { 0xF4, 0x90, 0x80, 0x80 }, // U+110000 out of range
-                new byte[] { 0xF5, 0x80, 0x80, 0x80 }, // > 0xF4 invalid
-                new byte[] { 0x80 },                   // stray continuation
-                new byte[] { 0xF0, 0x90, 0x80 },       // truncated 4-byte
+                (System.Array.Empty<byte>(), true),
+                (Encoding.UTF8.GetBytes("plain ascii 0123456789"), true),
+                (Encoding.UTF8.GetBytes("日本語😀雪"), true),
+                (new byte[] { 0xC2, 0x80 }, true),              // U+0080 valid 2-byte lower bound
+                (new byte[] { 0xC1, 0xBF }, false),             // overlong 2-byte
+                (new byte[] { 0xDF, 0xBF }, true),              // U+07FF valid 2-byte upper bound
+                (new byte[] { 0xDF }, false),                   // truncated 2-byte
+                (new byte[] { 0xE0, 0xA0, 0x80 }, true),        // U+0800 valid 3-byte
+                (new byte[] { 0xE0, 0x9F, 0xBF }, false),       // overlong 3-byte
+                (new byte[] { 0xED, 0x9F, 0xBF }, true),        // U+D7FF valid
+                (new byte[] { 0xED, 0xA0, 0x80 }, false),       // U+D800 surrogate invalid
+                (new byte[] { 0xED, 0xBF, 0xBF }, false),       // U+DFFF surrogate invalid
+                (new byte[] { 0xEE, 0x80, 0x80 }, true),        // U+E000 valid
+                (new byte[] { 0xF0, 0x90, 0x80, 0x80 }, true),  // U+10000 valid 4-byte
+                (new byte[] { 0xF0, 0x8F, 0xBF, 0xBF }, false), // overlong 4-byte
+                (new byte[] { 0xF4, 0x8F, 0xBF, 0xBF }, true),  // U+10FFFF valid upper bound
+                (new byte[] { 0xF4, 0x90, 0x80, 0x80 }, false), // U+110000 out of range
+                (new byte[] { 0xF5, 0x80, 0x80, 0x80 }, false), // > 0xF4 invalid
+                (new byte[] { 0x80 }, false),                   // stray continuation
+                (new byte[] { 0xF0, 0x90, 0x80 }, false),       // truncated 4-byte
             };
 
-            foreach (byte[] sample in cases)
+            foreach ((byte[] sample, bool expected) in cases)
             {
-                bool expected = System.Text.Unicode.Utf8.IsValid(sample);
-                bool actual = ComplexTypeSerializingStream.IsValidUtf8Fallback(sample);
-                Assert.Equal(expected, actual);
+#if NET8_0_OR_GREATER
+                Assert.Equal(System.Text.Unicode.Utf8.IsValid(sample), expected);
+#endif
+                Assert.Equal(expected, ComplexTypeSerializingStream.IsValidUtf8Fallback(sample));
             }
         }
 
@@ -543,7 +543,26 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             keys.Append("b"); values.Append(4);
             keys.Append("c"); values.Append(5);
 
-            // Row 1: >1024 distinct string keys (fills cache to capacity 1024 and exercises fallback)
+            // Row 1: >16 cached keys in unsorted order with duplicate and culture-equal keys
+            // (placed before cache overflow so every key hits Utf8MapKeyCache and exercises Span/Array.Sort + tie-break)
+            builder.Append();
+            for (int i = 24; i >= 0; i--)
+            {
+                keys.Append("cached_" + i.ToString("D2", CultureInfo.InvariantCulture));
+                values.Append(i * 10);
+            }
+            keys.Append("cached_05­"); values.Append(501);
+            keys.Append("cached_05"); values.Append(502);
+            keys.Append("cached_12­"); values.Append(1201);
+            keys.Append("cached_20"); values.Append(2001);
+            keys.Append("cached_20­"); values.Append(2002);
+
+            // Row 2: cached keys with identical 32-bit FNV-1a hash (0x63797476) to verify byte-equality check
+            builder.Append();
+            keys.Append("VARCHAR(458)"); values.Append(11);
+            keys.Append("CHAR(25942)"); values.Append(22);
+
+            // Row 3: >1024 distinct string keys (fills cache to capacity 1024 and exercises fallback)
             builder.Append();
             for (int i = 1150; i >= 0; i--)
             {
@@ -551,7 +570,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 values.Append(i);
             }
 
-            // Row 2: keys > 64 bytes (bypasses cache) + empty string + embedded NUL + duplicate
+            // Row 4: keys > 64 bytes (bypasses cache) + empty string + embedded NUL + duplicate
             builder.Append();
             string longKeyA = new string('a', 70) + "1";
             string longKeyB = new string('b', 70) + "2";
@@ -562,22 +581,13 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             keys.Append("ab"); values.Append(5);
             keys.Append(longKeyA); values.Append(6);
 
-            // Row 3: single-entry null key after cache is full
+            // Row 5: single-entry null key after cache is full
             builder.Append();
             keys.AppendNull(); values.Append(7);
 
-            // Row 4: single-entry >64 byte key
+            // Row 6: single-entry >64 byte key
             builder.Append();
             keys.Append(longKeyB); values.Append(8);
-
-            // Row 5: >16 cached keys in unsorted order (exercises Span/Array.Sort on cached entries)
-            builder.Append();
-            for (int i = 24; i >= 0; i--)
-            {
-                keys.Append("key_" + i);
-                values.Append(i * 10);
-            }
-            keys.Append("key_5"); values.Append(999);
 
             using MapArray maps = builder.Build();
             await AssertMatchesReference(maps, "MAP<STRING,INT>");
@@ -705,7 +715,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             }, 3);
 
             // Batch 2 & 3: distinct non-null data retained simultaneously (tests builder reuse isolation)
-            // Use 200 rows so JSON payload (~6 KB) would trigger power-of-two over-allocation if pooled.
+            // Use 200 rows so JSON payload (~6 KB) exercises multi-kilobyte exact-size buffer padding.
             RecordBatch MakeDataBatch(int seed, int rowCount)
             {
                 Int32Array.Builder ib = new Int32Array.Builder();
@@ -749,11 +759,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 Assert.Equal(0, retained[0].Column(0).Length);
 
                 // Verify scratch builders and map key cache were released on EOF before Dispose().
-                BindingFlags privateField = BindingFlags.Instance | BindingFlags.NonPublic;
-                Assert.Null(typeof(ComplexTypeSerializingStream).GetField("_utf8Writer", privateField)!.GetValue(stream));
-                Assert.Null(typeof(ComplexTypeSerializingStream).GetField("_offsetBuilder", privateField)!.GetValue(stream));
-                Assert.Null(typeof(ComplexTypeSerializingStream).GetField("_validityBuilder", privateField)!.GetValue(stream));
-                Assert.Null(typeof(ComplexTypeSerializingStream).GetField("_mapKeyCache", privateField)!.GetValue(stream));
+                Assert.False(stream.HasRetainedScratchState);
 
                 Assert.Equal(3, retained[1].Length);
                 Assert.Equal(3, retained[1].Column(0).NullCount);
@@ -823,6 +829,51 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                     rb.Dispose();
                 }
             }
+        }
+
+        [Fact]
+        public async Task OversizedBatch_DropsRetainedUtf8ScratchBeforeEof()
+        {
+            StructType st = new StructType(new[] { new Field("payload", StringType.Default, true) });
+            Schema schema = new Schema(new[]
+            {
+                new Field("s", st, true, new Dictionary<string, string> { ["Spark:DataType:SqlName"] = "STRUCT<payload:STRING>" })
+            }, null);
+
+            // Batch 0 exceeds MaxRetainedBufferBytes (1 MiB) so _utf8Writer must be released before EOF.
+            string largePayload = new string('x', 128 * 1024);
+            StringArray.Builder largeStrings = new StringArray.Builder();
+            for (int i = 0; i < 10; i++)
+                largeStrings.Append(largePayload);
+            RecordBatch largeBatch = new RecordBatch(schema, new IArrowArray[]
+            {
+                new StructArray(st, 10, new IArrowArray[] { largeStrings.Build() }, ArrowBuffer.Empty)
+            }, 10);
+
+            // Batch 1 is small and stays below the 1 MiB retention cap.
+            RecordBatch smallBatch = new RecordBatch(schema, new IArrowArray[]
+            {
+                new StructArray(st, 1, new IArrowArray[] { new StringArray.Builder().Append("ok").Build() }, ArrowBuffer.Empty)
+            }, 1);
+
+            using StubArrowArrayStream inner = new StubArrowArrayStream(schema, new[] { largeBatch, smallBatch });
+            using ComplexTypeSerializingStream stream = new ComplexTypeSerializingStream(inner);
+
+            using (RecordBatch? first = await stream.ReadNextRecordBatchAsync())
+            {
+                Assert.NotNull(first);
+                Assert.False(stream.HasRetainedUtf8Writer);
+            }
+
+            using (RecordBatch? second = await stream.ReadNextRecordBatchAsync())
+            {
+                Assert.NotNull(second);
+                Assert.Equal("{\"payload\":\"ok\"}", ((StringArray)second!.Column(0)).GetString(0));
+                Assert.True(stream.HasRetainedUtf8Writer);
+            }
+
+            Assert.Null(await stream.ReadNextRecordBatchAsync());
+            Assert.False(stream.HasRetainedScratchState);
         }
 
         [Theory]

@@ -157,6 +157,11 @@ namespace AdbcDrivers.Databricks
             _inner.Dispose();
         }
 
+        internal bool HasRetainedScratchState =>
+            _utf8Writer != null || _offsetBuilder != null || _validityBuilder != null || _mapKeyCache != null;
+
+        internal bool HasRetainedUtf8Writer => _utf8Writer != null;
+
         private void ReleaseScratchBuffers()
         {
             _utf8Writer = null;
