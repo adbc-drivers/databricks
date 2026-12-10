@@ -648,6 +648,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
         private async Task<ExecuteStatementResponse> PollUntilCompleteAsync(string statementId, IStatementOperationObserver? progress, CancellationToken cancellationToken)
         {
             int pollCount = 0;
+            Stopwatch pollStopwatch = new Stopwatch();
             while (true)
             {
                 // Check for cancellation before each polling iteration
@@ -656,7 +657,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 // Trace each poll like the Thrift path's DatabricksOperationStatusPoller.
                 var response = await this.TraceActivityAsync(async pollActivity =>
                 {
-                    var pollStopwatch = Stopwatch.StartNew();
+                    pollStopwatch.Restart();
                     var r = await _client.GetStatementAsync(statementId, cancellationToken).ConfigureAwait(false);
                     long pollLatencyMs = pollStopwatch.ElapsedMilliseconds;
                     progress?.OnPollCompleted(pollLatencyMs);
@@ -690,7 +691,11 @@ namespace AdbcDrivers.Databricks.StatementExecution
                     return executeResponse;
                 }
 
-                await Task.Delay(_pollingIntervalMs, cancellationToken).ConfigureAwait(false);
+                long remainingIntervalMs = _pollingIntervalMs - pollStopwatch.ElapsedMilliseconds;
+                if (remainingIntervalMs > 0)
+                {
+                    await Task.Delay((int)remainingIntervalMs, cancellationToken).ConfigureAwait(false);
+                }
             }
         }
 
