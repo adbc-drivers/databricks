@@ -193,7 +193,10 @@ namespace AdbcDrivers.Databricks
             CancellationToken cancellationToken = default)
         {
             if (cancellationToken.IsCancellationRequested)
-                return new ValueTask<RecordBatch?>(Task.FromCanceled<RecordBatch?>(cancellationToken));
+            {
+                return new ValueTask<RecordBatch?>(
+                    Task.FromException<RecordBatch?>(new OperationCanceledException(cancellationToken)));
+            }
 
             if (_firstBatch != null)
             {
@@ -202,7 +205,16 @@ namespace AdbcDrivers.Databricks
                 return TransformBatchAsValueTask(first);
             }
 
-            ValueTask<RecordBatch?> next = _inner.ReadNextRecordBatchAsync(cancellationToken);
+            ValueTask<RecordBatch?> next;
+            try
+            {
+                next = _inner.ReadNextRecordBatchAsync(cancellationToken);
+            }
+            catch (Exception ex)
+            {
+                return new ValueTask<RecordBatch?>(Task.FromException<RecordBatch?>(ex));
+            }
+
             if (next.IsCompletedSuccessfully)
                 return TransformBatchAsValueTask(next.Result);
 

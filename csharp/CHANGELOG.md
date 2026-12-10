@@ -32,7 +32,7 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 
 ### Performance
 
-- Speed up `GEOMETRY`/`GEOGRAPHY` result conversion 2–5× when geospatial support is enabled or reading native geospatial results
+- Speed up `GEOMETRY`/`GEOGRAPHY` WKT/EWKT result conversion up to 5× and native-to-EWKT conversion about 2×
 
 ## [1.1.11] - 2026-10-06
 

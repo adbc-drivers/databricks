@@ -301,6 +301,9 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         [InlineData("2.2250738585072014e-308")]
         [InlineData("4.9406564584124654e-324")]
         [InlineData("0.12345678901234566")]
+        [InlineData("6.678620")]
+        [InlineData("-43.0549732703040")]
+        [InlineData("1.5000")]
         public void ParsesNegativeZeroAndSubnormalBitsIdenticallyToDoubleTryParse(string token)
         {
             Assert.True(double.TryParse(token, NumberStyles.Float, CultureInfo.InvariantCulture, out double expected));
@@ -321,15 +324,17 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             Assert.Contains("character 7", error.Message);
         }
 
-        [Fact]
-        public void OverlongUtf8SpaceIsRejected()
+        [Theory]
+        [InlineData(new byte[] { 0xC0, 0xA0 })]
+        [InlineData(new byte[] { 0xE0, 0x80, 0xA0 })]
+        public void OverlongUtf8SpaceIsRejected(byte[] overlongSpace)
         {
-            byte[] overlongSpaceWkt = new byte[]
-            {
-                (byte)'P', (byte)'O', (byte)'I', (byte)'N', (byte)'T',
-                0xC0, 0xA0,
-                (byte)'(', (byte)'1', (byte)' ', (byte)'2', (byte)')',
-            };
+            byte[] prefix = Encoding.ASCII.GetBytes("POINT");
+            byte[] suffix = Encoding.ASCII.GetBytes("(1 2)");
+            byte[] overlongSpaceWkt = new byte[prefix.Length + overlongSpace.Length + suffix.Length];
+            Buffer.BlockCopy(prefix, 0, overlongSpaceWkt, 0, prefix.Length);
+            Buffer.BlockCopy(overlongSpace, 0, overlongSpaceWkt, prefix.Length, overlongSpace.Length);
+            Buffer.BlockCopy(suffix, 0, overlongSpaceWkt, prefix.Length + overlongSpace.Length, suffix.Length);
             GeospatialWkb.PooledByteWriter writer = new GeospatialWkb.PooledByteWriter(32);
             try
             {

@@ -37,16 +37,30 @@ namespace AdbcDrivers.Databricks
 
         /// <summary>
         /// Reusable pooled byte buffer for writing WKB, EWKB, or UTF-8 WKT/EWKT without
-        /// per-row heap allocations.
+        /// per-row heap allocations. Buffers larger than <see cref="MaxPooledArrayLength"/>
+        /// are allocated directly rather than cached in <see cref="ArrayPool{T}.Shared"/>
+        /// so oversized geometries are reclaimed promptly by GC.
         /// </summary>
         internal struct PooledByteWriter : IDisposable
         {
+            internal const int MaxPooledArrayLength = 1024 * 1024;
+
             private byte[]? _buffer;
             private int _length;
+            private bool _isPooled;
 
             internal PooledByteWriter(int initialCapacity)
             {
-                _buffer = ArrayPool<byte>.Shared.Rent(initialCapacity);
+                if (initialCapacity <= MaxPooledArrayLength)
+                {
+                    _buffer = ArrayPool<byte>.Shared.Rent(initialCapacity);
+                    _isPooled = true;
+                }
+                else
+                {
+                    _buffer = new byte[initialCapacity];
+                    _isPooled = false;
+                }
                 _length = 0;
             }
 
@@ -126,7 +140,9 @@ namespace AdbcDrivers.Databricks
                 {
                     _buffer = null;
                     _length = 0;
-                    ArrayPool<byte>.Shared.Return(buffer);
+                    if (_isPooled && buffer.Length <= MaxPooledArrayLength)
+                        ArrayPool<byte>.Shared.Return(buffer);
+                    _isPooled = false;
                 }
             }
 
@@ -147,14 +163,29 @@ namespace AdbcDrivers.Databricks
                 {
                     newCapacity = newCapacity <= int.MaxValue / 2 ? newCapacity * 2 : required;
                 }
-                byte[] next = ArrayPool<byte>.Shared.Rent(newCapacity);
+
+                byte[] next;
+                bool nextIsPooled;
+                if (newCapacity <= MaxPooledArrayLength)
+                {
+                    next = ArrayPool<byte>.Shared.Rent(newCapacity);
+                    nextIsPooled = true;
+                }
+                else
+                {
+                    next = new byte[newCapacity];
+                    nextIsPooled = false;
+                }
+
                 if (_buffer != null)
                 {
                     if (_length > 0)
                         Buffer.BlockCopy(_buffer, 0, next, 0, _length);
-                    ArrayPool<byte>.Shared.Return(_buffer);
+                    if (_isPooled && _buffer.Length <= MaxPooledArrayLength)
+                        ArrayPool<byte>.Shared.Return(_buffer);
                 }
                 _buffer = next;
+                _isPooled = nextIsPooled;
             }
         }
 

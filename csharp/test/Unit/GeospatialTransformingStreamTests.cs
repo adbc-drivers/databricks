@@ -1863,13 +1863,34 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             using var cts = new CancellationTokenSource();
             cts.Cancel();
             ValueTask<RecordBatch?> canceledTask = stream.ReadNextRecordBatchAsync(cts.Token);
-            Assert.True(canceledTask.IsCanceled);
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await canceledTask);
+            Assert.True(canceledTask.IsFaulted);
+            OperationCanceledException canceledException = await Assert.ThrowsAsync<OperationCanceledException>(
+                async () => await canceledTask);
+            Assert.Equal(typeof(OperationCanceledException), canceledException.GetType());
+            Assert.Equal(cts.Token, canceledException.CancellationToken);
 
             using RecordBatch? batch = await stream.ReadNextRecordBatchAsync();
             Assert.NotNull(batch);
             Assert.Equal(s_pointOneTwo, Assert.IsType<BinaryArray>(batch.Column(0)).GetBytes(0).ToArray());
             Assert.Null(await stream.ReadNextRecordBatchAsync());
+        }
+
+        [Fact]
+        public async Task SynchronousInnerThrow_SurfacesThroughReturnedValueTask()
+        {
+            Schema schema = SchemaFor("GEOMETRY(4326)", StringType.Default);
+            InvalidOperationException expected = new InvalidOperationException("inner sync failure");
+            using IArrowArrayStream source = new SyncThrowingArrowStream(schema, expected);
+            using var stream = new GeospatialTransformingStream(
+                source,
+                enableGeospatialSupport: true,
+                enableComplexDatatypeSupport: true);
+
+            ValueTask<RecordBatch?> task = stream.ReadNextRecordBatchAsync();
+            Assert.True(task.IsFaulted);
+            InvalidOperationException actual = await Assert.ThrowsAsync<InvalidOperationException>(
+                async () => await task);
+            Assert.Same(expected, actual);
         }
 
         [Theory]
@@ -2001,6 +2022,24 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 cancellationToken.ThrowIfCancellationRequested();
                 return _index < _batches.Length ? _batches[_index++] : null;
             }
+
+            public void Dispose() { }
+        }
+
+        private sealed class SyncThrowingArrowStream : IArrowArrayStream
+        {
+            private readonly Exception _exception;
+
+            public SyncThrowingArrowStream(Schema schema, Exception exception)
+            {
+                Schema = schema;
+                _exception = exception;
+            }
+
+            public Schema Schema { get; }
+
+            public ValueTask<RecordBatch?> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default) =>
+                throw _exception;
 
             public void Dispose() { }
         }

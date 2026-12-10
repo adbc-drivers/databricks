@@ -15,6 +15,7 @@
 */
 
 using System;
+using System.Buffers;
 using System.Globalization;
 using Xunit;
 
@@ -145,6 +146,36 @@ namespace AdbcDrivers.Databricks.Tests.Unit
 
             string expected = $"POINT({(-0.0).ToString("R", CultureInfo.InvariantCulture)} 0)";
             Assert.Equal(expected, GeospatialWkbTestHelper.ToWkt(wkb));
+        }
+
+        [Fact]
+        public void PooledByteWriter_OversizedBufferIsNotReturnedToSharedPool()
+        {
+            const int oversizedLength = GeospatialWkb.PooledByteWriter.MaxPooledArrayLength + 4096;
+            byte[] sentinel = Guid.NewGuid().ToByteArray();
+
+            GeospatialWkb.PooledByteWriter writer = new GeospatialWkb.PooledByteWriter(256);
+            try
+            {
+                writer.Write(sentinel);
+                writer.WriteRepeated((byte)'X', oversizedLength - sentinel.Length);
+                Assert.Equal(oversizedLength, writer.Length);
+                Assert.True(writer.WrittenSpan.Slice(0, sentinel.Length).SequenceEqual(sentinel));
+            }
+            finally
+            {
+                writer.Dispose();
+            }
+
+            byte[] rented = ArrayPool<byte>.Shared.Rent(oversizedLength);
+            try
+            {
+                Assert.False(rented.AsSpan(0, sentinel.Length).SequenceEqual(sentinel));
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
         }
     }
 }

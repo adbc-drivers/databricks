@@ -302,7 +302,9 @@ namespace AdbcDrivers.Databricks
                 }
                 return value;
 #else
-                if (token.Length <= 30
+                bool hasTrailingZeroFraction = token[token.Length - 1] == (byte)'0' && token.IndexOf((byte)'.') >= 0;
+                if (!hasTrailingZeroFraction
+                    && token.Length <= 30
                     && Utf8Parser.TryParse(token, out double parsed, out int consumed)
                     && consumed == token.Length
                     && !double.IsInfinity(parsed)
@@ -476,8 +478,7 @@ namespace AdbcDrivers.Databricks
                 byte b2 = utf8[index + 2];
                 if ((b1 & 0xC0) == 0x80
                     && (b2 & 0xC0) == 0x80
-                    && !(b0 == 0xE0 && b1 < 0xA0)
-                    && !(b0 == 0xED && b1 >= 0xA0))
+                    && !(b0 == 0xE0 && b1 < 0xA0))
                 {
                     char ch = (char)(((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F));
                     if (char.IsWhiteSpace(ch))
