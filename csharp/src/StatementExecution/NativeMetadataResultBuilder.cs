@@ -150,16 +150,24 @@ namespace AdbcDrivers.Databricks.StatementExecution
                     typeNameIndex = i;
                 else if (field.Name == "BASE_TYPE_NAME" && field.DataType.TypeId == ArrowTypeId.String)
                     baseTypeNameIndex = i;
-                else if (field.Name == "COLUMN_SIZE" && IsIntegerType(field.DataType.TypeId))
+                else if (field.Name == "COLUMN_SIZE")
+                {
+                    if (field.DataType.TypeId != ArrowTypeId.Int32)
+                        throw new DatabricksException($"Unsupported native metadata field type: {field.DataType}");
                     columnSizeIndex = i;
-                else if (field.Name == "DECIMAL_DIGITS" && IsIntegerType(field.DataType.TypeId))
+                }
+                else if (field.Name == "DECIMAL_DIGITS")
+                {
+                    if (field.DataType.TypeId != ArrowTypeId.Int32)
+                        throw new DatabricksException($"Unsupported native metadata field type: {field.DataType}");
                     decimalDigitsIndex = i;
+                }
             }
 
             if (typeNameIndex >= 0 && (baseTypeNameIndex >= 0 || columnSizeIndex >= 0 || decimalDigitsIndex >= 0))
             {
                 BuildColumnsDerivedArrays(
-                    slices, fields, totalRows,
+                    slices, totalRows,
                     typeNameIndex, baseTypeNameIndex, columnSizeIndex, decimalDigitsIndex,
                     arrays);
             }
@@ -266,7 +274,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
         }
 
         private static void BuildColumnsDerivedArrays(
-            List<BatchSlice> slices, IReadOnlyList<Field> fields, int totalRows,
+            List<BatchSlice> slices, int totalRows,
             int typeNameIndex, int baseTypeNameIndex, int columnSizeIndex, int decimalDigitsIndex,
             IArrowArray[] arrays)
         {
@@ -285,17 +293,23 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 baseValuesBuilder = new ArrowBuffer.Builder<byte>(checked(totalRows * 8));
             }
 
-            NonNullIntegerWriter colSizeWriter = columnSizeIndex >= 0
-                ? new NonNullIntegerWriter(fields[columnSizeIndex].DataType.TypeId, totalRows)
-                : default;
-            NonNullIntegerWriter decDigitsWriter = decimalDigitsIndex >= 0
-                ? new NonNullIntegerWriter(fields[decimalDigitsIndex].DataType.TypeId, totalRows)
-                : default;
+            ArrowBuffer.Builder<int>? colSizeBuilder = null;
+            Span<int> colSizeDst = Span<int>.Empty;
+            if (columnSizeIndex >= 0)
+            {
+                colSizeBuilder = new ArrowBuffer.Builder<int>(totalRows);
+                colSizeBuilder.Resize(totalRows);
+                colSizeDst = colSizeBuilder.Span;
+            }
 
-            Span<int> colSizeInt32 = colSizeWriter.Int32Span;
-            Span<int> decDigitsInt32 = decDigitsWriter.Int32Span;
-            bool colSizeIsInt32 = !colSizeInt32.IsEmpty;
-            bool decDigitsIsInt32 = !decDigitsInt32.IsEmpty;
+            ArrowBuffer.Builder<int>? decDigitsBuilder = null;
+            Span<int> decDigitsDst = Span<int>.Empty;
+            if (decimalDigitsIndex >= 0)
+            {
+                decDigitsBuilder = new ArrowBuffer.Builder<int>(totalRows);
+                decDigitsBuilder.Resize(totalRows);
+                decDigitsDst = decDigitsBuilder.Span;
+            }
 
             int dstRow = 0;
             int baseBytePos = 0;
@@ -338,17 +352,9 @@ namespace AdbcDrivers.Databricks.StatementExecution
                             baseValidity!.Append(false);
                         }
                         if (columnSizeIndex >= 0)
-                        {
-                            long size = colSizeReader.ReadOrZero(srcRow);
-                            if (colSizeIsInt32) colSizeInt32[dstRow] = checked((int)size);
-                            else colSizeWriter.Write(dstRow, size);
-                        }
+                            colSizeDst[dstRow] = checked((int)colSizeReader.ReadOrZero(srcRow));
                         if (decimalDigitsIndex >= 0)
-                        {
-                            long scale = decDigitsReader.ReadOrZero(srcRow);
-                            if (decDigitsIsInt32) decDigitsInt32[dstRow] = checked((int)scale);
-                            else decDigitsWriter.Write(dstRow, scale);
-                        }
+                            decDigitsDst[dstRow] = checked((int)decDigitsReader.ReadOrZero(srcRow));
                     }
                     else
                     {
@@ -370,18 +376,10 @@ namespace AdbcDrivers.Databricks.StatementExecution
                         }
 
                         if (columnSizeIndex >= 0)
-                        {
-                            long size = resolved.ColumnSizeOverride ?? colSizeReader.ReadOrZero(srcRow);
-                            if (colSizeIsInt32) colSizeInt32[dstRow] = checked((int)size);
-                            else colSizeWriter.Write(dstRow, size);
-                        }
+                            colSizeDst[dstRow] = checked((int)(resolved.ColumnSizeOverride ?? colSizeReader.ReadOrZero(srcRow)));
 
                         if (decimalDigitsIndex >= 0)
-                        {
-                            long scale = resolved.DecimalDigitsOverride ?? decDigitsReader.ReadOrZero(srcRow);
-                            if (decDigitsIsInt32) decDigitsInt32[dstRow] = checked((int)scale);
-                            else decDigitsWriter.Write(dstRow, scale);
-                        }
+                            decDigitsDst[dstRow] = checked((int)(resolved.DecimalDigitsOverride ?? decDigitsReader.ReadOrZero(srcRow)));
                     }
 
                     dstRow++;
@@ -398,10 +396,10 @@ namespace AdbcDrivers.Databricks.StatementExecution
             }
 
             if (columnSizeIndex >= 0)
-                arrays[columnSizeIndex] = colSizeWriter.Build();
+                arrays[columnSizeIndex] = new Int32Array(colSizeBuilder!.Build(), ArrowBuffer.Empty, totalRows, 0, 0);
 
             if (decimalDigitsIndex >= 0)
-                arrays[decimalDigitsIndex] = decDigitsWriter.Build();
+                arrays[decimalDigitsIndex] = new Int32Array(decDigitsBuilder!.Build(), ArrowBuffer.Empty, totalRows, 0, 0);
         }
 
         private static bool HasAnyNull(List<BatchSlice> slices, int fieldIndex)
@@ -646,9 +644,6 @@ namespace AdbcDrivers.Databricks.StatementExecution
             return -1;
         }
 
-        private static bool IsIntegerType(ArrowTypeId typeId)
-            => typeId is ArrowTypeId.Int8 or ArrowTypeId.Int16 or ArrowTypeId.Int32 or ArrowTypeId.Int64;
-
         private readonly struct IntegerColumnReader
         {
             private readonly IArrowArray _array;
@@ -683,70 +678,6 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 if (_hasNulls && _array.IsNull(row))
                     return 0;
                 return ReadNonNull(row);
-            }
-        }
-
-        private readonly struct NonNullIntegerWriter
-        {
-            private readonly ArrowTypeId _typeId;
-            private readonly int _totalRows;
-            private readonly ArrowBuffer.Builder<sbyte>? _int8;
-            private readonly ArrowBuffer.Builder<short>? _int16;
-            private readonly ArrowBuffer.Builder<int>? _int32;
-            private readonly ArrowBuffer.Builder<long>? _int64;
-
-            internal NonNullIntegerWriter(ArrowTypeId typeId, int totalRows)
-            {
-                _typeId = typeId;
-                _totalRows = totalRows;
-                _int8 = null;
-                _int16 = null;
-                _int32 = null;
-                _int64 = null;
-
-                switch (typeId)
-                {
-                    case ArrowTypeId.Int8:
-                        _int8 = new ArrowBuffer.Builder<sbyte>(totalRows);
-                        _int8.Resize(totalRows);
-                        break;
-                    case ArrowTypeId.Int16:
-                        _int16 = new ArrowBuffer.Builder<short>(totalRows);
-                        _int16.Resize(totalRows);
-                        break;
-                    case ArrowTypeId.Int32:
-                        _int32 = new ArrowBuffer.Builder<int>(totalRows);
-                        _int32.Resize(totalRows);
-                        break;
-                    case ArrowTypeId.Int64:
-                        _int64 = new ArrowBuffer.Builder<long>(totalRows);
-                        _int64.Resize(totalRows);
-                        break;
-                    default:
-                        throw new DatabricksException($"Unsupported native metadata field type: {typeId}");
-                }
-            }
-
-            internal Span<int> Int32Span => _int32 != null ? _int32.Span : Span<int>.Empty;
-
-            internal void Write(int row, long value)
-            {
-                if (_int32 != null) _int32.Span[row] = checked((int)value);
-                else if (_int64 != null) _int64.Span[row] = value;
-                else if (_int16 != null) _int16.Span[row] = checked((short)value);
-                else _int8!.Span[row] = checked((sbyte)value);
-            }
-
-            internal IArrowArray Build()
-            {
-                return _typeId switch
-                {
-                    ArrowTypeId.Int8 => new Int8Array(_int8!.Build(), ArrowBuffer.Empty, _totalRows, 0, 0),
-                    ArrowTypeId.Int16 => new Int16Array(_int16!.Build(), ArrowBuffer.Empty, _totalRows, 0, 0),
-                    ArrowTypeId.Int32 => new Int32Array(_int32!.Build(), ArrowBuffer.Empty, _totalRows, 0, 0),
-                    ArrowTypeId.Int64 => new Int64Array(_int64!.Build(), ArrowBuffer.Empty, _totalRows, 0, 0),
-                    _ => throw new DatabricksException($"Unsupported native metadata field type: {_typeId}"),
-                };
             }
         }
 

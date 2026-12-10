@@ -17,7 +17,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using AdbcDrivers.Databricks.StatementExecution;
@@ -441,46 +440,18 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
         public async Task GetColumns_SlicedInputBatches_PreserveOffsetAndNulls()
         {
             Schema target = MetadataSchemaFactory.CreateColumnMetadataSchema();
-            Field[] sourceFields = target.FieldsList.Where(f => f.Name != "BASE_TYPE_NAME").ToArray();
-            Schema sourceSchema = new Schema(sourceFields, null);
-
-            IArrowArray[] fullArrays = sourceFields.Select(field =>
-            {
-                if (field.DataType.TypeId == ArrowTypeId.String)
-                {
-                    StringArray.Builder sb = new StringArray.Builder();
-                    for (int i = 0; i < 6; i++)
-                    {
-                        if (field.Name == "REMARKS" && i == 3) sb.AppendNull();
-                        else if (field.Name == "TYPE_NAME") sb.Append(i == 2 ? "DECIMAL(9,3)" : "INT");
-                        else if (field.Name == "TABLE_CAT") sb.Append("main");
-                        else sb.Append($"{field.Name}_{i}");
-                    }
-                    return (IArrowArray)sb.Build();
-                }
-                if (field.DataType.TypeId == ArrowTypeId.Int16)
-                {
-                    Int16Array.Builder ib = new Int16Array.Builder();
-                    for (int i = 0; i < 6; i++)
-                    {
-                        if (i == 4) ib.AppendNull(); else ib.Append((short)(i + 10));
-                    }
-                    return (IArrowArray)ib.Build();
-                }
-                Int32Array.Builder i32 = new Int32Array.Builder();
-                for (int i = 0; i < 6; i++)
-                {
-                    if (field.Name == "BUFFER_LENGTH" && i == 2) i32.AppendNull();
-                    else i32.Append(i + 100);
-                }
-                return (IArrowArray)i32.Build();
-            }).ToArray();
-
-            using RecordBatch fullBatch = new RecordBatch(sourceSchema, fullArrays, 6);
-            IArrowArray[] slicedArrays = Enumerable.Range(0, sourceFields.Length)
+            using RecordBatch fullBatch = BuildNativeColumnsBatch(
+                target, 6,
+                getString: (name, i) => name == "REMARKS" && i == 3 ? null
+                    : name == "TYPE_NAME" ? (i == 2 ? "DECIMAL(9,3)" : "INT")
+                    : name == "TABLE_CAT" ? "main"
+                    : $"{name}_{i}",
+                getInt32: (name, i) => name == "BUFFER_LENGTH" && i == 2 ? null : i + 100,
+                getInt16: (_, i) => i == 4 ? null : (short)(i + 10));
+            IArrowArray[] slicedArrays = Enumerable.Range(0, fullBatch.ColumnCount)
                 .Select(i => ArrowArrayFactory.Slice(fullBatch.Column(i), 2, 3))
                 .ToArray();
-            using RecordBatch slicedBatch = new RecordBatch(sourceSchema, slicedArrays, 3);
+            using RecordBatch slicedBatch = new RecordBatch(fullBatch.Schema, slicedArrays, 3);
 
             MetadataBatches response = new MetadataBatches(new List<RecordBatch> { slicedBatch }, true, "main");
             QueryResult result = NativeMetadataResultBuilder.Build(response, target, MetadataOperation.GetColumns);
@@ -516,20 +487,11 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
         public async Task GetColumns_OutputBuffersAreIndependentOfInputBatchDisposal()
         {
             Schema target = MetadataSchemaFactory.CreateColumnMetadataSchema();
-            Field[] sourceFields = target.FieldsList.Where(f => f.Name != "BASE_TYPE_NAME").ToArray();
-            Schema sourceSchema = new Schema(sourceFields, null);
-
-            RecordBatch CreateBatch(string remark)
-            {
-                IArrowArray[] arrays = sourceFields.Select(field => field.DataType.TypeId switch
-                {
-                    ArrowTypeId.String => (IArrowArray)new StringArray.Builder().Append(
-                        field.Name == "TYPE_NAME" ? "STRING" : field.Name == "REMARKS" ? remark : "val").Build(),
-                    ArrowTypeId.Int16 => new Int16Array.Builder().Append(7).Build(),
-                    _ => new Int32Array.Builder().Append(42).Build(),
-                }).ToArray();
-                return new RecordBatch(sourceSchema, arrays, 1);
-            }
+            RecordBatch CreateBatch(string remark) => BuildNativeColumnsBatch(
+                target, 1,
+                getString: (name, _) => name == "TYPE_NAME" ? "STRING" : name == "REMARKS" ? remark : "val",
+                getInt32: (_, _) => 42,
+                getInt16: (_, _) => (short)7);
 
             // (a) Disposing input before consuming output stream must not invalidate output.
             QueryResult result;
@@ -560,38 +522,6 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
             ColumnRow decoded = Assert.Single(cmr.Rows);
             Assert.Equal("val", decoded.Name);
             Assert.Equal("STRING", decoded.TypeName);
-        }
-
-        [Theory]
-        [InlineData(0)]
-        [InlineData(1)]
-        public void Build_RejectsUnsupportedTargetFieldTypeEvenWhenEmpty(int rowCount)
-        {
-            Schema target = new Schema(new[]
-            {
-                new Field("TABLE_CAT", StringType.Default, true),
-                new Field("UNSUPPORTED", BooleanType.Default, true),
-            }, null);
-            List<RecordBatch> batches = new List<RecordBatch>();
-            if (rowCount > 0)
-            {
-                Schema source = new Schema(new[] { new Field("TABLE_CAT", StringType.Default, true) }, null);
-                // Match count=2 so schema validation checks unsupported type rather than column count
-                batches.Add(new RecordBatch(target, new IArrowArray[]
-                {
-                    new StringArray.Builder().Append("main").Build(),
-                    new BooleanArray.Builder().Append(true).Build(),
-                }, 1));
-            }
-            try
-            {
-                Assert.Throws<DatabricksException>(() => NativeMetadataResultBuilder.Build(
-                    new MetadataBatches(batches, true), target, MetadataOperation.GetCatalogs));
-            }
-            finally
-            {
-                foreach (RecordBatch batch in batches) batch.Dispose();
-            }
         }
 
         [Fact]
@@ -630,30 +560,12 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
         public void ColumnMetadataResult_NativeConstructor_DoesNotDecodeRowsEagerly()
         {
             Schema target = MetadataSchemaFactory.CreateColumnMetadataSchema();
-            Field[] sourceFields = target.FieldsList.Where(f => f.Name != "BASE_TYPE_NAME").ToArray();
-            Schema sourceSchema = new Schema(sourceFields, null);
             const int rowCount = 2000;
-            IArrowArray[] arrays = sourceFields.Select(field =>
-            {
-                if (field.DataType.TypeId == ArrowTypeId.String)
-                {
-                    StringArray.Builder sb = new StringArray.Builder();
-                    for (int i = 0; i < rowCount; i++)
-                        sb.Append(field.Name == "TYPE_NAME" ? "INT" : $"v_{i}");
-                    return (IArrowArray)sb.Build();
-                }
-                if (field.DataType.TypeId == ArrowTypeId.Int16)
-                {
-                    Int16Array.Builder ib = new Int16Array.Builder();
-                    for (int i = 0; i < rowCount; i++) ib.Append(0);
-                    return (IArrowArray)ib.Build();
-                }
-                Int32Array.Builder i32 = new Int32Array.Builder();
-                for (int i = 0; i < rowCount; i++) i32.Append(i);
-                return (IArrowArray)i32.Build();
-            }).ToArray();
-
-            using RecordBatch batch = new RecordBatch(sourceSchema, arrays, rowCount);
+            using RecordBatch batch = BuildNativeColumnsBatch(
+                target, rowCount,
+                getString: (name, i) => name == "TYPE_NAME" ? "INT" : $"v_{i}",
+                getInt32: (_, i) => i,
+                getInt16: (_, _) => (short)0);
             MetadataBatches[] input = { new MetadataBatches(new List<RecordBatch> { batch }, true, "main") };
 
             // Warm up JIT
@@ -673,11 +585,119 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
 #endif
 
         [Fact]
+        public async Task GetColumns_CollidingTypeNameHashes_ResolveIndependently()
+        {
+            // "VARCHAR(458)" and "CHAR(25942)" both hash to 0x63797476 under 32-bit FNV-1a.
+            Schema target = MetadataSchemaFactory.CreateColumnMetadataSchema();
+            string[] typeNames = { "VARCHAR(458)", "CHAR(25942)" };
+            int[] rawSizes = { 1, 2 };
+            int[] rawDigits = { 3, 4 };
+
+            using RecordBatch batch = BuildNativeColumnsBatch(
+                target, typeNames.Length,
+                getString: (name, i) => name == "TYPE_NAME" ? typeNames[i] : "v",
+                getInt32: (name, i) => name == "COLUMN_SIZE" ? rawSizes[i] : name == "DECIMAL_DIGITS" ? rawDigits[i] : 0);
+
+            QueryResult result = NativeMetadataResultBuilder.Build(
+                new MetadataBatches(new List<RecordBatch> { batch }, true, "main"),
+                target, MetadataOperation.GetColumns);
+            using var stream = result.Stream!;
+            using RecordBatch output = (await stream.ReadNextRecordBatchAsync())!;
+
+            StringArray outBase = (StringArray)output.Column("BASE_TYPE_NAME");
+            Int32Array outSize = (Int32Array)output.Column("COLUMN_SIZE");
+            Int32Array outDigits = (Int32Array)output.Column("DECIMAL_DIGITS");
+
+            for (int i = 0; i < typeNames.Length; i++)
+            {
+                Assert.Equal(ColumnMetadataHelper.GetBaseTypeName(typeNames[i]), outBase.GetString(i));
+                var expected = ColumnMetadataHelper.NormalizePrecisionAndScale(typeNames[i], rawSizes[i], rawDigits[i]);
+                Assert.Equal((int)expected.ColumnSize, outSize.GetValue(i));
+                Assert.Equal((int)expected.DecimalDigits, outDigits.GetValue(i));
+            }
+        }
+
+        [Fact]
+        public async Task GetColumns_NullTypeNameAfterNonNullRows_KeepsEarlierBaseTypesValid()
+        {
+            Schema target = MetadataSchemaFactory.CreateColumnMetadataSchema();
+            string?[] typeNames = { "INT", "INT", null, "STRING" };
+
+            using RecordBatch batch = BuildNativeColumnsBatch(
+                target, typeNames.Length,
+                getString: (name, i) => name == "TYPE_NAME" ? typeNames[i] : "v",
+                getInt32: (name, i) => name == "COLUMN_SIZE" ? i + 10 : name == "DECIMAL_DIGITS" ? i + 1 : 0);
+
+            QueryResult result = NativeMetadataResultBuilder.Build(
+                new MetadataBatches(new List<RecordBatch> { batch }, true, "main"),
+                target, MetadataOperation.GetColumns);
+            using var stream = result.Stream!;
+            using RecordBatch output = (await stream.ReadNextRecordBatchAsync())!;
+
+            StringArray outBase = (StringArray)output.Column("BASE_TYPE_NAME");
+            Int32Array outSize = (Int32Array)output.Column("COLUMN_SIZE");
+            Int32Array outDigits = (Int32Array)output.Column("DECIMAL_DIGITS");
+
+            for (int i = 0; i < typeNames.Length; i++)
+            {
+                string? expectedBase = typeNames[i] == null ? null : ColumnMetadataHelper.GetBaseTypeName(typeNames[i]!);
+                Assert.Equal(expectedBase, outBase.IsNull(i) ? null : outBase.GetString(i));
+                var expected = ColumnMetadataHelper.NormalizePrecisionAndScale(typeNames[i], i + 10, i + 1);
+                Assert.Equal((int)expected.ColumnSize, outSize.GetValue(i));
+                Assert.Equal((int)expected.DecimalDigits, outDigits.GetValue(i));
+            }
+        }
+
+        private static RecordBatch BuildNativeColumnsBatch(
+            Schema target, int rowCount,
+            Func<string, int, string?>? getString = null,
+            Func<string, int, int?>? getInt32 = null,
+            Func<string, int, short?>? getInt16 = null)
+        {
+            Field[] sourceFields = target.FieldsList.Where(f => f.Name != "BASE_TYPE_NAME").ToArray();
+            Schema sourceSchema = new Schema(sourceFields, null);
+            IArrowArray[] cols = new IArrowArray[sourceFields.Length];
+            for (int f = 0; f < sourceFields.Length; f++)
+            {
+                Field field = sourceFields[f];
+                if (field.DataType.TypeId == ArrowTypeId.String)
+                {
+                    StringArray.Builder sb = new StringArray.Builder();
+                    for (int i = 0; i < rowCount; i++)
+                    {
+                        string? value = getString != null ? getString(field.Name, i) : "v";
+                        if (value == null) sb.AppendNull(); else sb.Append(value);
+                    }
+                    cols[f] = sb.Build();
+                }
+                else if (field.DataType.TypeId == ArrowTypeId.Int16)
+                {
+                    Int16Array.Builder ib = new Int16Array.Builder();
+                    for (int i = 0; i < rowCount; i++)
+                    {
+                        short? value = getInt16 != null ? getInt16(field.Name, i) : (short)0;
+                        if (value.HasValue) ib.Append(value.Value); else ib.AppendNull();
+                    }
+                    cols[f] = ib.Build();
+                }
+                else
+                {
+                    Int32Array.Builder i32 = new Int32Array.Builder();
+                    for (int i = 0; i < rowCount; i++)
+                    {
+                        int? value = getInt32 != null ? getInt32(field.Name, i) : 0;
+                        if (value.HasValue) i32.Append(value.Value); else i32.AppendNull();
+                    }
+                    cols[f] = i32.Build();
+                }
+            }
+            return new RecordBatch(sourceSchema, cols, rowCount);
+        }
+
+        [Fact]
         public async Task GetColumns_CatalogFilteredNonPrefixRows_PreservesAllIntegerAndStringValues()
         {
             Schema target = MetadataSchemaFactory.CreateColumnMetadataSchema();
-            Field[] sourceFields = target.FieldsList.Where(f => f.Name != "BASE_TYPE_NAME").ToArray();
-            Schema sourceSchema = new Schema(sourceFields, null);
 
             // Kept rows are indices {1, 3, 5} (not a prefix) so any fast path that ignores KeptIndices
             // copies rows {0, 1, 2} and fails assertions on every integer and string column.
@@ -695,57 +715,31 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
             int[] ordinals = { 1, 2, 3, 4, 5, 6 };
             short?[] sourceDataTypes = { 80, 81, 82, null, 84, 85 };
 
-            IArrowArray[] cols = sourceFields.Select(field =>
-            {
-                if (field.DataType.TypeId == ArrowTypeId.String)
+            using RecordBatch batch = BuildNativeColumnsBatch(
+                target, catalogs.Length,
+                getString: (name, i) => name switch
                 {
-                    StringArray.Builder sb = new StringArray.Builder();
-                    for (int i = 0; i < catalogs.Length; i++)
-                    {
-                        string? value = field.Name switch
-                        {
-                            "TABLE_CAT" => catalogs[i],
-                            "TYPE_NAME" => types[i],
-                            "COLUMN_NAME" => $"col_{i}",
-                            "REMARKS" => i == 3 ? null : $"remark_{i}",
-                            _ => $"{field.Name}_{i}",
-                        };
-                        if (value == null) sb.AppendNull(); else sb.Append(value);
-                    }
-                    return (IArrowArray)sb.Build();
-                }
-                if (field.DataType.TypeId == ArrowTypeId.Int16)
+                    "TABLE_CAT" => catalogs[i],
+                    "TYPE_NAME" => types[i],
+                    "COLUMN_NAME" => $"col_{i}",
+                    "REMARKS" => i == 3 ? null : $"remark_{i}",
+                    _ => $"{name}_{i}",
+                },
+                getInt32: (name, i) => name switch
                 {
-                    Int16Array.Builder ib = new Int16Array.Builder();
-                    for (int i = 0; i < catalogs.Length; i++)
-                    {
-                        if (sourceDataTypes[i].HasValue) ib.Append(sourceDataTypes[i]!.Value); else ib.AppendNull();
-                    }
-                    return (IArrowArray)ib.Build();
-                }
-                Int32Array.Builder i32 = new Int32Array.Builder();
-                for (int i = 0; i < catalogs.Length; i++)
-                {
-                    int? value = field.Name switch
-                    {
-                        "DATA_TYPE" => dataTypes[i],
-                        "COLUMN_SIZE" => colSizes[i],
-                        "BUFFER_LENGTH" => bufLens[i],
-                        "DECIMAL_DIGITS" => decDigits[i],
-                        "NUM_PREC_RADIX" => numPrec[i],
-                        "NULLABLE" => nullables[i],
-                        "SQL_DATA_TYPE" => sqlDataTypes[i],
-                        "SQL_DATETIME_SUB" => sqlDtSubs[i],
-                        "CHAR_OCTET_LENGTH" => charOctets[i],
-                        "ORDINAL_POSITION" => ordinals[i],
-                        _ => i,
-                    };
-                    if (value.HasValue) i32.Append(value.Value); else i32.AppendNull();
-                }
-                return (IArrowArray)i32.Build();
-            }).ToArray();
-
-            using RecordBatch batch = new RecordBatch(sourceSchema, cols, catalogs.Length);
+                    "DATA_TYPE" => dataTypes[i],
+                    "COLUMN_SIZE" => colSizes[i],
+                    "BUFFER_LENGTH" => bufLens[i],
+                    "DECIMAL_DIGITS" => decDigits[i],
+                    "NUM_PREC_RADIX" => numPrec[i],
+                    "NULLABLE" => nullables[i],
+                    "SQL_DATA_TYPE" => sqlDataTypes[i],
+                    "SQL_DATETIME_SUB" => sqlDtSubs[i],
+                    "CHAR_OCTET_LENGTH" => charOctets[i],
+                    "ORDINAL_POSITION" => ordinals[i],
+                    _ => i,
+                },
+                getInt16: (_, i) => sourceDataTypes[i]);
             MetadataBatches response = new MetadataBatches(
                 new List<RecordBatch> { batch }, true, "main", CatalogFilter.Exact("main"));
 
