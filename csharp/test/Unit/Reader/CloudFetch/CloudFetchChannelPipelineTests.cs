@@ -360,27 +360,34 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
                 resultQueue,
                 new CloudFetchConfiguration());
 
-            await manager.StartAsync();
+            try
+            {
+                await manager.StartAsync();
 
-            IDownloadResult? first = await WithTimeout(manager.GetNextDownloadedFileAsync(CancellationToken.None));
-            Assert.NotNull(first);
-            await WithTimeout(first!.DownloadCompletedTask);
-            first.Dispose();
+                IDownloadResult? first = await WithTimeout(manager.GetNextDownloadedFileAsync(CancellationToken.None));
+                Assert.NotNull(first);
+                await WithTimeout(first!.DownloadCompletedTask);
+                first.Dispose();
 
-            // Wait until chunk 1's body stream is stalled inside ReadAsync ignoring cancellation.
-            await WithTimeout(stalledReadEntered.Task);
+                // Wait until chunk 1's body stream is stalled inside ReadAsync ignoring cancellation.
+                await WithTimeout(stalledReadEntered.Task);
 
-            var sw = Stopwatch.StartNew();
-            manager.Dispose();
-            sw.Stop();
+                var sw = Stopwatch.StartNew();
+                await WithTimeout(Task.Run(() => manager.Dispose()), TimeSpan.FromSeconds(2));
+                sw.Stop();
 
-            Assert.True(sw.Elapsed < TimeSpan.FromMilliseconds(500), $"Dispose blocked on stalled body stream: {sw.Elapsed}");
-            Assert.False(releaseStalledBody.Task.IsCompleted);
+                Assert.True(sw.Elapsed < TimeSpan.FromMilliseconds(500), $"Dispose blocked on stalled body stream: {sw.Elapsed}");
+                Assert.False(releaseStalledBody.Task.IsCompleted);
 
-            // Release the stalled stream and verify late completion disposes its stream and releases memory.
-            releaseStalledBody.SetResult(true);
-            await WaitUntilAsync(() => memoryManager.UsedMemory == 0, TimeSpan.FromSeconds(5));
-            Assert.Equal(0, memoryManager.UsedMemory);
+                // Release the stalled stream and verify late completion disposes its stream and releases memory.
+                releaseStalledBody.TrySetResult(true);
+                await WaitUntilAsync(() => memoryManager.UsedMemory == 0, TimeSpan.FromSeconds(5));
+                Assert.Equal(0, memoryManager.UsedMemory);
+            }
+            finally
+            {
+                releaseStalledBody.TrySetResult(true);
+            }
         }
 
         [Fact]
@@ -443,29 +450,36 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
                 resultQueue,
                 new CloudFetchConfiguration());
 
-            await manager.StartAsync();
+            try
+            {
+                await manager.StartAsync();
 
-            var chunk0 = new DownloadResult(0, "http://mock.local/chunk/0", 0, 10, 64, DateTime.UtcNow.AddHours(1), memoryManager);
-            var chunk1 = new DownloadResult(1, "http://mock.local/chunk/1", 10, 10, 64, DateTime.UtcNow.AddHours(1), memoryManager);
-            await downloadQueue.Writer.WriteAsync(chunk0);
-            await downloadQueue.Writer.WriteAsync(chunk1);
+                var chunk0 = new DownloadResult(0, "http://mock.local/chunk/0", 0, 10, 64, DateTime.UtcNow.AddHours(1), memoryManager);
+                var chunk1 = new DownloadResult(1, "http://mock.local/chunk/1", 10, 10, 64, DateTime.UtcNow.AddHours(1), memoryManager);
+                await downloadQueue.Writer.WriteAsync(chunk0);
+                await downloadQueue.Writer.WriteAsync(chunk1);
 
-            // Wait until chunk 0 is in resultQueue (full) and chunk 1 has started downloading (suspended on WriteAsync).
-            await WithTimeout(chunk1Entered.Task);
-            await WaitUntilAsync(() => resultQueue.Reader.Count == 1, TimeSpan.FromSeconds(5));
-            await Task.Delay(30);
+                // Wait until chunk 0 is in resultQueue (full) and chunk 1 has started downloading (suspended on WriteAsync).
+                await WithTimeout(chunk1Entered.Task);
+                await WaitUntilAsync(() => resultQueue.Reader.Count == 1, TimeSpan.FromSeconds(5));
+                await Task.Delay(30);
 
-            var sw = Stopwatch.StartNew();
-            manager.Dispose();
-            sw.Stop();
+                var sw = Stopwatch.StartNew();
+                await WithTimeout(Task.Run(() => manager.Dispose()), TimeSpan.FromSeconds(2));
+                sw.Stop();
 
-            Assert.True(sw.Elapsed < TimeSpan.FromMilliseconds(500), $"Dispose blocked: {sw.Elapsed}");
+                Assert.True(sw.Elapsed < TimeSpan.FromMilliseconds(500), $"Dispose blocked: {sw.Elapsed}");
 
-            // Let chunk 1 finish; the unenqueued continuation must dispose chunk 1 and release its memory.
-            releaseChunk1.SetResult(true);
-            await WaitUntilAsync(() => memoryManager.UsedMemory == 0, TimeSpan.FromSeconds(5));
-            Assert.Equal(0, memoryManager.UsedMemory);
-            Assert.Throws<ObjectDisposedException>(() => _ = chunk1.DataStream);
+                // Let chunk 1 finish; the unenqueued continuation must dispose chunk 1 and release its memory.
+                releaseChunk1.TrySetResult(true);
+                await WaitUntilAsync(() => memoryManager.UsedMemory == 0, TimeSpan.FromSeconds(5));
+                Assert.Equal(0, memoryManager.UsedMemory);
+                Assert.Throws<ObjectDisposedException>(() => _ = chunk1.DataStream);
+            }
+            finally
+            {
+                releaseChunk1.TrySetResult(true);
+            }
         }
 
         [Fact]
@@ -619,6 +633,108 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
             Assert.True(fetcher.IsCompleted);
             Assert.False(fetcher.HasError, $"Cancellation during ProcessInitialResultsAsync should not set error: {fetcher.Error}");
             Assert.Null(fetcher.Error);
+        }
+
+        [Fact]
+        public async Task Downloader_CancelledBetweenMemoryAcquireAndDownloadStart_DoesNotSetErrorOrStartDownload()
+        {
+            var downloadQueue = CreateBoundedChannel(4);
+            var resultQueue = CreateBoundedChannel(4);
+            using var cts = new CancellationTokenSource();
+
+            var mockMemoryManager = new Mock<ICloudFetchMemoryBufferManager>();
+            mockMemoryManager
+                .Setup(m => m.AcquireMemoryAsync(It.IsAny<long>(), It.IsAny<CancellationToken>()))
+                .Returns(() =>
+                {
+                    // Cancel right after acquiring memory so the pre-start ThrowIfCancellationRequested
+                    // and its OperationCanceledException catch run deterministically.
+                    cts.Cancel();
+                    return Task.CompletedTask;
+                });
+
+            bool sendAsyncCalled = false;
+            var mockHandler = new Mock<HttpMessageHandler>();
+            mockHandler.Protected()
+                .Setup<Task<HttpResponseMessage>>(
+                    "SendAsync",
+                    ItExpr.IsAny<HttpRequestMessage>(),
+                    ItExpr.IsAny<CancellationToken>())
+                .Returns<HttpRequestMessage, CancellationToken>((_, _) =>
+                {
+                    sendAsyncCalled = true;
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+                });
+
+            using var httpClient = new HttpClient(mockHandler.Object);
+            using var activityTrace = new ActivityTrace("PreStartCancelSource");
+            var statement = CreateMockStatement(activityTrace);
+
+            var unexpectedEvents = new ConcurrentBag<string>();
+            using var listener = new ActivityListener
+            {
+                ShouldListenTo = s => s.Name == "PreStartCancelSource",
+                Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+                ActivityStopped = activity =>
+                {
+                    if (activity.OperationName == "DownloadFile")
+                    {
+                        unexpectedEvents.Add("DownloadFile");
+                    }
+
+                    foreach (ActivityEvent evt in activity.Events)
+                    {
+                        if (evt.Name == "cloudfetch.download_failed_all_retries")
+                        {
+                            unexpectedEvents.Add(evt.Name);
+                        }
+                        else if (evt.Name == "exception")
+                        {
+                            foreach (KeyValuePair<string, object?> tag in evt.Tags)
+                            {
+                                if (tag.Key == "error.context" &&
+                                    tag.Value is string ctx &&
+                                    (ctx == "cloudfetch.error_state_set" || ctx == "cloudfetch.download_loop"))
+                                {
+                                    unexpectedEvents.Add(ctx);
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            ActivitySource.AddActivityListener(listener);
+
+            var mockResult = new Mock<IDownloadResult>();
+            mockResult.Setup(r => r.ChunkIndex).Returns(0);
+            mockResult.Setup(r => r.FileUrl).Returns("http://mock.local/chunk/0");
+            mockResult.Setup(r => r.StartRowOffset).Returns(0);
+            mockResult.Setup(r => r.Size).Returns(64);
+            mockResult.Setup(r => r.ExpirationTime).Returns(DateTime.UtcNow.AddHours(1));
+            mockResult.Setup(r => r.IsExpiredOrExpiringSoon(It.IsAny<int>())).Returns(false);
+
+            var downloader = new CloudFetchDownloader(
+                statement.Object,
+                downloadQueue,
+                resultQueue,
+                mockMemoryManager.Object,
+                httpClient,
+                new Mock<ICloudFetchResultFetcher>().Object,
+                maxParallelDownloads: 1,
+                isLz4Compressed: false);
+
+            await downloader.StartAsync(cts.Token);
+            await downloadQueue.Writer.WriteAsync(mockResult.Object);
+
+            await WaitUntilAsync(() => downloader.IsCompleted, TimeSpan.FromSeconds(5));
+            await WithTimeout(downloader.StopAsync());
+
+            Assert.True(downloader.IsCompleted);
+            Assert.False(downloader.HasError, $"Pre-start cancellation should not set error: {downloader.Error}");
+            Assert.Null(downloader.Error);
+            Assert.False(sendAsyncCalled);
+            Assert.Empty(unexpectedEvents);
+            mockMemoryManager.Verify(m => m.ReleaseMemory(64), Times.Once);
         }
 
         [Fact]
@@ -1126,11 +1242,13 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
             return (manifest, initialLinks, mockClient);
         }
 
-        private static async Task WithTimeout(Task task)
+        private static Task WithTimeout(Task task) => WithTimeout(task, TestTimeout);
+
+        private static async Task WithTimeout(Task task, TimeSpan timeout)
         {
-            if (await Task.WhenAny(task, Task.Delay(TestTimeout)) != task)
+            if (await Task.WhenAny(task, Task.Delay(timeout)) != task)
             {
-                throw new TimeoutException($"Operation timed out after {TestTimeout.TotalSeconds}s.");
+                throw new TimeoutException($"Operation timed out after {timeout.TotalSeconds}s.");
             }
             await task;
         }

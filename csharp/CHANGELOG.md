@@ -23,6 +23,7 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 ### Performance
 
 - Reuse pooled buffers for compressed CloudFetch downloads to cut allocations and peak memory (#824).
+- Replace blocking CloudFetch pipeline queues with async `System.Threading.Channels` to eliminate ThreadPool starvation under concurrent queries.
 
 ### Added
 
@@ -34,11 +35,8 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 - Fail CloudFetch downloads promptly when the connection is closed mid-stream, instead of
   retrying against the disposed HTTP client for the whole retry budget (#659)
 - Surface CloudFetch download errors that close the result queue while the reader is waiting,
-  instead of ending the result set early; stop reporting downloads cancelled by close as failures.
-
-### Performance
-
-- Replace blocking CloudFetch pipeline queues with async `System.Threading.Channels` to eliminate ThreadPool starvation under concurrent queries.
+  instead of ending the result set early; stop recording CloudFetch downloads cancelled by close
+  as downloader errors (`download_failed` / `error_state_set`).
 
 ## [1.1.11] - 2026-10-06
 
