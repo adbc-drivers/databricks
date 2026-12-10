@@ -30,6 +30,10 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 - Fail CloudFetch downloads promptly when the connection is closed mid-stream, instead of
   retrying against the disposed HTTP client for the whole retry budget (#659)
 
+### Performance
+
+- Speed up `GEOMETRY`/`GEOGRAPHY` WKT/EWKT result conversion up to 5× and native-to-EWKT conversion about 2×
+
 ## [1.1.11] - 2026-10-06
 
 ### Fixed
