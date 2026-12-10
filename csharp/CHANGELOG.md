@@ -37,6 +37,10 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
   requests; warehouses that don't support it ignore both (#751)
 - Route Lakehouse-RT sessions through warehouse-scoped URLs (#750)
 
+### Performance
+
+- Reduce CPU use and allocations when returning complex values as JSON strings.
+
 ### Fixed
 
 - Fix silent CloudFetch result truncation with LZ4: keep reading LZ4 frames until the input
