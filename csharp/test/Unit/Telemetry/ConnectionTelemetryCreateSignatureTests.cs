@@ -14,11 +14,20 @@
 * limitations under the License.
 */
 
+using System;
 using System.Collections.Generic;
+using System.Net;
+using System.Net.Http;
+using System.Threading;
 using System.Threading.Tasks;
+using AdbcDrivers.Databricks.Http;
 using AdbcDrivers.Databricks.Telemetry;
 using AdbcDrivers.HiveServer2.Spark;
 using DriverModeType = AdbcDrivers.Databricks.Telemetry.Proto.DriverMode.Types.Type;
+using OperationType = AdbcDrivers.Databricks.Telemetry.Proto.Operation.Types.Type;
+using StatementType = AdbcDrivers.Databricks.Telemetry.Proto.Statement.Types.Type;
+using Moq;
+using Moq.Protected;
 using Xunit;
 
 namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
@@ -38,7 +47,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
         private const string AssemblyVersion = "1.2.3-test";
         private const int DefaultTimeoutMs = 30_000;
 
-        private static IReadOnlyDictionary<string, string> TelemetryEnabledProperties() =>
+        private static Dictionary<string, string> TelemetryEnabledProperties() =>
             new Dictionary<string, string>
             {
                 { TelemetryConfiguration.PropertyKeyEnabled, "true" },
@@ -216,6 +225,73 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
 
             Assert.Same(NoOpConnectionTelemetry.Instance, telemetry);
             Assert.Null(telemetry.Session);
+        }
+
+        [Fact]
+        public async Task Create_SharedTransport_SurvivesCreatorCloseAndDisposesEachPoolOnce()
+        {
+            var disposals = new int[2];
+            var requests = new List<(int Pool, string? Path, string? Auth)>();
+            SharedHttpMessageHandler CreatePool(int index)
+            {
+                var handler = new Mock<HttpMessageHandler>();
+                handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync",
+                    ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+                    .Returns((HttpRequestMessage request, CancellationToken ct) =>
+                    {
+                        requests.Add((index, request.RequestUri?.AbsolutePath, request.Headers.Authorization?.ToString()));
+                        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+                    });
+                handler.Protected().Setup("Dispose", ItExpr.IsAny<bool>())
+                    .Callback<bool>(disposing => { if (disposing) disposals[index]++; });
+                return new SharedHttpMessageHandler(handler.Object);
+            }
+            string host = $"shared-{Guid.NewGuid():N}.databricks.com";
+            var properties = new Dictionary<string, string>(TelemetryEnabledProperties())
+            {
+                [TelemetryConfiguration.PropertyKeyBatchSize] = "100",
+                [TelemetryConfiguration.PropertyKeyFlushIntervalMs] = "60000"
+            };
+            var pool1 = CreatePool(0);
+            var pool2 = CreatePool(1);
+            using HttpMessageHandler sea1 = pool1.TryAcquire()!;
+            using HttpMessageHandler sea2 = pool2.TryAcquire()!;
+            IConnectionTelemetry Create(string id, SharedHttpMessageHandler pool) => ConnectionTelemetry.Create(
+                properties, host, AssemblyVersion, null, id, DriverModeType.Sea,
+                true, false, DefaultTimeoutMs, null, true, sharedHttpHandler: pool);
+            IConnectionTelemetry first = Create("session-1", pool1);
+            IConnectionTelemetry last = Create("session-2", pool2);
+            try
+            {
+                Assert.NotNull(first.Session);
+                Assert.NotNull(last.Session);
+                Assert.Same(first.Session!.TelemetryClient, last.Session!.TelemetryClient);
+                first.EmitOperationTelemetry(OperationType.DeleteSession,
+                    StatementType.Unspecified, null, 1, null);
+                last.EmitOperationTelemetry(OperationType.DeleteSession,
+                    StatementType.Unspecified, null, 1, null);
+                await first.DisposeAsync();
+                sea1.Dispose();
+                Assert.Empty(requests);
+                Assert.Equal(new[] { 0, 0 }, disposals);
+
+                await last.DisposeAsync();
+                var request = Assert.Single(requests);
+                Assert.Equal(0, request.Pool);
+                Assert.Equal("/telemetry-ext", request.Path);
+                Assert.Equal("Bearer dapi-redacted", request.Auth);
+                Assert.Equal(new[] { 1, 0 }, disposals);
+                Assert.Null(pool1.TryAcquire());
+                sea2.Dispose();
+                sea2.Dispose();
+                Assert.Equal(new[] { 1, 1 }, disposals);
+                Assert.Null(pool2.TryAcquire());
+            }
+            finally
+            {
+                await first.DisposeAsync();
+                await last.DisposeAsync();
+            }
         }
     }
 }
