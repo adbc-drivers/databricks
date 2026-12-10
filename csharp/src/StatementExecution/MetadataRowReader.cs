@@ -247,12 +247,15 @@ namespace AdbcDrivers.Databricks.StatementExecution
             }
 
             // Thrift orders tables by type, catalog, schema, then name.
-            if (operation == MetadataOperation.GetTables)
-                rows.Sort((left, right) => CompareTables(
-                    (left.String("TABLE_CAT") ?? left.SourceCatalog, left.String("TABLE_SCHEM"),
-                        left.String("TABLE_NAME"), left.String("TABLE_TYPE")),
-                    (right.String("TABLE_CAT") ?? right.SourceCatalog, right.String("TABLE_SCHEM"),
-                        right.String("TABLE_NAME"), right.String("TABLE_TYPE"))));
+            if (operation == MetadataOperation.GetTables && rows.Count > 1)
+            {
+                var sortedRows = rows.Select(row => (Row: row,
+                    Key: (row.String("TABLE_CAT") ?? row.SourceCatalog, row.String("TABLE_SCHEM"),
+                        row.String("TABLE_NAME"), row.String("TABLE_TYPE")))).ToArray();
+                System.Array.Sort(sortedRows, (left, right) => CompareTables(left.Key, right.Key));
+                for (int index = 0; index < sortedRows.Length; index++)
+                    rows[index] = sortedRows[index].Row;
+            }
             return rows;
         }
 
