@@ -17,6 +17,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.Linq;
 using System.Net.Http;
 using System.Threading;
@@ -31,6 +32,8 @@ using AdbcDrivers.HiveServer2.Spark;
 using Apache.Arrow;
 using Apache.Arrow.Adbc;
 using Apache.Arrow.Adbc.Tracing;
+using Apache.Arrow.Adbc.Telemetry.Traces.Listeners;
+using Apache.Arrow.Adbc.Telemetry.Traces.Listeners.FileListener;
 using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Proto = AdbcDrivers.Databricks.Telemetry.Proto;
@@ -101,6 +104,10 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
         // Authentication support — assigned by ValidateProperties().
         private string? _identityFederationClientId;
+
+        // adbcfile local-trace listener, mirroring HiveServer2Connection on the Thrift path.
+        private readonly string _traceInstanceId = Guid.NewGuid().ToString("N");
+        private readonly FileActivityListener? _fileActivityListener;
 
         /// <summary>
         /// Creates a new Statement Execution connection with internally managed HTTP client.
@@ -251,6 +258,10 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
             // Create REST API client
             _client = new StatementExecutionClient(_httpClient, baseUrl);
+
+            // Start the local-trace listener last: everything above can throw, and a constructor that
+            // throws is never disposed, so an earlier start would leak the globally registered listener.
+            TryInitTracerProvider(out _fileActivityListener);
         }
 
         /// <summary>
@@ -489,9 +500,19 @@ namespace AdbcDrivers.Databricks.StatementExecution
         /// Opens the connection and creates a session.
         /// Session management is always enabled for REST API connections.
         /// </summary>
-        public async Task OpenAsync(CancellationToken cancellationToken = default)
+        public Task OpenAsync(CancellationToken cancellationToken = default)
+        {
+            // Named span like Thrift's HiveServer2Connection.OpenAsync (Task.Run: see
+            // StatementExecutionStatement.ExecuteQueryInternalAsync).
+            return Task.Run(() => this.TraceActivityAsync(
+                activity => OpenCoreAsync(activity, cancellationToken),
+                activityName: nameof(StatementExecutionConnection) + "." + nameof(OpenAsync)));
+        }
+
+        private async Task OpenCoreAsync(Activity? activity, CancellationToken cancellationToken)
         {
             Stopwatch stopwatch = Stopwatch.StartNew();
+            activity?.SetTag("warehouse_id", _warehouseId);
             if (_sessionId == null)
             {
                 // PECO-3059: bound the session bring-up with adbc.spark.connect_timeout_ms.
@@ -535,6 +556,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
                         {
                             var response = await _client.CreateSessionAsync(request, openToken).ConfigureAwait(false);
                             _sessionId = response.SessionId;
+                            activity?.SetTag("session_id", _sessionId);
                         }
                         // PECO-3059: when the connect-timeout fired before the caller's token,
                         // translate any exception (including DatabricksException-wrapped OAuth
@@ -1160,6 +1182,8 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
                 _sessionLock.Dispose();
             });
+
+            _fileActivityListener?.Dispose();
         }
 
         // TracingConnection provides IActivityTracer implementation
@@ -1169,5 +1193,39 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
         public override string AssemblyVersion => GetType().Assembly.GetName().Version?.ToString() ?? "1.0.0";
         public override string AssemblyName => "AdbcDrivers.Databricks";
+
+        public override IEnumerable<KeyValuePair<string, object?>>? GetActivitySourceTags(IReadOnlyDictionary<string, string> properties)
+        {
+            IEnumerable<KeyValuePair<string, object?>>? tags = base.GetActivitySourceTags(properties);
+            tags ??= [];
+            tags = tags.Concat([new(_traceInstanceId, null)]);
+            return tags;
+        }
+
+        private bool TryInitTracerProvider(out FileActivityListener? fileActivityListener)
+        {
+            // This listener only listens for activity from this specific connection instance.
+            bool shouldListenTo(ActivitySource source) => source.Tags?.Any(t => ReferenceEquals(t.Key, _traceInstanceId)) == true;
+
+            _properties.TryGetValue(ListenersOptions.Exporter, out string? exporterOption);
+            _properties.TryGetValue(ListenersOptions.AdbcFile.Location, out string? adbcFileLocation);
+            _properties.TryGetValue(ListenersOptions.AdbcFile.MaxTraceFileSizeKb, out string? maxTraceFileSizeKbOption);
+            _properties.TryGetValue(ListenersOptions.AdbcFile.MaxTraceFiles, out string? maxTraceFilesOption);
+            long maxTraceFileSizeKb = long.TryParse(maxTraceFileSizeKbOption, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedMaxTraceFileSizeKb) && parsedMaxTraceFileSizeKb > 0
+                ? parsedMaxTraceFileSizeKb
+                : FileActivityListener.MaxFileSizeKbDefault;
+            int maxTraceFiles = int.TryParse(maxTraceFilesOption, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedMaxTraceFiles) && parsedMaxTraceFiles > 0
+                ? parsedMaxTraceFiles
+                : FileActivityListener.MaxTraceFilesDefault;
+
+            return FileActivityListener.TryActivateFileListener(
+                AssemblyName,
+                exporterOption,
+                out fileActivityListener,
+                shouldListenTo: shouldListenTo,
+                tracesLocation: adbcFileLocation,
+                maxTraceFileSizeKb: maxTraceFileSizeKb,
+                maxTraceFiles: maxTraceFiles);
+        }
     }
 }
