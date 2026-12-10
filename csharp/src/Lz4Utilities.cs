@@ -173,6 +173,10 @@ namespace AdbcDrivers.Databricks
                     throw;
                 }
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
                 throw new AdbcException($"Failed to decompress LZ4 data: {ex.Message}", ex);

@@ -206,5 +206,24 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             Assert.True(input.CanRead);
             Assert.Equal(inputBytes, _memoryManager.SmallPoolInUseSize);
         }
+
+        [Fact]
+        public async Task DecompressLz4Async_CancelledTokenThrowsOperationCanceledAndReturnsOutputBuffers()
+        {
+            var (compressed, _) = MultiFrame(81_920, 81_920);
+            using var input = _memoryManager.GetStream();
+            input.Write(compressed, 0, compressed.Length);
+            input.Position = 0;
+            long inputBytes = _memoryManager.SmallPoolInUseSize;
+
+            using var cts = new CancellationTokenSource();
+            cts.Cancel();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                Lz4Utilities.DecompressLz4Async(input, 81_920, _memoryManager, _bufferPool, cts.Token));
+
+            Assert.True(input.CanRead);
+            Assert.Equal(inputBytes, _memoryManager.SmallPoolInUseSize);
+        }
     }
 }

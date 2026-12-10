@@ -23,6 +23,7 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 ### Performance
 
 - Reuse pooled buffers for compressed CloudFetch downloads to cut allocations and peak memory (#824).
+- Release CloudFetch download slots before LZ4 decompression so the next HTTP transfer overlaps CPU decompression.
 
 ### Added
 

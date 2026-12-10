@@ -45,6 +45,9 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
     internal sealed class CloudFetchDownloader : ICloudFetchDownloader
     {
         private const int CopyBufferSize = 81920;
+        // Caps concurrent LZ4 decompressions so decode work buffers stay within Lz4BufferPool's
+        // 10-array bucket limit (avoiding LOH churn and CPU oversubscription at high ParallelDownloads).
+        private const int MaxParallelDecompressions = 4;
 
         private readonly IActivityTracer _activityTracer;
         private readonly BlockingCollection<IDownloadResult> _downloadQueue;
@@ -61,6 +64,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
         private readonly int _urlExpirationBufferSeconds;
         private readonly int _timeoutMinutes;
         private readonly SemaphoreSlim _downloadSemaphore;
+        private readonly SemaphoreSlim? _decompressSemaphore;
         private readonly RecyclableMemoryStreamManager? _memoryStreamManager;
         private readonly ArrayPool<byte>? _lz4BufferPool;
         private Task? _downloadTask;
@@ -117,6 +121,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
             _memoryStreamManager = config.MemoryStreamManager;
             _lz4BufferPool = config.Lz4BufferPool;
             _downloadSemaphore = new SemaphoreSlim(_maxParallelDownloads, _maxParallelDownloads);
+            _decompressSemaphore = CreateDecompressSemaphore(_isLz4Compressed, _maxParallelDownloads);
             _isCompleted = false;
 
             // Initialize straggler mitigation from config object
@@ -174,6 +179,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
             _memoryStreamManager = null;
             _lz4BufferPool = null;
             _downloadSemaphore = new SemaphoreSlim(_maxParallelDownloads, _maxParallelDownloads);
+            _decompressSemaphore = CreateDecompressSemaphore(_isLz4Compressed, _maxParallelDownloads);
             _isCompleted = false;
 
             // Initialize straggler mitigation from config object
@@ -436,16 +442,17 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                             new("queue_depth", queueDepthAtAcquisition)
                         ]);
 
+                        TransferSlotPermit transferPermit = new TransferSlotPermit(_downloadSemaphore, sequentialPermit);
                         Task downloadTask;
                         try
                         {
                             // Start the download task
-                            downloadTask = DownloadFileAsync(downloadResult, cancellationToken)
+                            downloadTask = DownloadFileAsync(downloadResult, cancellationToken, transferPermit)
                                 .ContinueWith(t =>
                                 {
-                                    // Release in reverse order (LIFO)
-                                    sequentialPermit?.Dispose();
-                                    _downloadSemaphore.Release();
+                                    // Safety net: release transfer permits if DownloadFileAsync exited before body EOF
+                                    // (no-op when already released prior to LZ4 decompression).
+                                    transferPermit.Dispose();
 
                                 // Remove the task from the dictionary
                                 downloadTasks.TryRemove(t, out _);
@@ -468,7 +475,13 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                                     // Set the error state to stop the download process
                                     SetError(ex, activity);
                                 }
-                                else if (!t.IsFaulted && !t.IsCanceled)
+                                else if (t.IsCanceled)
+                                {
+                                    // DownloadFileAsync unwound via OperationCanceledException before calling
+                                    // SetCompleted or releasing its memory reservation.
+                                    _memoryManager.ReleaseMemory(size);
+                                }
+                                else
                                 {
                                     successfulDownloads++;
                                     totalBytes += downloadResult.Size;
@@ -481,8 +494,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                         catch (Exception ex)
                         {
                             // If task creation fails, release all acquired resources to prevent leak
-                            sequentialPermit?.Dispose();
-                            _downloadSemaphore.Release();
+                            transferPermit.Dispose();
                             _memoryManager.ReleaseMemory(size);
                             SetError(ex, activity);
                             break;
@@ -549,7 +561,15 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
             });
         }
 
-        internal async Task DownloadFileAsync(IDownloadResult downloadResult, CancellationToken cancellationToken)
+        internal Task DownloadFileAsync(IDownloadResult downloadResult, CancellationToken cancellationToken)
+        {
+            return DownloadFileAsync(downloadResult, cancellationToken, transferPermit: null);
+        }
+
+        private async Task DownloadFileAsync(
+            IDownloadResult downloadResult,
+            CancellationToken cancellationToken,
+            TransferSlotPermit? transferPermit)
         {
             await _activityTracer.TraceActivityAsync(async activity =>
             {
@@ -842,6 +862,8 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
 
                     if (!downloaded)
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
+
                         stopwatch.Stop();
                         activity?.AddEvent("cloudfetch.download_failed_all_retries", [
                             new("offset", downloadResult.StartRowOffset),
@@ -860,6 +882,12 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                             $"Failed to download file from {sanitizedUrl} after {attemptCount} attempts over {stopwatch.Elapsed.TotalSeconds:F1}s ({retryLimits}). Last error: {lastException?.GetType().Name ?? "unknown"}");
                     }
 
+                    // HTTP transfer and response/content disposal are complete. Release the download slot
+                    // (and straggler tracking/sequential permit) now so the next HTTP transfer can start
+                    // while this chunk decompresses. Memory remains reserved until downloadResult is disposed.
+                    _stragglerDetector?.MarkCompleted(fileOffset, activity);
+                    transferPermit?.Dispose();
+
                     // Process the downloaded file data
                     Stream dataStream;
                     long actualSize = compressedData?.Length ?? fileData!.Length;
@@ -867,8 +895,12 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                     // If the data is LZ4 compressed, decompress it
                     if (_isLz4Compressed)
                     {
+                        bool decompressSlotAcquired = false;
                         try
                         {
+                            await _decompressSemaphore!.WaitAsync(cancellationToken).ConfigureAwait(false);
+                            decompressSlotAcquired = true;
+
                             var decompressStopwatch = Stopwatch.StartNew();
 
                             // Use shared Lz4Utilities for decompression with both RecyclableMemoryStream and ArrayPool
@@ -899,6 +931,10 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
 
                             actualSize = dataStream.Length;
                         }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            throw;
+                        }
                         catch (Exception ex)
                         {
                             stopwatch.Stop();
@@ -912,6 +948,13 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                             // Release the memory we acquired
                             _memoryManager.ReleaseMemory(size);
                             throw new InvalidOperationException($"Error decompressing data: {ex.Message}", ex);
+                        }
+                        finally
+                        {
+                            if (decompressSlotAcquired)
+                            {
+                                _decompressSemaphore!.Release();
+                            }
                         }
                     }
                     else
@@ -937,10 +980,10 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
 
                     // Set the download as completed with the original size
                     downloadResult.SetCompleted(dataStream, size);
-                    _stragglerDetector?.MarkCompleted(fileOffset, activity);
                 }
                 finally
                 {
+                    transferPermit?.Dispose();
                     compressedData?.Dispose();
                 }
             }, activityName: "DownloadFile");
@@ -1114,6 +1157,43 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                     SlowestChunkLatencyMs = _slowestChunkLatencyMs,
                     SumChunksDownloadTimeMs = _sumChunksDownloadTimeMs
                 };
+            }
+        }
+
+        private static SemaphoreSlim? CreateDecompressSemaphore(bool isLz4Compressed, int maxParallelDownloads)
+        {
+            if (!isLz4Compressed)
+            {
+                return null;
+            }
+
+            int maxParallelDecompressions = Math.Max(1, Math.Min(maxParallelDownloads, Math.Min(Environment.ProcessorCount, MaxParallelDecompressions)));
+            return new SemaphoreSlim(maxParallelDecompressions, maxParallelDecompressions);
+        }
+
+        /// <summary>
+        /// Releases the sequential fallback permit and HTTP download slot at most once in LIFO order.
+        /// </summary>
+        private sealed class TransferSlotPermit : IDisposable
+        {
+            private readonly SemaphoreSlim _downloadSemaphore;
+            private readonly SequentialDownloadPermit? _sequentialPermit;
+            private int _released;
+
+            public TransferSlotPermit(SemaphoreSlim downloadSemaphore, SequentialDownloadPermit? sequentialPermit)
+            {
+                _downloadSemaphore = downloadSemaphore;
+                _sequentialPermit = sequentialPermit;
+            }
+
+            public void Dispose()
+            {
+                if (Interlocked.CompareExchange(ref _released, 1, 0) == 0)
+                {
+                    // Release in reverse order (LIFO)
+                    _sequentialPermit?.Dispose();
+                    _downloadSemaphore.Release();
+                }
             }
         }
     }
