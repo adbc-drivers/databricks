@@ -126,8 +126,10 @@ namespace AdbcDrivers.Databricks.StatementExecution
         internal const string ArrowMetadataKey = "Spark:DataType:SqlName";
 
         internal static int? GetColumnSizeDefault(string typeName)
+            => GetColumnSizeDefault(typeName, GetBaseTypeName(typeName));
+
+        private static int? GetColumnSizeDefault(string typeName, string baseName)
         {
-            string baseName = GetBaseTypeName(typeName);
             switch (baseName)
             {
                 case "BOOLEAN":
@@ -184,19 +186,50 @@ namespace AdbcDrivers.Databricks.StatementExecution
             };
         }
 
+        internal readonly struct ResolvedColumnType
+        {
+            internal ResolvedColumnType(
+                byte[] baseTypeNameUtf8, long? columnSizeOverride, long? decimalDigitsOverride)
+            {
+                BaseTypeNameUtf8 = baseTypeNameUtf8;
+                ColumnSizeOverride = columnSizeOverride;
+                DecimalDigitsOverride = decimalDigitsOverride;
+            }
+
+            internal byte[] BaseTypeNameUtf8 { get; }
+            internal long? ColumnSizeOverride { get; }
+            internal long? DecimalDigitsOverride { get; }
+        }
+
+        internal static ResolvedColumnType ResolveColumnType(string typeName)
+        {
+            string baseName = GetBaseTypeName(typeName);
+            byte[] baseNameUtf8 = System.Text.Encoding.UTF8.GetBytes(baseName);
+            if (baseName is "DECIMAL" or "NUMERIC")
+            {
+                int precision = SqlDecimalTypeParser.DecimalPrecisionDefault;
+                int scale = SqlDecimalTypeParser.DecimalScaleDefault;
+                if (SqlTypeNameParser<SqlDecimalParserResult>.TryParse(typeName, out SqlTypeNameParserResult? result)
+                    && result is SqlDecimalParserResult decimalResult)
+                {
+                    precision = decimalResult.Precision;
+                    scale = decimalResult.Scale;
+                }
+                return new ResolvedColumnType(baseNameUtf8, precision, scale);
+            }
+            if (s_charBaseTypes.Contains(baseName))
+                return new ResolvedColumnType(baseNameUtf8, GetColumnSizeDefault(typeName, baseName), null);
+            return new ResolvedColumnType(baseNameUtf8, null, null);
+        }
+
         internal static (long ColumnSize, long DecimalDigits) NormalizePrecisionAndScale(
             string? typeName, long? columnSize, long? decimalDigits)
         {
             if (typeName != null)
             {
-                string baseName = GetBaseTypeName(typeName);
-                if (baseName is "DECIMAL" or "NUMERIC")
-                {
-                    columnSize = GetColumnSizeDefault(typeName);
-                    decimalDigits = GetDecimalDigitsDefault(typeName);
-                }
-                else if (s_charBaseTypes.Contains(baseName))
-                    columnSize = GetColumnSizeDefault(typeName);
+                ResolvedColumnType resolved = ResolveColumnType(typeName);
+                columnSize = resolved.ColumnSizeOverride ?? columnSize;
+                decimalDigits = resolved.DecimalDigitsOverride ?? decimalDigits;
             }
             // Thrift defaults null sizes and digits to zero before type-specific overrides.
             return (columnSize ?? 0, decimalDigits ?? 0);

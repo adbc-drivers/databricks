@@ -16,7 +16,6 @@
 
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using AdbcDrivers.HiveServer2;
 using Apache.Arrow;
 using Apache.Arrow.Types;
@@ -25,18 +24,30 @@ namespace AdbcDrivers.Databricks.StatementExecution
 {
     internal sealed class NativeMetadataColumns
     {
-        private readonly Dictionary<string, IArrowArray> _columns = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, IArrowArray> _columns;
+        private readonly IArrowArray?[] _columnsByIndex;
 
         internal NativeMetadataColumns(RecordBatch batch, Schema schema, MetadataOperation operation)
         {
-            var fields = schema.FieldsList.Where(field =>
-                operation != MetadataOperation.GetColumns || field.Name != "BASE_TYPE_NAME").ToList();
-            int count = fields.Count;
-            if (batch.ColumnCount != count)
-                throw new DatabricksException($"Invalid native {operation} result: expected {count} columns, found {batch.ColumnCount}");
-
-            foreach (var expected in fields)
+            IReadOnlyList<Field> schemaFields = schema.FieldsList;
+            int expectedCount = 0;
+            for (int i = 0; i < schemaFields.Count; i++)
             {
+                if (operation != MetadataOperation.GetColumns || schemaFields[i].Name != "BASE_TYPE_NAME")
+                    expectedCount++;
+            }
+            if (batch.ColumnCount != expectedCount)
+                throw new DatabricksException($"Invalid native {operation} result: expected {expectedCount} columns, found {batch.ColumnCount}");
+
+            _columns = new Dictionary<string, IArrowArray>(StringComparer.Ordinal);
+            _columnsByIndex = new IArrowArray?[schemaFields.Count];
+
+            for (int i = 0; i < schemaFields.Count; i++)
+            {
+                Field expected = schemaFields[i];
+                if (operation == MetadataOperation.GetColumns && expected.Name == "BASE_TYPE_NAME")
+                    continue;
+
                 int index = batch.Schema.GetFieldIndex(expected.Name);
                 if (index < 0)
                     throw new DatabricksException($"Invalid native {operation} result: missing {expected.Name}");
@@ -49,8 +60,11 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 if (!valid || _columns.ContainsKey(expected.Name))
                     throw new DatabricksException($"Invalid native {operation} result: unexpected type or duplicate {expected.Name}");
                 _columns.Add(expected.Name, array);
+                _columnsByIndex[i] = array;
             }
         }
+
+        internal IArrowArray? Column(int fieldIndex) => _columnsByIndex[fieldIndex];
 
         internal string? String(string name, int row)
         {
@@ -58,9 +72,10 @@ namespace AdbcDrivers.Databricks.StatementExecution
             return array.IsNull(row) ? null : array.GetString(row);
         }
 
-        internal long? Integer(string name, int row)
+        internal long? Integer(string name, int row) => ReadInteger(_columns[name], row);
+
+        internal static long? ReadInteger(IArrowArray array, int row)
         {
-            var array = _columns[name];
             if (array.IsNull(row)) return null;
             return array switch
             {
