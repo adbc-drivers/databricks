@@ -16,7 +16,6 @@
 
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -60,11 +59,13 @@ namespace AdbcDrivers.Databricks
         }
 
         private readonly IArrowArrayStream _inner;
-        private readonly Node?[] _plans;
+        private readonly Node?[]? _plans;
         // Logical types of complex columns rewritten to strings before JSON
         // serialization. Their plans depend on the physical batch type.
-        private readonly IArrowType?[] _serializedLogicalTypes;
+        private readonly IArrowType?[]? _serializedLogicalTypes;
         private readonly Schema _schema;
+        private readonly int _expectedColumnCount;
+        private readonly bool _hasWork;
         private RecordBatch? _firstBatch;
 
         /// <summary>
@@ -114,18 +115,21 @@ namespace AdbcDrivers.Databricks
             if (firstBatch != null && firstBatch.ColumnCount != count)
                 throw ColumnCountChanged();
 
-            _plans = new Node?[count];
-            _serializedLogicalTypes = new IArrowType?[count];
-            var fields = new List<Field>(count);
+            _expectedColumnCount = count;
+            Node?[]? plans = null;
+            IArrowType?[]? serializedLogicalTypes = null;
+            Field[]? updatedFields = null;
+
             for (int i = 0; i < count; i++)
             {
                 Field field = inner.Schema.FieldsList[i];
                 string? typeText = LogicalTypeText(field);
                 Field output = field;
+                Node? plan = null;
                 if (typeText == null)
                 {
                     // Without logical metadata, tagged geospatial structs are the fallback.
-                    _plans[i] = Plan(field, field, enableGeospatialSupport, field.Name);
+                    plan = Plan(field, field, enableGeospatialSupport, field.Name);
                 }
                 else if (!MayContainGeospatialType(typeText))
                 {
@@ -136,56 +140,122 @@ namespace AdbcDrivers.Databricks
                 {
                     // ComplexTypeSerializingStream turns the whole value into JSON next, so
                     // the schema is unchanged and geospatial leaves become WKT / EWKT text.
-                    _serializedLogicalTypes[i] = ParseLogicalType(typeText);
+                    serializedLogicalTypes ??= new IArrowType?[count];
+                    serializedLogicalTypes[i] = ParseLogicalType(typeText);
                 }
                 else
                 {
                     Field physical = firstBatch == null
                         ? field
                         : WithType(field, firstBatch.Column(i).Data.DataType);
-                    _plans[i] = Plan(
+                    plan = Plan(
                         WithType(field, ParseLogicalType(typeText)),
                         physical,
                         enableGeospatialSupport,
                         field.Name);
                     output = physical;
                 }
-                fields.Add(_plans[i]?.Output ?? output);
+
+                if (plan != null)
+                {
+                    plans ??= new Node?[count];
+                    plans[i] = plan;
+                    output = plan.Output;
+                }
+
+                if (!ReferenceEquals(output, field))
+                {
+                    if (updatedFields == null)
+                    {
+                        updatedFields = new Field[count];
+                        for (int j = 0; j < i; j++)
+                            updatedFields[j] = inner.Schema.FieldsList[j];
+                    }
+                    updatedFields[i] = output;
+                }
+                else if (updatedFields != null)
+                {
+                    updatedFields[i] = field;
+                }
             }
-            _schema = new Schema(fields, inner.Schema.Metadata);
+
+            _plans = plans;
+            _serializedLogicalTypes = serializedLogicalTypes;
+            _hasWork = plans != null || serializedLogicalTypes != null;
+            _schema = updatedFields == null
+                ? inner.Schema
+                : new Schema(updatedFields, inner.Schema.Metadata);
         }
 
         public Schema Schema => _schema;
 
-        public async ValueTask<RecordBatch?> ReadNextRecordBatchAsync(
+        public ValueTask<RecordBatch?> ReadNextRecordBatchAsync(
             CancellationToken cancellationToken = default)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            RecordBatch? batch = _firstBatch;
-            _firstBatch = null;
-            batch ??= await _inner.ReadNextRecordBatchAsync(cancellationToken).ConfigureAwait(false);
+            if (cancellationToken.IsCancellationRequested)
+                return new ValueTask<RecordBatch?>(Task.FromCanceled<RecordBatch?>(cancellationToken));
+
+            if (_firstBatch != null)
+            {
+                RecordBatch first = _firstBatch;
+                _firstBatch = null;
+                return TransformBatchAsValueTask(first);
+            }
+
+            ValueTask<RecordBatch?> next = _inner.ReadNextRecordBatchAsync(cancellationToken);
+            if (next.IsCompletedSuccessfully)
+                return TransformBatchAsValueTask(next.Result);
+
+            return AwaitAndTransformAsync(next);
+        }
+
+        private ValueTask<RecordBatch?> TransformBatchAsValueTask(RecordBatch? batch)
+        {
+            try
+            {
+                return new ValueTask<RecordBatch?>(TransformBatch(batch));
+            }
+            catch (Exception ex)
+            {
+                return new ValueTask<RecordBatch?>(Task.FromException<RecordBatch?>(ex));
+            }
+        }
+
+        private async ValueTask<RecordBatch?> AwaitAndTransformAsync(ValueTask<RecordBatch?> pending)
+        {
+            RecordBatch? batch = await pending.ConfigureAwait(false);
+            return TransformBatch(batch);
+        }
+
+        private RecordBatch? TransformBatch(RecordBatch? batch)
+        {
             if (batch == null)
                 return null;
-            if (batch.ColumnCount != _plans.Length)
+            if (batch.ColumnCount != _expectedColumnCount)
                 throw ColumnCountChanged();
+            if (!_hasWork)
+                return batch;
 
             IArrowArray[]? rewritten = null;
             for (int i = 0; i < batch.ColumnCount; i++)
             {
-                Node? plan = _plans[i];
-                string name = _schema.GetFieldByIndex(i).Name;
-                if (plan == null && _serializedLogicalTypes[i] is IArrowType logical)
+                Node? plan = _plans?[i];
+                if (plan == null)
                 {
+                    if (_serializedLogicalTypes?[i] is not IArrowType logical)
+                        continue;
+
                     Field field = _schema.GetFieldByIndex(i);
                     plan = Plan(
                         WithType(field, logical),
                         WithType(field, batch.Column(i).Data.DataType),
                         enableGeospatialSupport: false,
-                        name);
+                        field.Name);
+                    if (plan == null)
+                        continue;
                 }
-                if (plan == null)
-                    continue;
 
+                string name = _schema.GetFieldByIndex(i).Name;
                 rewritten ??= CopyColumns(batch);
                 rewritten[i] = ArrowArrayFactory.BuildArray(
                     Rewrite(batch.Column(i).Data, plan, name, mask: null));
@@ -212,8 +282,30 @@ namespace AdbcDrivers.Databricks
         private static bool IsComplex(string? typeText) =>
             typeText != null
             && MayContainGeospatialType(typeText)
+            && HasComplexTypePrefix(typeText)
             && ColumnMetadataHelper.GetBaseTypeName(typeText).ToUpperInvariant() is "ARRAY" or "MAP" or "STRUCT"
             && ContainsGeospatialType(ParseLogicalType(typeText));
+
+        private static bool HasComplexTypePrefix(string typeText)
+        {
+            ReadOnlySpan<char> trimmed = typeText.AsSpan().TrimStart();
+            return StartsWithKeyword(trimmed, "ARRAY".AsSpan())
+                || StartsWithKeyword(trimmed, "MAP".AsSpan())
+                || StartsWithKeyword(trimmed, "STRUCT".AsSpan());
+        }
+
+        private static bool StartsWithKeyword(ReadOnlySpan<char> text, ReadOnlySpan<char> keyword)
+        {
+            if (text.Length < keyword.Length
+                || !text.Slice(0, keyword.Length).Equals(keyword, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            if (text.Length == keyword.Length)
+                return true;
+            char next = text[keyword.Length];
+            return next == '<' || char.IsWhiteSpace(next);
+        }
 
         private static IArrowType ParseLogicalType(string typeText) =>
             ArrowTypeParser.MapToArrowType(typeText, enableComplexDatatypeSupport: true);
@@ -454,41 +546,90 @@ namespace AdbcDrivers.Databricks
             bool[]? parentValidity)
         {
             IArrowArray values = ArrowArrayFactory.BuildArray(source);
-            var output = new BinaryArray.Builder();
-            ValidateParentValidity(parentValidity, values.Length, path);
+            int length = values.Length;
+            ValidateParentValidity(parentValidity, length, path);
             int defaultSrid = tag.Srid >= 0
                 ? tag.Srid
                 : tag.Family == GeospatialArrowType.Family.Geography ? 4326 : 0;
+            bool embedEwkb = tag.Srid == -1;
 
-            for (int row = 0; row < values.Length; row++)
+            StringArray? strings = values as StringArray;
+            LargeStringArray? largeStrings = strings == null ? (LargeStringArray)values : null;
+            ReadOnlySpan<int> srcOffsets = strings != null ? strings.ValueOffsets : default;
+            ReadOnlySpan<byte> srcData = strings != null ? strings.ValueBuffer.Span : default;
+            int nonNullCount = Math.Max(0, length - values.NullCount);
+            int estimatedBytes = strings != null && length > 0
+                ? Math.Max(64, Math.Max(nonNullCount * 24, Math.Max(0, srcOffsets[length] - srcOffsets[0])))
+                : Math.Max(64, nonNullCount * 24);
+
+            ArrowBuffer.Builder<int> offsets = new ArrowBuffer.Builder<int>(length + 1);
+            offsets.Resize(length + 1);
+            Span<int> dstOffsets = offsets.Span;
+            dstOffsets[0] = 0;
+
+            ArrowBuffer.Builder<byte> data = new ArrowBuffer.Builder<byte>(estimatedBytes);
+            bool hasNulls = values.NullCount > 0;
+            bool trackNulls = parentValidity != null || hasNulls;
+            ArrowBuffer.BitmapBuilder? validity = trackNulls ? new ArrowBuffer.BitmapBuilder(length) : null;
+            int nullCount = 0;
+
+            GeospatialWkb.PooledByteWriter scratch = new GeospatialWkb.PooledByteWriter(256);
+            try
             {
-                if (IsMasked(parentValidity, row) || values.IsNull(row))
+                for (int row = 0; row < length; row++)
                 {
-                    output.AppendNull();
-                    continue;
-                }
+                    if ((parentValidity != null && !parentValidity[row]) || (hasNulls && values.IsNull(row)))
+                    {
+                        dstOffsets[row + 1] = data.Length;
+                        validity!.Append(false);
+                        nullCount++;
+                        continue;
+                    }
 
-                string text = values is StringArray strings
-                    ? strings.GetString(row)
-                    : ((LargeStringArray)values).GetString(row);
-                try
-                {
-                    byte[] wkb = GeospatialWkb.ToWkb(text, defaultSrid, out int srid);
+                    ReadOnlySpan<byte> utf8;
+                    if (strings != null)
+                    {
+                        int start = srcOffsets[row];
+                        utf8 = srcData.Slice(start, srcOffsets[row + 1] - start);
+                    }
+                    else
+                    {
+                        utf8 = largeStrings!.GetBytes(row);
+                    }
+
+                    int srid;
+                    try
+                    {
+                        scratch.Reset();
+                        GeospatialWkb.WriteWkbFromEwkt(utf8, defaultSrid, embedEwkb, out srid, ref scratch);
+                    }
+                    catch (FormatException ex)
+                    {
+                        throw new DatabricksException(
+                            $"Geospatial value '{path}' row {row} contains invalid WKT / EWKT: {ex.Message}",
+                            AdbcStatusCode.InvalidData,
+                            ex);
+                    }
+
                     ValidateFixedSrid(tag, srid, path, row);
-                    output.Append(tag.Srid == -1
-                        ? GeospatialWkb.ToEwkb(wkb, srid).AsSpan()
-                        : wkb.AsSpan());
-                }
-                catch (FormatException ex)
-                {
-                    throw new DatabricksException(
-                        $"Geospatial value '{path}' row {row} contains invalid WKT / EWKT: {ex.Message}",
-                        AdbcStatusCode.InvalidData,
-                        ex);
+                    data.Append(scratch.WrittenSpan);
+                    dstOffsets[row + 1] = data.Length;
+                    validity?.Append(true);
                 }
             }
+            finally
+            {
+                scratch.Dispose();
+            }
 
-            return output.Build();
+            return new BinaryArray(
+                BinaryType.Default,
+                length,
+                offsets.Build(),
+                data.Build(),
+                validity?.Build() ?? ArrowBuffer.Empty,
+                nullCount,
+                offset: 0);
         }
 
         private static BinaryArray ConvertNativeToGeoArrow(
@@ -506,21 +647,25 @@ namespace AdbcDrivers.Databricks
                     AdbcStatusCode.InvalidData);
             }
 
-            ValidateParentValidity(parentValidity, values.Length, path);
+            int length = values.Length;
+            ValidateParentValidity(parentValidity, length, path);
+            ReadOnlySpan<int> sridValues = srids.Values;
+            bool hasStructNulls = values.NullCount > 0;
+            bool hasChildNulls = srids.NullCount > 0 || wkbs.NullCount > 0;
             // Reuse the struct bitmap only when no outer validity mask must be applied.
             if (tag.Srid != -1 && parentValidity == null)
             {
-                for (int row = 0; row < values.Length; row++)
+                for (int row = 0; row < length; row++)
                 {
-                    if (values.IsNull(row))
+                    if (hasStructNulls && values.IsNull(row))
                         continue;
-                    if (srids.IsNull(row) || wkbs.IsNull(row))
+                    if (hasChildNulls && (srids.IsNull(row) || wkbs.IsNull(row)))
                     {
                         throw new DatabricksException(
                             $"Geospatial value '{path}' row {row} has a null child under a non-null struct",
                             AdbcStatusCode.InvalidData);
                     }
-                    ValidateFixedSrid(tag, srids.GetValue(row)!.Value, path, row);
+                    ValidateFixedSrid(tag, sridValues[row], path, row);
                 }
 
                 // Struct slicing keeps the child and parent offsets aligned. Reuse the
@@ -529,7 +674,7 @@ namespace AdbcDrivers.Databricks
                 {
                     return new BinaryArray(
                         BinaryType.Default,
-                        values.Length,
+                        length,
                         wkbs.ValueOffsetsBuffer,
                         wkbs.ValueBuffer,
                         values.NullBitmapBuffer,
@@ -538,29 +683,54 @@ namespace AdbcDrivers.Databricks
                 }
             }
 
-            var output = new BinaryArray.Builder();
-            for (int row = 0; row < values.Length; row++)
+            bool embedEwkb = tag.Srid == -1;
+            ReadOnlySpan<int> wkbOffsets = wkbs.ValueOffsets;
+            ReadOnlySpan<byte> wkbData = wkbs.ValueBuffer.Span;
+            int srcByteLen = length > 0 ? Math.Max(0, wkbOffsets[length] - wkbOffsets[0]) : 0;
+            int nonNullCount = Math.Max(0, length - values.NullCount);
+            int maxOutputBytes = embedEwkb ? checked(srcByteLen + nonNullCount * sizeof(uint)) : srcByteLen;
+
+            ArrowBuffer.Builder<int> offsets = new ArrowBuffer.Builder<int>(length + 1);
+            offsets.Resize(length + 1);
+            Span<int> dstOffsets = offsets.Span;
+            dstOffsets[0] = 0;
+
+            ArrowBuffer.Builder<byte> data = new ArrowBuffer.Builder<byte>(maxOutputBytes);
+            data.Resize(maxOutputBytes);
+            Span<byte> dstData = data.Span;
+            int outPos = 0;
+
+            bool trackNulls = parentValidity != null || hasStructNulls;
+            ArrowBuffer.BitmapBuilder? validity = trackNulls ? new ArrowBuffer.BitmapBuilder(length) : null;
+            int nullCount = 0;
+
+            for (int row = 0; row < length; row++)
             {
-                if (IsMasked(parentValidity, row) || values.IsNull(row))
+                if ((parentValidity != null && !parentValidity[row]) || (hasStructNulls && values.IsNull(row)))
                 {
-                    output.AppendNull();
+                    dstOffsets[row + 1] = outPos;
+                    validity!.Append(false);
+                    nullCount++;
                     continue;
                 }
-                if (srids.IsNull(row) || wkbs.IsNull(row))
+                if (hasChildNulls && (srids.IsNull(row) || wkbs.IsNull(row)))
                 {
                     throw new DatabricksException(
                         $"Geospatial value '{path}' row {row} has a null child under a non-null struct",
                         AdbcStatusCode.InvalidData);
                 }
 
-                int srid = srids.GetValue(row)!.Value;
+                int srid = sridValues[row];
                 ValidateFixedSrid(tag, srid, path, row);
-                ReadOnlySpan<byte> wkb = wkbs.GetBytes(row);
-                if (tag.Srid == -1)
+                int wkbStart = wkbOffsets[row];
+                int wkbLen = wkbOffsets[row + 1] - wkbStart;
+                ReadOnlySpan<byte> wkb = wkbData.Slice(wkbStart, wkbLen);
+                if (embedEwkb)
                 {
+                    int ewkbLen = checked(wkbLen + sizeof(uint));
                     try
                     {
-                        output.Append(GeospatialWkb.ToEwkb(wkb, srid).AsSpan());
+                        GeospatialWkb.WriteEwkb(wkb, srid, dstData.Slice(outPos, ewkbLen));
                     }
                     catch (FormatException ex)
                     {
@@ -569,15 +739,28 @@ namespace AdbcDrivers.Databricks
                             AdbcStatusCode.InvalidData,
                             ex);
                     }
+                    outPos += ewkbLen;
                 }
                 else
                 {
                     // Materialize values when applying an outer validity mask or
                     // when parent/child offsets prevent reusing the WKB buffers.
-                    output.Append(wkb);
+                    wkb.CopyTo(dstData.Slice(outPos, wkbLen));
+                    outPos += wkbLen;
                 }
+                dstOffsets[row + 1] = outPos;
+                validity?.Append(true);
             }
-            return output.Build();
+
+            data.Resize(outPos);
+            return new BinaryArray(
+                BinaryType.Default,
+                length,
+                offsets.Build(),
+                data.Build(),
+                validity?.Build() ?? ArrowBuffer.Empty,
+                nullCount,
+                offset: 0);
         }
 
         private static void ValidateFixedSrid(
@@ -616,42 +799,79 @@ namespace AdbcDrivers.Databricks
                     AdbcStatusCode.InvalidData);
             }
 
-            ValidateParentValidity(parentValidity, values.Length, path);
-            var output = new StringArray.Builder();
-            for (int row = 0; row < values.Length; row++)
+            int length = values.Length;
+            ValidateParentValidity(parentValidity, length, path);
+            ReadOnlySpan<int> sridValues = srids.Values;
+            ReadOnlySpan<int> wkbOffsets = wkbs.ValueOffsets;
+            ReadOnlySpan<byte> wkbData = wkbs.ValueBuffer.Span;
+            int srcByteLen = length > 0 ? Math.Max(0, wkbOffsets[length] - wkbOffsets[0]) : 0;
+            int estimatedBytes = srcByteLen > int.MaxValue / 2 ? srcByteLen : Math.Max(64, srcByteLen * 2);
+
+            ArrowBuffer.Builder<int> offsets = new ArrowBuffer.Builder<int>(length + 1);
+            offsets.Resize(length + 1);
+            Span<int> dstOffsets = offsets.Span;
+            dstOffsets[0] = 0;
+
+            ArrowBuffer.Builder<byte> data = new ArrowBuffer.Builder<byte>(estimatedBytes);
+            bool hasStructNulls = values.NullCount > 0;
+            bool hasChildNulls = srids.NullCount > 0 || wkbs.NullCount > 0;
+            bool trackNulls = parentValidity != null || hasStructNulls;
+            ArrowBuffer.BitmapBuilder? validity = trackNulls ? new ArrowBuffer.BitmapBuilder(length) : null;
+            int nullCount = 0;
+
+            GeospatialWkb.PooledByteWriter scratch = new GeospatialWkb.PooledByteWriter(256);
+            try
             {
-                if (IsMasked(parentValidity, row) || values.IsNull(row))
+                for (int row = 0; row < length; row++)
                 {
-                    output.AppendNull();
-                    continue;
-                }
-                if (srids.IsNull(row) || wkbs.IsNull(row))
-                {
-                    throw new DatabricksException(
-                        $"Geospatial value '{path}' row {row} has a null child under a non-null struct",
-                        AdbcStatusCode.InvalidData);
-                }
+                    if ((parentValidity != null && !parentValidity[row]) || (hasStructNulls && values.IsNull(row)))
+                    {
+                        dstOffsets[row + 1] = data.Length;
+                        validity!.Append(false);
+                        nullCount++;
+                        continue;
+                    }
+                    if (hasChildNulls && (srids.IsNull(row) || wkbs.IsNull(row)))
+                    {
+                        throw new DatabricksException(
+                            $"Geospatial value '{path}' row {row} has a null child under a non-null struct",
+                            AdbcStatusCode.InvalidData);
+                    }
 
-                int srid = srids.GetValue(row)!.Value;
-                ValidateFixedSrid(tag, srid, path, row);
-                string wkt;
-                try
-                {
-                    wkt = GeospatialWkb.ToWkt(wkbs.GetBytes(row));
-                }
-                catch (FormatException ex)
-                {
-                    throw new DatabricksException(
-                        $"Geospatial value '{path}' row {row} contains invalid WKB: {ex.Message}",
-                        AdbcStatusCode.InvalidData,
-                        ex);
-                }
+                    int srid = sridValues[row];
+                    ValidateFixedSrid(tag, srid, path, row);
+                    int wkbStart = wkbOffsets[row];
+                    ReadOnlySpan<byte> wkb = wkbData.Slice(wkbStart, wkbOffsets[row + 1] - wkbStart);
+                    try
+                    {
+                        scratch.Reset();
+                        GeospatialWkb.WriteEwktUtf8(wkb, srid, ref scratch);
+                    }
+                    catch (FormatException ex)
+                    {
+                        throw new DatabricksException(
+                            $"Geospatial value '{path}' row {row} contains invalid WKB: {ex.Message}",
+                            AdbcStatusCode.InvalidData,
+                            ex);
+                    }
 
-                output.Append(srid == 0
-                    ? wkt
-                    : $"SRID={srid.ToString(CultureInfo.InvariantCulture)};{wkt}");
+                    data.Append(scratch.WrittenSpan);
+                    dstOffsets[row + 1] = data.Length;
+                    validity?.Append(true);
+                }
             }
-            return output.Build();
+            finally
+            {
+                scratch.Dispose();
+            }
+
+            return new StringArray(
+                length,
+                offsets.Build(),
+                data.Build(),
+                validity?.Build() ?? ArrowBuffer.Empty,
+                nullCount,
+                offset: 0);
         }
 
         private static StringArray ConvertLargeStringToString(ArrayData source)
