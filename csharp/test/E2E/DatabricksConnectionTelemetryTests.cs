@@ -149,8 +149,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E
         }
 
         /// <summary>
-        /// Tests that pending metrics are flushed before client release.
-        /// Verifies the graceful shutdown sequence: flush → release client → release feature flags.
+        /// Tests that the final connection release drains pending metrics.
         /// </summary>
         [SkippableFact]
         public void Dispose_FlushesMetricsBeforeRelease()

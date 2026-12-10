@@ -129,7 +129,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
             }
             finally
             {
-                await manager.ReleaseClientAsync(host);
+                await manager.ReleaseClientAsync(host, client);
             }
         }
 
@@ -151,7 +151,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
                 config);
             ITelemetryClient client2 = manager.GetOrCreateClient(
                 host,
-                httpClient,
+                new HttpClient(),
                 true,
                 config);
 
@@ -167,8 +167,8 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
             }
             finally
             {
-                await manager.ReleaseClientAsync(host);
-                await manager.ReleaseClientAsync(host);
+                await manager.ReleaseClientAsync(host, client1);
+                await manager.ReleaseClientAsync(host, client2);
             }
         }
 
@@ -186,7 +186,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
             clients[host] = holder;
 
             // Act
-            await manager.ReleaseClientAsync(host);
+            await manager.ReleaseClientAsync(host, mockClient);
 
             // Assert
             Assert.Equal(0, holder.RefCount);
@@ -196,30 +196,36 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
         }
 
         [Fact]
-        public async Task ReleaseClientAsync_MultipleReferences_KeepsClient()
+        public async Task ConnectionRelease_NonFinalDoesNotFlushAndFinalCloses()
         {
-            // Arrange
-            TelemetryClientManager manager = new TelemetryClientManager();
-            string host = "test-host.databricks.com";
+            TelemetryClientManager manager = TelemetryClientManager.GetInstance();
+            string host = $"release-{Guid.NewGuid():N}.databricks.com";
             MockTelemetryClient mockClient = new MockTelemetryClient();
             Dictionary<string, TelemetryClientHolder> clients = GetClients(manager);
-
-            // Add mock client with RefCount=2
             TelemetryClientHolder holder = new TelemetryClientHolder(mockClient);
-            holder.AddRef(); // RefCount: 1 -> 2
+            holder.AddRef();
             clients[host] = holder;
+            var first = new ConnectionTelemetry(host, mockClient, new TelemetrySessionContext { TelemetryClient = mockClient });
+            var last = new ConnectionTelemetry(host, mockClient, new TelemetrySessionContext { TelemetryClient = mockClient });
+            try
+            {
+                await first.DisposeAsync();
+                Assert.Equal(0, mockClient.FlushCount);
+                Assert.Equal(0, mockClient.CloseCount);
+                Assert.Equal(1, holder.RefCount);
+                Assert.Same(holder, clients[host]);
 
-            // Act - release first reference
-            await manager.ReleaseClientAsync(host);
-
-            // Assert - client still exists
-            Assert.Equal(1, holder.RefCount);
-            Assert.True(clients.ContainsKey(host));
-            Assert.Equal(0, mockClient.CloseCount);
-            Assert.False(mockClient.IsDisposed);
-
-            // Cleanup
-            await manager.ReleaseClientAsync(host);
+                await last.DisposeAsync();
+                Assert.Equal(0, mockClient.FlushCount);
+                Assert.Equal(1, mockClient.CloseCount);
+                Assert.Equal(0, holder.RefCount);
+                Assert.False(clients.ContainsKey(host));
+            }
+            finally
+            {
+                await first.DisposeAsync();
+                await last.DisposeAsync();
+            }
         }
 
         [Fact]
@@ -235,12 +241,11 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
             Dictionary<string, TelemetryClientHolder> clients = GetClients(manager);
 
             // Act - create clients concurrently from multiple threads
-            using HttpClient httpClient = new HttpClient();
             Task[] tasks = Enumerable.Range(0, threadCount).Select(_ => Task.Run(() =>
             {
                 ITelemetryClient client = manager.GetOrCreateClient(
                     host,
-                    httpClient,
+                    new HttpClient(),
                     true,
                     config);
                 lock (lockObj)
@@ -271,20 +276,29 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
                 // Cleanup - release all references
                 for (int i = 0; i < threadCount; i++)
                 {
-                    await manager.ReleaseClientAsync(host);
+                    await manager.ReleaseClientAsync(host, clientsList[i]);
                 }
             }
         }
 
-        [Fact]
-        public async Task ReleaseClientAsync_NonExistentHost_NoError()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ReleaseClientAsync_UnregisteredClient_ClosesOnlyThatClient(bool hasSharedClient)
         {
-            // Arrange
             TelemetryClientManager manager = new TelemetryClientManager();
-            string host = "non-existent-host.databricks.com";
+            const string host = "test-host.databricks.com";
+            var shared = new MockTelemetryClient();
+            var unregistered = new MockTelemetryClient();
+            var holder = new TelemetryClientHolder(shared);
+            if (hasSharedClient) GetClients(manager)[host] = holder;
 
-            // Act & Assert - should not throw
-            await manager.ReleaseClientAsync(host);
+            await manager.ReleaseClientAsync(host, unregistered);
+
+            Assert.Equal(1, unregistered.CloseCount);
+            Assert.Equal(0, shared.CloseCount);
+            Assert.Equal(1, holder.RefCount);
+            if (hasSharedClient) await manager.ReleaseClientAsync(host, shared);
         }
 
         [Fact]
@@ -317,12 +331,13 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
             Assert.True(clients.ContainsKey(host2));
 
             // Act - release both clients
-            await manager.ReleaseClientAsync(host1);
-            await manager.ReleaseClientAsync(host2);
+            await manager.ReleaseClientAsync(host1, client1);
+            await manager.ReleaseClientAsync(host2, client2);
 
             // Assert - both clients should be removed
             Assert.False(clients.ContainsKey(host1));
             Assert.False(clients.ContainsKey(host2));
         }
+
     }
 }

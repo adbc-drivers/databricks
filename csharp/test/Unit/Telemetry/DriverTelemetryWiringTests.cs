@@ -67,6 +67,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
                     TelemetryClient = new StubTelemetryClient(),
                 };
             public int DisposeCount { get; private set; }
+            public Task DisposeTask { get; set; } = Task.CompletedTask;
 
             public T ExecuteWithMetadataTelemetry<T>(
                 OperationType operationType,
@@ -89,7 +90,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
             public Task DisposeAsync()
             {
                 DisposeCount++;
-                return Task.CompletedTask;
+                return DisposeTask;
             }
         }
 
@@ -117,19 +118,35 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
             Assert.Null(fake.StatementIds[0]);
         }
 
-        [Fact]
-        public void Dispose_AfterCreateSession_FiresDeleteSession()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task Dispose_AfterCreateSession_FiresDeleteSession(bool blockTelemetryDispose)
         {
             var connection = CreateConnection();
-            var fake = new RecordingTelemetry();
+            var disposeGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var fake = new RecordingTelemetry
+            {
+                DisposeTask = blockTelemetryDispose ? disposeGate.Task : Task.CompletedTask
+            };
             connection.TelemetryForTesting = fake;
 
             connection.EmitCreateSessionTelemetry();
-            connection.Dispose();
+            Task disposeTask = Task.Run(connection.Dispose);
+            try
+            {
+                Assert.Same(disposeTask, await Task.WhenAny(disposeTask, Task.Delay(TimeSpan.FromSeconds(20))));
+                await disposeTask;
 
-            Assert.Equal(
-                new[] { OperationType.CreateSession, OperationType.DeleteSession },
-                fake.Calls);
+                Assert.Equal(
+                    new[] { OperationType.CreateSession, OperationType.DeleteSession },
+                    fake.Calls);
+            }
+            finally
+            {
+                disposeGate.TrySetResult(true);
+                await Task.WhenAny(disposeTask, Task.Delay(TimeSpan.FromSeconds(20)));
+            }
         }
 
         [Fact]
