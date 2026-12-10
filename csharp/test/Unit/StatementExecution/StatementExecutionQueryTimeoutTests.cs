@@ -290,6 +290,38 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
             Assert.Equal(2, polls);
         }
 
+        [Fact]
+        public async Task Execution_WaitsBetweenEveryIncompletePoll()
+        {
+            SetupExecuteReturnsRunning();
+            Stopwatch polling = Stopwatch.StartNew();
+            List<double> pollStartTimes = new List<double>();
+            _mockClient
+                .Setup(client => client.GetStatementAsync(StatementId, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(() =>
+                {
+                    pollStartTimes.Add(polling.Elapsed.TotalMilliseconds);
+                    return new GetStatementResponse
+                    {
+                        StatementId = StatementId,
+                        Status = new StatementStatus { State = pollStartTimes.Count <= 3 ? "RUNNING" : "SUCCEEDED" },
+                        Manifest = new ResultManifest { Format = "ARROW_STREAM", Chunks = new List<ResultChunk>() }
+                    };
+                });
+
+            using var statement = CreateStatement(queryTimeoutSeconds: 0, pollingIntervalMs: 300);
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            QueryResult result = await statement.ExecuteQueryAsync(cancellation.Token);
+            using (result.Stream)
+            {
+                Assert.Equal(4, pollStartTimes.Count);
+                for (int pollIndex = 1; pollIndex < pollStartTimes.Count; pollIndex++)
+                {
+                    Assert.InRange(pollStartTimes[pollIndex] - pollStartTimes[pollIndex - 1], 250, double.MaxValue);
+                }
+            }
+        }
+
         private static Dictionary<string, string> PollingConnectionProperties(int queryTimeoutSeconds, int pollingIntervalMs)
         {
             return new Dictionary<string, string>
