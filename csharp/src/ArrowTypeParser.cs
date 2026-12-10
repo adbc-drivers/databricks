@@ -65,14 +65,14 @@ namespace AdbcDrivers.Databricks
             string typeText,
             bool enableComplexDatatypeSupport)
         {
-            var baseType = ColumnMetadataHelper.GetBaseTypeName(typeText).ToUpperInvariant();
+            string baseType = ColumnMetadataHelper.GetBaseTypeName(typeText);
             if (baseType is "ARRAY" or "MAP" or "STRUCT")
             {
                 return enableComplexDatatypeSupport
                     ? ParseComplexType(typeText)
                     : StringType.Default;
             }
-            return MapPrimitiveType(typeText);
+            return MapPrimitiveType(typeText, baseType);
         }
 
         /// <summary>
@@ -94,8 +94,10 @@ namespace AdbcDrivers.Databricks
         /// <see cref="ParseComplexType"/> for primitive leaves inside ARRAY/MAP/STRUCT.
         /// </summary>
         private static IArrowType MapPrimitiveType(string typeText)
+            => MapPrimitiveType(typeText, ColumnMetadataHelper.GetBaseTypeName(typeText));
+
+        private static IArrowType MapPrimitiveType(string typeText, string baseType)
         {
-            var baseType = ColumnMetadataHelper.GetBaseTypeName(typeText).ToUpperInvariant();
             return baseType switch
             {
                 "BOOLEAN" => BooleanType.Default,
@@ -133,19 +135,54 @@ namespace AdbcDrivers.Databricks
 
         private static IArrowType ParseDecimalType(string typeText)
         {
-            int precision = 38;
-            int scale = 18;
-
-            var match = System.Text.RegularExpressions.Regex.Match(
-                typeText,
-                @"DECIMAL\((\d+),\s*(\d+)\)",
-                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-            if (match.Success)
+            if (TryParseArrowDecimalPrecisionScale(typeText, out int precision, out int scale))
             {
-                precision = int.Parse(match.Groups[1].Value);
-                scale = int.Parse(match.Groups[2].Value);
+                return new Decimal128Type(precision, scale);
             }
-            return new Decimal128Type(precision, scale);
+            return new Decimal128Type(38, 18);
+        }
+
+        private static bool TryParseArrowDecimalPrecisionScale(string typeText, out int precision, out int scale)
+        {
+            // Accepts ASCII digits only (matching server-emitted SQL type text).
+            // Precision/scale values that overflow Int32 return false and fall back to Decimal128(38, 18).
+            const string Prefix = "DECIMAL(";
+            ReadOnlySpan<char> span = typeText.AsSpan();
+            int searchFrom = 0;
+            while (searchFrom < typeText.Length)
+            {
+                int idx = typeText.IndexOf(Prefix, searchFrom, StringComparison.OrdinalIgnoreCase);
+                if (idx < 0)
+                    break;
+
+                int pos = idx + Prefix.Length;
+                if (ColumnMetadataHelper.TryReadAsciiDigits(span, ref pos, 1, int.MaxValue, out int p, out bool hasPrecision)
+                    && hasPrecision
+                    && pos < typeText.Length
+                    && typeText[pos] == ',')
+                {
+                    pos++;
+                    while (pos < typeText.Length && char.IsWhiteSpace(typeText[pos]))
+                    {
+                        pos++;
+                    }
+                    if (ColumnMetadataHelper.TryReadAsciiDigits(span, ref pos, 1, int.MaxValue, out int s, out bool hasScale)
+                        && hasScale
+                        && pos < typeText.Length
+                        && typeText[pos] == ')')
+                    {
+                        precision = p;
+                        scale = s;
+                        return true;
+                    }
+                }
+
+                searchFrom = idx + 1;
+            }
+
+            precision = 0;
+            scale = 0;
+            return false;
         }
 
         private static IArrowType ParseSqlType(string s)

@@ -30,6 +30,10 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 - Fail CloudFetch downloads promptly when the connection is closed mid-stream, instead of
   retrying against the disposed HTTP client for the whole retry budget (#659)
 
+### Performance
+
+- Reduce SEA connection-open and first-statement latency, and the per-statement cost of new parameterized column types, by parsing SQL type names without regex compilation (#839)
+
 ## [1.1.11] - 2026-10-06
 
 ### Fixed
