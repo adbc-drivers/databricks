@@ -30,6 +30,11 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 - Fail CloudFetch downloads promptly when the connection is closed mid-stream, instead of
   retrying against the disposed HTTP client for the whole retry budget (#659)
 
+### Performance
+
+- Format SEA interval and duration columns directly to UTF-8 Arrow buffers instead of
+  per-row UTF-16 strings, and skip async wrapper overhead on non-interval queries (#837).
+
 ## [1.1.11] - 2026-10-06
 
 ### Fixed
