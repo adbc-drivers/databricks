@@ -457,7 +457,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                         else
                         {
                             builder.Append(sampleValues[i]);
-                            expected.Add(IntervalSerializingStream.FormatDuration(sampleValues[i], dtype.Unit));
+                            expected.Add(ReferenceFormatDuration(sampleValues[i], dtype.Unit));
                         }
                     }
 
@@ -472,6 +472,8 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                     RecordBatch? result = await stream.ReadNextRecordBatchAsync(CancellationToken.None);
                     Assert.NotNull(result);
                     StringArray sa = Assert.IsType<StringArray>(result!.Column(0));
+                    using StringArray refArr = BuildReferenceStringArray(arr);
+                    AssertRawStringArrayEquals(refArr, sa);
                     Assert.Equal(expected.Count, sa.Length);
                     if (!includeNulls)
                     {
@@ -544,10 +546,10 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             StringArray ymOut = Assert.IsType<StringArray>(result!.Column(0));
             StringArray durOut = Assert.IsType<StringArray>(result.Column(1));
 
-            Assert.Equal(sliceLength, ymOut.Length);
-            Assert.Equal(sliceLength, durOut.Length);
-            Assert.Equal(ymSlice.NullCount, ymOut.NullCount);
-            Assert.Equal(durSlice.NullCount, durOut.NullCount);
+            using StringArray ymExpected = BuildReferenceStringArray(ymSlice);
+            using StringArray durExpected = BuildReferenceStringArray(durSlice);
+            AssertRawStringArrayEquals(ymExpected, ymOut);
+            AssertRawStringArrayEquals(durExpected, durOut);
 
             for (int i = 0; i < sliceLength; i++)
             {
@@ -559,9 +561,9 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 else
                 {
                     Assert.False(ymOut.IsNull(i));
-                    Assert.Equal(IntervalSerializingStream.FormatYearMonth(ymSlice.GetValue(i)!.Value.Months), ymOut.GetString(i));
+                    Assert.Equal(ReferenceFormatYearMonth(ymSlice.GetValue(i)!.Value.Months), ymOut.GetString(i));
                     Assert.False(durOut.IsNull(i));
-                    Assert.Equal(IntervalSerializingStream.FormatDuration(durSlice.GetValue(i)!.Value, TimeUnit.Microsecond), durOut.GetString(i));
+                    Assert.Equal(ReferenceFormatDuration(durSlice.GetValue(i)!.Value, TimeUnit.Microsecond), durOut.GetString(i));
                 }
             }
 
@@ -856,6 +858,349 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             {
                 CultureInfo.CurrentCulture = original;
             }
+        }
+
+        // -----------------------------------------------------------------------
+        // Independent reference differential test (raw offsets, data, bitmap bytes)
+        // -----------------------------------------------------------------------
+
+        [Fact]
+        public async Task ReadNextBatch_RandomizedDifferential_MatchesReferenceByteForByte()
+        {
+            Random rng = new Random(20261210);
+            DurationType[] durationTypes = new[]
+            {
+                DurationType.Second,
+                DurationType.Millisecond,
+                DurationType.Microsecond,
+                DurationType.Nanosecond
+            };
+
+            // 1. Scalar helper differential across extremes and random values.
+            int[] ymExtremes = new[]
+            {
+                0, 1, -1, 11, -11, 12, -12, 1199, -1199, 1200, -1200, 11999, -11999, 12000, -12000,
+                int.MinValue, int.MinValue + 1, int.MaxValue - 1, int.MaxValue
+            };
+            foreach (int v in ymExtremes)
+            {
+                Assert.Equal(ReferenceFormatYearMonth(v), IntervalSerializingStream.FormatYearMonth(v));
+            }
+            for (int i = 0; i < 2000; i++)
+            {
+                int v = NextInt32(rng);
+                Assert.Equal(ReferenceFormatYearMonth(v), IntervalSerializingStream.FormatYearMonth(v));
+            }
+
+            long[] durExtremes = new[]
+            {
+                0L, 1L, -1L, 999L, -999L, 1000L, -1000L, 86_399L, 86_400L, 86_399_999L, 86_400_000L,
+                999_999L, -999_999L, 999_999_999L, -999_999_999L,
+                9_223_372_022_400_000_000L, -9_223_372_022_400_000_000L, 9_223_372_022_399_999_999L,
+                long.MinValue, long.MinValue + 1, long.MaxValue - 1, long.MaxValue
+            };
+            foreach (DurationType dtype in durationTypes)
+            {
+                foreach (long v in durExtremes)
+                {
+                    Assert.Equal(ReferenceFormatDuration(v, dtype.Unit), IntervalSerializingStream.FormatDuration(v, dtype.Unit));
+                }
+                for (int i = 0; i < 500; i++)
+                {
+                    long v = NextInt64(rng);
+                    Assert.Equal(ReferenceFormatDuration(v, dtype.Unit), IntervalSerializingStream.FormatDuration(v, dtype.Unit));
+                }
+            }
+
+            // 2. Slices across every offset 0..64 and varied null patterns (including garbage trailing bitmap bits).
+            foreach (DurationType dtype in durationTypes)
+            {
+                Schema manifestSchema = new Schema.Builder()
+                    .Field(new Field("ym", StringType.Default, true, new Dictionary<string, string> { ["Spark:DataType:SqlName"] = "INTERVAL YEAR TO MONTH" }))
+                    .Field(new Field("dt", StringType.Default, true, new Dictionary<string, string> { ["Spark:DataType:SqlName"] = "INTERVAL DAY TO SECOND" }))
+                    .Build();
+                Schema nativeSchema = new Schema.Builder()
+                    .Field(new Field("ym", new IntervalType(IntervalUnit.YearMonth), true))
+                    .Field(new Field("dt", dtype, true))
+                    .Build();
+
+                List<RecordBatch> batches = new List<RecordBatch>();
+                List<StringArray> expectedYm = new List<StringArray>();
+                List<StringArray> expectedDt = new List<StringArray>();
+
+                // Multi-batch reuse: start with a large batch (2,500 rows) to grow reusable builders,
+                // then follow with 65 slices at offsets 0..64 of varied lengths and null patterns.
+                {
+                    YearMonthIntervalArray ymBig = CreateRandomYearMonthArray(rng, length: 2500, offset: 0, nullPattern: 2, unknownNullCount: false, garbageTrailingBits: true);
+                    DurationArray dtBig = CreateRandomDurationArray(rng, dtype, length: 2500, offset: 0, nullPattern: 2, unknownNullCount: false, garbageTrailingBits: true);
+                    batches.Add(new RecordBatch(nativeSchema, new IArrowArray[] { ymBig, dtBig }, 2500));
+                    expectedYm.Add(BuildReferenceStringArray(ymBig));
+                    expectedDt.Add(BuildReferenceStringArray(dtBig));
+                }
+
+                int[] sliceLengths = new[] { 0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65 };
+                for (int offset = 0; offset <= 64; offset++)
+                {
+                    int len = sliceLengths[offset % sliceLengths.Length];
+                    int nullPattern = offset % 5; // 0=none, 1=all, 2=sparse, 3=dense, 4=alternating
+                    bool unknownNullCount = (offset % 3 == 0);
+                    bool garbageTrailing = (offset % 2 == 1);
+
+                    YearMonthIntervalArray ym = CreateRandomYearMonthArray(rng, len, offset, nullPattern, unknownNullCount, garbageTrailing);
+                    DurationArray dt = CreateRandomDurationArray(rng, dtype, len, offset, nullPattern, unknownNullCount, garbageTrailing);
+                    batches.Add(new RecordBatch(nativeSchema, new IArrowArray[] { ym, dt }, len));
+                    expectedYm.Add(BuildReferenceStringArray(ym));
+                    expectedDt.Add(BuildReferenceStringArray(dt));
+                }
+
+                using IArrowArrayStream inner = new StubArrowArrayStream(manifestSchema, batches);
+                using IntervalSerializingStream stream = new IntervalSerializingStream(inner);
+
+                // Keep all output batches alive simultaneously to also verify reused-builder independence.
+                List<RecordBatch> outputs = new List<RecordBatch>(batches.Count);
+                RecordBatch? outBatch;
+                while ((outBatch = await stream.ReadNextRecordBatchAsync(CancellationToken.None)) != null)
+                {
+                    outputs.Add(outBatch);
+                }
+
+                Assert.Equal(batches.Count, outputs.Count);
+                for (int b = 0; b < outputs.Count; b++)
+                {
+                    AssertRawStringArrayEquals(expectedYm[b], Assert.IsType<StringArray>(outputs[b].Column(0)));
+                    AssertRawStringArrayEquals(expectedDt[b], Assert.IsType<StringArray>(outputs[b].Column(1)));
+                    outputs[b].Dispose();
+                    expectedYm[b].Dispose();
+                    expectedDt[b].Dispose();
+                }
+            }
+        }
+
+        // Independent test-local reference formatters (verbatim string-interpolation logic)
+        private static string ReferenceFormatYearMonth(int totalMonths)
+        {
+            bool neg = totalMonths < 0;
+            long abs = Math.Abs((long)totalMonths);
+            long years = abs / 12;
+            long months = abs % 12;
+            return (neg ? "-" : "") + string.Format(CultureInfo.InvariantCulture, "{0}-{1}", years, months);
+        }
+
+        private static string ReferenceFormatDuration(long rawValue, TimeUnit unit)
+        {
+            if (rawValue == long.MinValue) rawValue += 1;
+            bool neg = rawValue < 0;
+            long abs = neg ? -rawValue : rawValue;
+
+            long wholeSeconds, subNanos;
+            switch (unit)
+            {
+                case TimeUnit.Second:
+                    wholeSeconds = abs;
+                    subNanos = 0;
+                    break;
+                case TimeUnit.Millisecond:
+                    wholeSeconds = abs / 1_000L;
+                    subNanos = (abs % 1_000L) * 1_000_000L;
+                    break;
+                case TimeUnit.Nanosecond:
+                    wholeSeconds = abs / 1_000_000_000L;
+                    subNanos = abs % 1_000_000_000L;
+                    break;
+                default:
+                    wholeSeconds = abs / 1_000_000L;
+                    subNanos = (abs % 1_000_000L) * 1_000L;
+                    break;
+            }
+
+            long days = wholeSeconds / 86400L;
+            long remainderSeconds = wholeSeconds % 86400L;
+            int hours = (int)(remainderSeconds / 3600L);
+            int minutes = (int)((remainderSeconds % 3600L) / 60L);
+            int seconds = (int)(remainderSeconds % 60L);
+
+            return (neg ? "-" : "") + string.Format(
+                CultureInfo.InvariantCulture,
+                "{0} {1:D2}:{2:D2}:{3:D2}.{4:D9}",
+                days, hours, minutes, seconds, subNanos);
+        }
+
+        private static StringArray BuildReferenceStringArray(IArrowArray array)
+        {
+            StringArray.Builder builder = new StringArray.Builder();
+            if (array is YearMonthIntervalArray ymArray)
+            {
+                for (int i = 0; i < array.Length; i++)
+                {
+                    if (array.IsNull(i)) { builder.AppendNull(); continue; }
+                    builder.Append(ReferenceFormatYearMonth(ymArray.GetValue(i)!.Value.Months));
+                }
+            }
+            else if (array is DurationArray durationArray)
+            {
+                TimeUnit unit = ((DurationType)durationArray.Data.DataType).Unit;
+                for (int i = 0; i < array.Length; i++)
+                {
+                    if (array.IsNull(i)) { builder.AppendNull(); continue; }
+                    builder.Append(ReferenceFormatDuration(durationArray.GetValue(i)!.Value, unit));
+                }
+            }
+            else
+            {
+                for (int i = 0; i < array.Length; i++)
+                    builder.AppendNull();
+            }
+            return builder.Build();
+        }
+
+        private static void AssertRawStringArrayEquals(StringArray expected, StringArray actual)
+        {
+            Assert.Equal(expected.Length, actual.Length);
+            Assert.Equal(expected.NullCount, actual.NullCount);
+
+            int offsetByteLen = (expected.Length + 1) * sizeof(int);
+            Assert.True(
+                expected.ValueOffsetsBuffer.Span.Slice(0, offsetByteLen).SequenceEqual(
+                    actual.ValueOffsetsBuffer.Span.Slice(0, offsetByteLen)),
+                "ValueOffsetsBuffer bytes differ from reference");
+
+            int totalBytes = expected.ValueOffsets[expected.Length];
+            if (totalBytes == 0)
+            {
+                Assert.True(expected.ValueBuffer.IsEmpty);
+                Assert.True(actual.ValueBuffer.IsEmpty);
+            }
+            else
+            {
+                Assert.True(
+                    expected.ValueBuffer.Span.Slice(0, totalBytes).SequenceEqual(
+                        actual.ValueBuffer.Span.Slice(0, totalBytes)),
+                    "ValueBuffer bytes differ from reference");
+            }
+
+            if (expected.NullCount == 0)
+            {
+                Assert.True(expected.NullBitmapBuffer.IsEmpty);
+                Assert.True(actual.NullBitmapBuffer.IsEmpty);
+            }
+            else
+            {
+                int bitmapBytes = BitUtility.ByteCount(expected.Length);
+                Assert.True(
+                    expected.NullBitmapBuffer.Span.Slice(0, bitmapBytes).SequenceEqual(
+                        actual.NullBitmapBuffer.Span.Slice(0, bitmapBytes)),
+                    "NullBitmapBuffer bytes differ from reference");
+            }
+        }
+
+        private static int NextInt32(Random rng)
+        {
+            byte[] buf = new byte[4];
+            rng.NextBytes(buf);
+            return BitConverter.ToInt32(buf, 0);
+        }
+
+        private static long NextInt64(Random rng)
+        {
+            byte[] buf = new byte[8];
+            rng.NextBytes(buf);
+            return BitConverter.ToInt64(buf, 0);
+        }
+
+        private static ArrowBuffer BuildValidityBitmap(Random rng, int totalBits, int offset, int length, int nullPattern, bool garbageTrailingBits, out int nullCount)
+        {
+            if (nullPattern == 0 && !garbageTrailingBits)
+            {
+                nullCount = 0;
+                return ArrowBuffer.Empty;
+            }
+
+            int byteCount = BitUtility.ByteCount(totalBits);
+            ArrowBuffer.Builder<byte> builder = new ArrowBuffer.Builder<byte>(byteCount);
+            builder.Resize(byteCount);
+            Span<byte> span = builder.Span.Slice(0, byteCount);
+            // Seed with non-zero garbage so bits outside [offset, offset + length) and unused trailing bits are dirty.
+            span.Fill(garbageTrailingBits ? (byte)0xFF : (byte)0x00);
+
+            nullCount = 0;
+            for (int i = 0; i < totalBits; i++)
+            {
+                bool valid = nullPattern switch
+                {
+                    0 => true,
+                    1 => false,
+                    2 => rng.Next(10) != 0,   // ~10% nulls
+                    3 => rng.Next(10) == 0,   // ~90% nulls
+                    _ => (i & 1) == 0         // alternating
+                };
+                if (valid)
+                    span[i >> 3] |= (byte)(1 << (i & 7));
+                else
+                    span[i >> 3] &= (byte)~(1 << (i & 7));
+
+                if (i >= offset && i < offset + length && !valid)
+                    nullCount++;
+            }
+
+            return builder.Build();
+        }
+
+        private static YearMonthIntervalArray CreateRandomYearMonthArray(Random rng, int length, int offset, int nullPattern, bool unknownNullCount, bool garbageTrailingBits)
+        {
+            int total = offset + length + 3;
+            ArrowBuffer.Builder<int> valBuilder = new ArrowBuffer.Builder<int>(total);
+            for (int i = 0; i < total; i++)
+            {
+                int v = (i % 10) switch
+                {
+                    0 => 0,
+                    1 => int.MinValue,
+                    2 => int.MaxValue,
+                    3 => -1,
+                    4 => -10,
+                    5 => 12000,
+                    _ => NextInt32(rng)
+                };
+                valBuilder.Append(v);
+            }
+
+            ArrowBuffer validity = BuildValidityBitmap(rng, total, offset, length, nullPattern, garbageTrailingBits, out int nullCount);
+            ArrayData data = new ArrayData(
+                new IntervalType(IntervalUnit.YearMonth),
+                length,
+                unknownNullCount ? -1 : nullCount,
+                offset,
+                new[] { validity, valBuilder.Build() });
+            return new YearMonthIntervalArray(data);
+        }
+
+        private static DurationArray CreateRandomDurationArray(Random rng, DurationType dtype, int length, int offset, int nullPattern, bool unknownNullCount, bool garbageTrailingBits)
+        {
+            int total = offset + length + 3;
+            ArrowBuffer.Builder<long> valBuilder = new ArrowBuffer.Builder<long>(total);
+            for (int i = 0; i < total; i++)
+            {
+                long v = (i % 10) switch
+                {
+                    0 => 0L,
+                    1 => long.MinValue,
+                    2 => long.MaxValue,
+                    3 => -1L,
+                    4 => 9_223_372_022_400_000_000L,
+                    5 => -9_223_372_022_400_000_000L,
+                    _ => NextInt64(rng)
+                };
+                valBuilder.Append(v);
+            }
+
+            ArrowBuffer validity = BuildValidityBitmap(rng, total, offset, length, nullPattern, garbageTrailingBits, out int nullCount);
+            ArrayData data = new ArrayData(
+                dtype,
+                length,
+                unknownNullCount ? -1 : nullCount,
+                offset,
+                new[] { validity, valBuilder.Build() });
+            return new DurationArray(data);
         }
 
         // -----------------------------------------------------------------------

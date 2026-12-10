@@ -21,6 +21,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Apache.Arrow;
 using Apache.Arrow.Ipc;
+using Apache.Arrow.Scalars;
 using Apache.Arrow.Types;
 using AdbcDrivers.Databricks.StatementExecution;
 
@@ -74,7 +75,7 @@ namespace AdbcDrivers.Databricks
     {
         // Max UTF-8 length for "-178956969-11" is 13 bytes; reserve 16 for headroom.
         private const int MaxYearMonthBytes = 16;
-        // Max UTF-8 length for "-106751991167300 04:00:54.000000000" (long.MinValue seconds) is 35 bytes; reserve 36.
+        // Max UTF-8 length for "-106751991167300 15:30:07.000000000" (long.MinValue seconds) is 35 bytes; reserve 36.
         private const int MaxDurationBytes = 36;
         private const int EstimatedYearMonthBytesPerRow = 8;
         private const int EstimatedDurationBytesPerRow = 24;
@@ -90,6 +91,58 @@ namespace AdbcDrivers.Databricks
 
         private static ReadOnlySpan<byte> NineZeros => "000000000"u8;
         private static ReadOnlySpan<byte> SixZeros => "000000"u8;
+
+        private interface IIntervalFormatter<TValue>
+        {
+            int MaxBytesPerRow { get; }
+            int EstimatedBytesPerRow { get; }
+            int WriteUtf8(Span<byte> dest, TValue value);
+        }
+
+        private readonly struct YearMonthFormatter : IIntervalFormatter<YearMonthInterval>
+        {
+            public int MaxBytesPerRow => MaxYearMonthBytes;
+            public int EstimatedBytesPerRow => EstimatedYearMonthBytesPerRow;
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public int WriteUtf8(Span<byte> dest, YearMonthInterval value) => WriteYearMonthUtf8(dest, value.Months);
+        }
+
+        private readonly struct DurationSecondsFormatter : IIntervalFormatter<long>
+        {
+            public int MaxBytesPerRow => MaxDurationBytes;
+            public int EstimatedBytesPerRow => EstimatedDurationBytesPerRow;
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public int WriteUtf8(Span<byte> dest, long value) => WriteDurationSecondsUtf8(dest, value);
+        }
+
+        private readonly struct DurationMillisecondsFormatter : IIntervalFormatter<long>
+        {
+            public int MaxBytesPerRow => MaxDurationBytes;
+            public int EstimatedBytesPerRow => EstimatedDurationBytesPerRow;
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public int WriteUtf8(Span<byte> dest, long value) => WriteDurationMillisecondsUtf8(dest, value);
+        }
+
+        private readonly struct DurationMicrosecondsFormatter : IIntervalFormatter<long>
+        {
+            public int MaxBytesPerRow => MaxDurationBytes;
+            public int EstimatedBytesPerRow => EstimatedDurationBytesPerRow;
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public int WriteUtf8(Span<byte> dest, long value) => WriteDurationMicrosecondsUtf8(dest, value);
+        }
+
+        private readonly struct DurationNanosecondsFormatter : IIntervalFormatter<long>
+        {
+            public int MaxBytesPerRow => MaxDurationBytes;
+            public int EstimatedBytesPerRow => EstimatedDurationBytesPerRow;
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public int WriteUtf8(Span<byte> dest, long value) => WriteDurationNanosecondsUtf8(dest, value);
+        }
 
         private readonly IArrowArrayStream _inner;
         private readonly Schema _schema;
@@ -192,12 +245,43 @@ namespace AdbcDrivers.Databricks
 
             if (array is YearMonthIntervalArray ymArray)
             {
-                return SerializeYearMonthArray(ymArray);
+                return SerializeValues<YearMonthInterval, YearMonthFormatter>(
+                    ymArray.Values,
+                    ymArray.NullBitmapBuffer,
+                    ymArray.NullCount,
+                    ymArray.Offset);
             }
 
             if (array is DurationArray durationArray)
             {
-                return SerializeDurationArray(durationArray);
+                TimeUnit unit = ((DurationType)durationArray.Data.DataType).Unit;
+                switch (unit)
+                {
+                    case TimeUnit.Second:
+                        return SerializeValues<long, DurationSecondsFormatter>(
+                            durationArray.Values,
+                            durationArray.NullBitmapBuffer,
+                            durationArray.NullCount,
+                            durationArray.Offset);
+                    case TimeUnit.Millisecond:
+                        return SerializeValues<long, DurationMillisecondsFormatter>(
+                            durationArray.Values,
+                            durationArray.NullBitmapBuffer,
+                            durationArray.NullCount,
+                            durationArray.Offset);
+                    case TimeUnit.Nanosecond:
+                        return SerializeValues<long, DurationNanosecondsFormatter>(
+                            durationArray.Values,
+                            durationArray.NullBitmapBuffer,
+                            durationArray.NullCount,
+                            durationArray.Offset);
+                    default: // Microsecond (Databricks SEA default) and unknown units
+                        return SerializeValues<long, DurationMicrosecondsFormatter>(
+                            durationArray.Values,
+                            durationArray.NullBitmapBuffer,
+                            durationArray.NullCount,
+                            durationArray.Offset);
+                }
             }
 
             // The column was detected as INTERVAL via SqlName metadata but the
@@ -207,23 +291,32 @@ namespace AdbcDrivers.Databricks
             return BuildAllNullStringArray(length);
         }
 
-        private StringArray SerializeYearMonthArray(YearMonthIntervalArray ymArray)
+        private StringArray SerializeValues<TValue, TFormatter>(
+            ReadOnlySpan<TValue> values,
+            ArrowBuffer sourceNullBitmap,
+            int sourceNullCount,
+            int sourceOffset)
+            where TFormatter : struct, IIntervalFormatter<TValue>
         {
-            int length = ymArray.Length;
-            bool hasNullBitmap = !ymArray.NullBitmapBuffer.IsEmpty && ymArray.NullCount != 0;
-            if (hasNullBitmap && ymArray.NullCount == length)
+            int length = values.Length;
+            bool hasNullBitmap = !sourceNullBitmap.IsEmpty && sourceNullCount != 0;
+            if (hasNullBitmap && sourceNullCount == length)
             {
                 return BuildAllNullStringArray(length);
             }
 
-            ReadOnlySpan<Apache.Arrow.Scalars.YearMonthInterval> values = ymArray.Values;
-            ArrowBuffer.Builder<int> offsetBuilder = RentOffsetBuilder(length + 1);
-            ArrowBuffer.Builder<byte> dataBuilder = RentDataBuilder(EstimateByteCapacity(length, EstimatedYearMonthBytesPerRow));
+            TFormatter formatter = default;
+            int maxRowBytes = formatter.MaxBytesPerRow;
+            int estimatedBytes = EstimateByteCapacity(length, formatter.EstimatedBytesPerRow);
+
+            ArrowBuffer.Builder<int> offsetBuilder = RentBuilder(ref _offsetBuilder, length + 1);
+            ArrowBuffer.Builder<byte> dataBuilder = RentBuilder(ref _dataBuilder, estimatedBytes);
 
             offsetBuilder.Resize(length + 1);
             Span<int> offsets = offsetBuilder.Span.Slice(0, length + 1);
-            int initialDataLen = Math.Max(MaxYearMonthBytes, EstimateByteCapacity(length, EstimatedYearMonthBytesPerRow));
+            int initialDataLen = Math.Max(maxRowBytes, estimatedBytes);
             dataBuilder.Resize(initialDataLen);
+            // Slice to Length (not Capacity): ArrowBuffer.Builder.Resize only copies [0..Length) on grow.
             Span<byte> dest = dataBuilder.Span.Slice(0, dataBuilder.Length);
 
             int pos = 0;
@@ -234,21 +327,20 @@ namespace AdbcDrivers.Databricks
             {
                 for (int i = 0; i < length; i++)
                 {
-                    if (pos + MaxYearMonthBytes > dest.Length)
+                    if (pos + maxRowBytes > dest.Length)
                     {
-                        dest = GrowDataBuffer(dataBuilder, pos, MaxYearMonthBytes);
+                        dest = GrowDataBuffer(dataBuilder, pos, maxRowBytes);
                     }
-                    pos += WriteYearMonthUtf8(dest.Slice(pos), values[i].Months);
+                    pos += formatter.WriteUtf8(dest.Slice(pos), values[i]);
                     offsets[i + 1] = pos;
                 }
             }
             else
             {
-                ReadOnlySpan<byte> nullBitmap = ymArray.NullBitmapBuffer.Span;
-                int srcOffset = ymArray.Offset;
+                ReadOnlySpan<byte> nullBitmap = sourceNullBitmap.Span;
                 for (int i = 0; i < length; i++)
                 {
-                    int bitIndex = srcOffset + i;
+                    int bitIndex = sourceOffset + i;
                     if ((nullBitmap[bitIndex >> 3] & (1 << (bitIndex & 7))) == 0)
                     {
                         nullCount++;
@@ -256,11 +348,11 @@ namespace AdbcDrivers.Databricks
                         continue;
                     }
 
-                    if (pos + MaxYearMonthBytes > dest.Length)
+                    if (pos + maxRowBytes > dest.Length)
                     {
-                        dest = GrowDataBuffer(dataBuilder, pos, MaxYearMonthBytes);
+                        dest = GrowDataBuffer(dataBuilder, pos, maxRowBytes);
                     }
-                    pos += WriteYearMonthUtf8(dest.Slice(pos), values[i].Months);
+                    pos += formatter.WriteUtf8(dest.Slice(pos), values[i]);
                     offsets[i + 1] = pos;
                 }
             }
@@ -269,173 +361,8 @@ namespace AdbcDrivers.Databricks
                 length,
                 pos,
                 nullCount,
-                hasNullBitmap ? ymArray.NullBitmapBuffer.Span : ReadOnlySpan<byte>.Empty,
-                ymArray.Offset,
-                offsetBuilder,
-                dataBuilder);
-        }
-
-        private StringArray SerializeDurationArray(DurationArray durationArray)
-        {
-            int length = durationArray.Length;
-            bool hasNullBitmap = !durationArray.NullBitmapBuffer.IsEmpty && durationArray.NullCount != 0;
-            if (hasNullBitmap && durationArray.NullCount == length)
-            {
-                return BuildAllNullStringArray(length);
-            }
-
-            TimeUnit unit = ((DurationType)durationArray.Data.DataType).Unit;
-            ReadOnlySpan<long> values = durationArray.Values;
-            ArrowBuffer.Builder<int> offsetBuilder = RentOffsetBuilder(length + 1);
-            ArrowBuffer.Builder<byte> dataBuilder = RentDataBuilder(EstimateByteCapacity(length, EstimatedDurationBytesPerRow));
-
-            offsetBuilder.Resize(length + 1);
-            Span<int> offsets = offsetBuilder.Span.Slice(0, length + 1);
-            int initialDataLen = Math.Max(MaxDurationBytes, EstimateByteCapacity(length, EstimatedDurationBytesPerRow));
-            dataBuilder.Resize(initialDataLen);
-            Span<byte> dest = dataBuilder.Span.Slice(0, dataBuilder.Length);
-
-            int pos = 0;
-            int nullCount = 0;
-            offsets[0] = 0;
-
-            if (!hasNullBitmap)
-            {
-                switch (unit)
-                {
-                    case TimeUnit.Second:
-                        for (int i = 0; i < length; i++)
-                        {
-                            if (pos + MaxDurationBytes > dest.Length)
-                            {
-                                dest = GrowDataBuffer(dataBuilder, pos, MaxDurationBytes);
-                            }
-                            pos += WriteDurationSecondsUtf8(dest.Slice(pos), values[i]);
-                            offsets[i + 1] = pos;
-                        }
-                        break;
-                    case TimeUnit.Millisecond:
-                        for (int i = 0; i < length; i++)
-                        {
-                            if (pos + MaxDurationBytes > dest.Length)
-                            {
-                                dest = GrowDataBuffer(dataBuilder, pos, MaxDurationBytes);
-                            }
-                            pos += WriteDurationMillisecondsUtf8(dest.Slice(pos), values[i]);
-                            offsets[i + 1] = pos;
-                        }
-                        break;
-                    case TimeUnit.Nanosecond:
-                        for (int i = 0; i < length; i++)
-                        {
-                            if (pos + MaxDurationBytes > dest.Length)
-                            {
-                                dest = GrowDataBuffer(dataBuilder, pos, MaxDurationBytes);
-                            }
-                            pos += WriteDurationNanosecondsUtf8(dest.Slice(pos), values[i]);
-                            offsets[i + 1] = pos;
-                        }
-                        break;
-                    default: // Microsecond (Databricks SEA default) and unknown units
-                        for (int i = 0; i < length; i++)
-                        {
-                            if (pos + MaxDurationBytes > dest.Length)
-                            {
-                                dest = GrowDataBuffer(dataBuilder, pos, MaxDurationBytes);
-                            }
-                            pos += WriteDurationMicrosecondsUtf8(dest.Slice(pos), values[i]);
-                            offsets[i + 1] = pos;
-                        }
-                        break;
-                }
-            }
-            else
-            {
-                ReadOnlySpan<byte> nullBitmap = durationArray.NullBitmapBuffer.Span;
-                int srcOffset = durationArray.Offset;
-                switch (unit)
-                {
-                    case TimeUnit.Second:
-                        for (int i = 0; i < length; i++)
-                        {
-                            int bitIndex = srcOffset + i;
-                            if ((nullBitmap[bitIndex >> 3] & (1 << (bitIndex & 7))) == 0)
-                            {
-                                nullCount++;
-                                offsets[i + 1] = pos;
-                                continue;
-                            }
-                            if (pos + MaxDurationBytes > dest.Length)
-                            {
-                                dest = GrowDataBuffer(dataBuilder, pos, MaxDurationBytes);
-                            }
-                            pos += WriteDurationSecondsUtf8(dest.Slice(pos), values[i]);
-                            offsets[i + 1] = pos;
-                        }
-                        break;
-                    case TimeUnit.Millisecond:
-                        for (int i = 0; i < length; i++)
-                        {
-                            int bitIndex = srcOffset + i;
-                            if ((nullBitmap[bitIndex >> 3] & (1 << (bitIndex & 7))) == 0)
-                            {
-                                nullCount++;
-                                offsets[i + 1] = pos;
-                                continue;
-                            }
-                            if (pos + MaxDurationBytes > dest.Length)
-                            {
-                                dest = GrowDataBuffer(dataBuilder, pos, MaxDurationBytes);
-                            }
-                            pos += WriteDurationMillisecondsUtf8(dest.Slice(pos), values[i]);
-                            offsets[i + 1] = pos;
-                        }
-                        break;
-                    case TimeUnit.Nanosecond:
-                        for (int i = 0; i < length; i++)
-                        {
-                            int bitIndex = srcOffset + i;
-                            if ((nullBitmap[bitIndex >> 3] & (1 << (bitIndex & 7))) == 0)
-                            {
-                                nullCount++;
-                                offsets[i + 1] = pos;
-                                continue;
-                            }
-                            if (pos + MaxDurationBytes > dest.Length)
-                            {
-                                dest = GrowDataBuffer(dataBuilder, pos, MaxDurationBytes);
-                            }
-                            pos += WriteDurationNanosecondsUtf8(dest.Slice(pos), values[i]);
-                            offsets[i + 1] = pos;
-                        }
-                        break;
-                    default: // Microsecond (Databricks SEA default) and unknown units
-                        for (int i = 0; i < length; i++)
-                        {
-                            int bitIndex = srcOffset + i;
-                            if ((nullBitmap[bitIndex >> 3] & (1 << (bitIndex & 7))) == 0)
-                            {
-                                nullCount++;
-                                offsets[i + 1] = pos;
-                                continue;
-                            }
-                            if (pos + MaxDurationBytes > dest.Length)
-                            {
-                                dest = GrowDataBuffer(dataBuilder, pos, MaxDurationBytes);
-                            }
-                            pos += WriteDurationMicrosecondsUtf8(dest.Slice(pos), values[i]);
-                            offsets[i + 1] = pos;
-                        }
-                        break;
-                }
-            }
-
-            return FinishStringArray(
-                length,
-                pos,
-                nullCount,
-                hasNullBitmap ? durationArray.NullBitmapBuffer.Span : ReadOnlySpan<byte>.Empty,
-                durationArray.Offset,
+                hasNullBitmap ? sourceNullBitmap.Span : ReadOnlySpan<byte>.Empty,
+                sourceOffset,
                 offsetBuilder,
                 dataBuilder);
         }
@@ -450,7 +377,7 @@ namespace AdbcDrivers.Databricks
             ArrowBuffer.Builder<byte> dataBuilder)
         {
             ArrowBuffer valueOffsetsBuffer = offsetBuilder.Build();
-            ReturnOffsetBuilder(offsetBuilder);
+            ReturnBuilder(ref _offsetBuilder, offsetBuilder, MaxRetainedOffsetCapacity);
 
             ArrowBuffer dataBuffer;
             if (dataBytesWritten == 0)
@@ -462,7 +389,7 @@ namespace AdbcDrivers.Databricks
                 dataBuilder.Resize(dataBytesWritten);
                 dataBuffer = dataBuilder.Build();
             }
-            ReturnDataBuilder(dataBuilder);
+            ReturnBuilder(ref _dataBuilder, dataBuilder, MaxRetainedByteCapacity);
 
             ArrowBuffer nullBitmapBuffer = nullCount == 0
                 ? ArrowBuffer.Empty
@@ -474,7 +401,7 @@ namespace AdbcDrivers.Databricks
         private ArrowBuffer BuildNullBitmap(ReadOnlySpan<byte> source, int sourceOffset, int length)
         {
             int byteCount = BitUtility.ByteCount(length);
-            ArrowBuffer.Builder<byte> bitmapBuilder = RentBitmapBuilder(byteCount);
+            ArrowBuffer.Builder<byte> bitmapBuilder = RentBuilder(ref _bitmapBuilder, byteCount);
             bitmapBuilder.Resize(byteCount);
             Span<byte> dst = bitmapBuilder.Span.Slice(0, byteCount);
 
@@ -504,34 +431,34 @@ namespace AdbcDrivers.Databricks
             }
 
             ArrowBuffer result = bitmapBuilder.Build();
-            ReturnBitmapBuilder(bitmapBuilder);
+            ReturnBuilder(ref _bitmapBuilder, bitmapBuilder, MaxRetainedBitmapCapacity);
             return result;
         }
 
         private StringArray BuildEmptyStringArray()
         {
-            ArrowBuffer.Builder<int> offsetBuilder = RentOffsetBuilder(1);
+            ArrowBuffer.Builder<int> offsetBuilder = RentBuilder(ref _offsetBuilder, 1);
             offsetBuilder.Resize(1);
             offsetBuilder.Span[0] = 0;
             ArrowBuffer offsets = offsetBuilder.Build();
-            ReturnOffsetBuilder(offsetBuilder);
+            ReturnBuilder(ref _offsetBuilder, offsetBuilder, MaxRetainedOffsetCapacity);
             return new StringArray(0, offsets, ArrowBuffer.Empty, ArrowBuffer.Empty, 0);
         }
 
         private StringArray BuildAllNullStringArray(int length)
         {
-            ArrowBuffer.Builder<int> offsetBuilder = RentOffsetBuilder(length + 1);
+            ArrowBuffer.Builder<int> offsetBuilder = RentBuilder(ref _offsetBuilder, length + 1);
             offsetBuilder.Resize(length + 1);
             offsetBuilder.Span.Slice(0, length + 1).Clear();
             ArrowBuffer offsets = offsetBuilder.Build();
-            ReturnOffsetBuilder(offsetBuilder);
+            ReturnBuilder(ref _offsetBuilder, offsetBuilder, MaxRetainedOffsetCapacity);
 
             int byteCount = BitUtility.ByteCount(length);
-            ArrowBuffer.Builder<byte> bitmapBuilder = RentBitmapBuilder(byteCount);
+            ArrowBuffer.Builder<byte> bitmapBuilder = RentBuilder(ref _bitmapBuilder, byteCount);
             bitmapBuilder.Resize(byteCount);
             bitmapBuilder.Span.Slice(0, byteCount).Clear();
             ArrowBuffer nullBitmap = bitmapBuilder.Build();
-            ReturnBitmapBuilder(bitmapBuilder);
+            ReturnBuilder(ref _bitmapBuilder, bitmapBuilder, MaxRetainedBitmapCapacity);
 
             return new StringArray(length, offsets, ArrowBuffer.Empty, nullBitmap, length);
         }
@@ -560,66 +487,22 @@ namespace AdbcDrivers.Databricks
             return builder.Span.Slice(0, builder.Length);
         }
 
-        private ArrowBuffer.Builder<int> RentOffsetBuilder(int initialCapacity)
+        private static ArrowBuffer.Builder<T> RentBuilder<T>(ref ArrowBuffer.Builder<T>? slot, int initialCapacity)
+            where T : struct
         {
-            ArrowBuffer.Builder<int>? builder = _offsetBuilder;
-            _offsetBuilder = null;
-            if (builder == null)
-            {
-                return new ArrowBuffer.Builder<int>(initialCapacity);
-            }
-            builder.Clear();
-            return builder;
+            ArrowBuffer.Builder<T>? builder = slot;
+            slot = null;
+            return builder ?? new ArrowBuffer.Builder<T>(initialCapacity);
         }
 
-        private void ReturnOffsetBuilder(ArrowBuffer.Builder<int> builder)
+        private void ReturnBuilder<T>(ref ArrowBuffer.Builder<T>? slot, ArrowBuffer.Builder<T> builder, int maxRetainedCapacity)
+            where T : struct
         {
-            if (!_disposed && builder.Capacity <= MaxRetainedOffsetCapacity)
+            if (!_disposed && builder.Capacity <= maxRetainedCapacity)
             {
-                builder.Clear();
-                _offsetBuilder = builder;
-            }
-        }
-
-        private ArrowBuffer.Builder<byte> RentDataBuilder(int initialCapacity)
-        {
-            ArrowBuffer.Builder<byte>? builder = _dataBuilder;
-            _dataBuilder = null;
-            if (builder == null)
-            {
-                return new ArrowBuffer.Builder<byte>(initialCapacity);
-            }
-            builder.Clear();
-            return builder;
-        }
-
-        private void ReturnDataBuilder(ArrowBuffer.Builder<byte> builder)
-        {
-            if (!_disposed && builder.Capacity <= MaxRetainedByteCapacity)
-            {
-                builder.Clear();
-                _dataBuilder = builder;
-            }
-        }
-
-        private ArrowBuffer.Builder<byte> RentBitmapBuilder(int initialCapacity)
-        {
-            ArrowBuffer.Builder<byte>? builder = _bitmapBuilder;
-            _bitmapBuilder = null;
-            if (builder == null)
-            {
-                return new ArrowBuffer.Builder<byte>(initialCapacity);
-            }
-            builder.Clear();
-            return builder;
-        }
-
-        private void ReturnBitmapBuilder(ArrowBuffer.Builder<byte> builder)
-        {
-            if (!_disposed && builder.Capacity <= MaxRetainedBitmapCapacity)
-            {
-                builder.Clear();
-                _bitmapBuilder = builder;
+                // Resize(0) resets Length without ArrowBuffer.Builder.Clear()'s O(capacity) memset.
+                builder.Resize(0);
+                slot = builder;
             }
         }
 
@@ -647,7 +530,7 @@ namespace AdbcDrivers.Databricks
             uint years = abs / 12u;
             uint months = abs - (years * 12u);
 
-            pos += WriteUInt32Ascii(dest.Slice(pos), years);
+            pos += WriteUInt64Ascii(dest.Slice(pos), years);
             dest[pos++] = (byte)'-';
             if (months < 10u)
             {
@@ -665,7 +548,7 @@ namespace AdbcDrivers.Databricks
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static int WriteDurationSecondsUtf8(Span<byte> dest, long rawValue)
         {
-            int pos = WriteDurationSignAndDays(dest, rawValue, out ulong abs);
+            int pos = WriteDurationSign(dest, rawValue, out ulong abs);
             ulong days = abs / 86_400UL;
             int remainderSeconds = (int)(abs - (days * 86_400UL));
 
@@ -679,7 +562,7 @@ namespace AdbcDrivers.Databricks
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static int WriteDurationMillisecondsUtf8(Span<byte> dest, long rawValue)
         {
-            int pos = WriteDurationSignAndDays(dest, rawValue, out ulong abs);
+            int pos = WriteDurationSign(dest, rawValue, out ulong abs);
             ulong wholeSeconds = abs / 1_000UL;
             int subMs = (int)(abs - (wholeSeconds * 1_000UL));
             ulong days = wholeSeconds / 86_400UL;
@@ -702,7 +585,7 @@ namespace AdbcDrivers.Databricks
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static int WriteDurationMicrosecondsUtf8(Span<byte> dest, long rawValue)
         {
-            int pos = WriteDurationSignAndDays(dest, rawValue, out ulong abs);
+            int pos = WriteDurationSign(dest, rawValue, out ulong abs);
             ulong wholeSeconds = abs / 1_000_000UL;
             int subUs = (int)(abs - (wholeSeconds * 1_000_000UL));
             ulong days = wholeSeconds / 86_400UL;
@@ -735,7 +618,7 @@ namespace AdbcDrivers.Databricks
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static int WriteDurationNanosecondsUtf8(Span<byte> dest, long rawValue)
         {
-            int pos = WriteDurationSignAndDays(dest, rawValue, out ulong abs);
+            int pos = WriteDurationSign(dest, rawValue, out ulong abs);
             ulong wholeSeconds = abs / 1_000_000_000UL;
             int subNs = (int)(abs - (wholeSeconds * 1_000_000_000UL));
             ulong days = wholeSeconds / 86_400UL;
@@ -770,7 +653,7 @@ namespace AdbcDrivers.Databricks
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static int WriteDurationSignAndDays(Span<byte> dest, long rawValue, out ulong abs)
+        private static int WriteDurationSign(Span<byte> dest, long rawValue, out ulong abs)
         {
             // Derive (wholeSeconds, subNanos) directly in the source unit to avoid intermediate
             // nanosecond overflow. Preserve the long.MinValue clamp to long.MaxValue.
@@ -808,69 +691,6 @@ namespace AdbcDrivers.Databricks
             suffix[7] = table[si];
             suffix[8] = table[si + 1];
             suffix[9] = (byte)'.';
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static int WriteUInt32Ascii(Span<byte> dest, uint value)
-        {
-            if (value < 10u)
-            {
-                dest[0] = (byte)('0' + value);
-                return 1;
-            }
-            if (value < 100u)
-            {
-                int idx = (int)value * 2;
-                ReadOnlySpan<byte> table = TwoDigitTable;
-                dest[0] = table[idx];
-                dest[1] = table[idx + 1];
-                return 2;
-            }
-            if (value < 1000u)
-            {
-                uint d0 = value / 100u;
-                int idx = (int)(value - (d0 * 100u)) * 2;
-                ReadOnlySpan<byte> table = TwoDigitTable;
-                dest[0] = (byte)('0' + d0);
-                dest[1] = table[idx];
-                dest[2] = table[idx + 1];
-                return 3;
-            }
-
-            return WriteUInt32AsciiSlow(dest, value);
-        }
-
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        private static int WriteUInt32AsciiSlow(Span<byte> dest, uint value)
-        {
-            Span<byte> tmp = stackalloc byte[10];
-            int pos = 10;
-            ReadOnlySpan<byte> digits = TwoDigitTable;
-            while (value >= 100u)
-            {
-                uint q = value / 100u;
-                int rem = (int)(value - (q * 100u));
-                value = q;
-                int idx = rem * 2;
-                pos -= 2;
-                tmp[pos] = digits[idx];
-                tmp[pos + 1] = digits[idx + 1];
-            }
-            if (value >= 10u)
-            {
-                int idx = (int)value * 2;
-                pos -= 2;
-                tmp[pos] = digits[idx];
-                tmp[pos + 1] = digits[idx + 1];
-            }
-            else
-            {
-                tmp[--pos] = (byte)('0' + value);
-            }
-
-            int len = 10 - pos;
-            tmp.Slice(pos, len).CopyTo(dest);
-            return len;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
