@@ -27,8 +27,6 @@ namespace AdbcDrivers.Databricks.StatementExecution
 {
     internal static class NativeMetadataResultBuilder
     {
-        private static readonly byte[] s_defaultTableTypeUtf8 = Encoding.UTF8.GetBytes("TABLE");
-
         private readonly struct BatchSlice
         {
             internal BatchSlice(NativeMetadataColumns columns, string? sourceCatalog, int[]? keptIndices, int rowCount)
@@ -56,53 +54,114 @@ namespace AdbcDrivers.Databricks.StatementExecution
             IReadOnlyCollection<string>? tableTypes = null,
             string? parentCatalog = null, string? parentSchema = null, string? parentTable = null)
         {
-            if (operation == MetadataOperation.GetTables)
+            if (operation == MetadataOperation.GetColumns)
             {
-                return BuildSortedTables(results, schema, tableTypes);
+                return BuildColumns(results, schema);
             }
 
-            List<BatchSlice> slices = CollectSlices(
-                results, schema, operation, parentCatalog, parentSchema, parentTable, out int totalRows);
+            List<NativeMetadataRow> rows = MetadataRowReader.NativeRows(
+                results, schema, operation, tableTypes, parentCatalog, parentSchema, parentTable);
+            List<IArrowArray> arrays = new List<IArrowArray>(schema.FieldsList.Count);
+            foreach (Field field in schema.FieldsList)
+            {
+                switch (field.DataType.TypeId)
+                {
+                    case ArrowTypeId.String:
+                        StringArray.Builder strings = new StringArray.Builder();
+                        foreach (NativeMetadataRow row in rows)
+                        {
+                            string? value = row.String(field.Name);
+                            if ((field.Name == "TABLE_CATALOG" && operation == MetadataOperation.GetSchemas) ||
+                                (field.Name == "TABLE_CAT" && operation == MetadataOperation.GetTables))
+                                value ??= row.SourceCatalog ?? "";
+                            if (field.Name == "TABLE_TYPE" && operation == MetadataOperation.GetTables)
+                                value = MetadataRowReader.DefaultTableType(value);
+                            if (value == null) strings.AppendNull(); else strings.Append(value);
+                        }
+                        arrays.Add(strings.Build());
+                        break;
 
+                    case ArrowTypeId.Int8:
+                        Int8Array.Builder int8 = new Int8Array.Builder();
+                        arrays.Add(BuildIntegers(rows, field.Name,
+                            value => int8.Append(value.HasValue ? checked((sbyte)value.Value) : (sbyte?)null),
+                            () => int8.Build()));
+                        break;
+
+                    case ArrowTypeId.Int16:
+                        Int16Array.Builder int16 = new Int16Array.Builder();
+                        arrays.Add(BuildIntegers(rows, field.Name,
+                            value => int16.Append(value.HasValue ? checked((short)value.Value) : (short?)null),
+                            () => int16.Build()));
+                        break;
+
+                    case ArrowTypeId.Int32:
+                        Int32Array.Builder int32 = new Int32Array.Builder();
+                        arrays.Add(BuildIntegers(rows, field.Name,
+                            value => int32.Append(value.HasValue ? checked((int)value.Value) : (int?)null),
+                            () => int32.Build()));
+                        break;
+
+                    case ArrowTypeId.Int64:
+                        Int64Array.Builder int64 = new Int64Array.Builder();
+                        arrays.Add(BuildIntegers(rows, field.Name,
+                            value => int64.Append(value), () => int64.Build()));
+                        break;
+
+                    default:
+                        throw new DatabricksException($"Unsupported native metadata field type: {field.DataType}");
+                }
+            }
+
+            return new QueryResult(rows.Count, new HiveInfoArrowStream(schema, arrays.ToArray()));
+        }
+
+        private static IArrowArray BuildIntegers(
+            IReadOnlyList<NativeMetadataRow> rows, string field,
+            Action<long?> append, Func<IArrowArray> build)
+        {
+            foreach (NativeMetadataRow row in rows)
+                append(row.Integer(field));
+            return build();
+        }
+
+        private static QueryResult BuildColumns(IReadOnlyList<MetadataBatches> results, Schema schema)
+        {
+            List<BatchSlice> slices = CollectColumnSlices(results, schema, out int totalRows);
             IReadOnlyList<Field> fields = schema.FieldsList;
             IArrowArray[] arrays = new IArrowArray[fields.Count];
 
             if (totalRows == 0)
             {
                 for (int fieldIndex = 0; fieldIndex < fields.Count; fieldIndex++)
-                {
                     arrays[fieldIndex] = CreateEmptyArray(fields[fieldIndex].DataType);
-                }
                 return new QueryResult(0, new HiveInfoArrowStream(schema, arrays));
             }
 
-            if (operation == MetadataOperation.GetColumns)
+            int typeNameIndex = -1;
+            int baseTypeNameIndex = -1;
+            int columnSizeIndex = -1;
+            int decimalDigitsIndex = -1;
+
+            for (int i = 0; i < fields.Count; i++)
             {
-                int typeNameIndex = -1;
-                int baseTypeNameIndex = -1;
-                int columnSizeIndex = -1;
-                int decimalDigitsIndex = -1;
+                Field field = fields[i];
+                if (field.Name == "TYPE_NAME")
+                    typeNameIndex = i;
+                else if (field.Name == "BASE_TYPE_NAME" && field.DataType.TypeId == ArrowTypeId.String)
+                    baseTypeNameIndex = i;
+                else if (field.Name == "COLUMN_SIZE" && IsIntegerType(field.DataType.TypeId))
+                    columnSizeIndex = i;
+                else if (field.Name == "DECIMAL_DIGITS" && IsIntegerType(field.DataType.TypeId))
+                    decimalDigitsIndex = i;
+            }
 
-                for (int i = 0; i < fields.Count; i++)
-                {
-                    Field field = fields[i];
-                    if (field.Name == "TYPE_NAME")
-                        typeNameIndex = i;
-                    else if (field.Name == "BASE_TYPE_NAME" && field.DataType.TypeId == ArrowTypeId.String)
-                        baseTypeNameIndex = i;
-                    else if (field.Name == "COLUMN_SIZE" && IsIntegerType(field.DataType.TypeId))
-                        columnSizeIndex = i;
-                    else if (field.Name == "DECIMAL_DIGITS" && IsIntegerType(field.DataType.TypeId))
-                        decimalDigitsIndex = i;
-                }
-
-                if (typeNameIndex >= 0 && (baseTypeNameIndex >= 0 || columnSizeIndex >= 0 || decimalDigitsIndex >= 0))
-                {
-                    BuildGetColumnsDerivedArrays(
-                        slices, fields, totalRows,
-                        typeNameIndex, baseTypeNameIndex, columnSizeIndex, decimalDigitsIndex,
-                        arrays);
-                }
+            if (typeNameIndex >= 0 && (baseTypeNameIndex >= 0 || columnSizeIndex >= 0 || decimalDigitsIndex >= 0))
+            {
+                BuildColumnsDerivedArrays(
+                    slices, fields, totalRows,
+                    typeNameIndex, baseTypeNameIndex, columnSizeIndex, decimalDigitsIndex,
+                    arrays);
             }
 
             for (int fieldIndex = 0; fieldIndex < fields.Count; fieldIndex++)
@@ -114,12 +173,8 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 switch (field.DataType.TypeId)
                 {
                     case ArrowTypeId.String:
-                        bool needsCatalogFallback =
-                            (field.Name == "TABLE_CATALOG" && operation == MetadataOperation.GetSchemas) ||
-                            (field.Name == "TABLE_CAT" && operation == MetadataOperation.GetColumns);
-                        arrays[fieldIndex] = needsCatalogFallback && HasAnyNull(slices, fieldIndex)
-                            ? BuildCatalogFallbackStringArray(slices, fieldIndex, totalRows)
-                            : BuildPassThroughStringArray(slices, fieldIndex, totalRows);
+                        bool applyCatalogFallback = field.Name == "TABLE_CAT" && HasAnyNull(slices, fieldIndex);
+                        arrays[fieldIndex] = BuildStringArray(slices, fieldIndex, totalRows, applyCatalogFallback);
                         break;
 
                     case ArrowTypeId.Int8:
@@ -158,26 +213,10 @@ namespace AdbcDrivers.Databricks.StatementExecution
             return new QueryResult(totalRows, new HiveInfoArrowStream(schema, arrays));
         }
 
-        private static List<BatchSlice> CollectSlices(
-            IReadOnlyList<MetadataBatches> results, Schema schema, MetadataOperation operation,
-            string? parentCatalog, string? parentSchema, string? parentTable, out int totalRows)
+        private static List<BatchSlice> CollectColumnSlices(
+            IReadOnlyList<MetadataBatches> results, Schema schema, out int totalRows)
         {
-            string? catalogFieldName = operation switch
-            {
-                MetadataOperation.GetCatalogs => "TABLE_CAT",
-                MetadataOperation.GetSchemas => "TABLE_CATALOG",
-                MetadataOperation.GetColumns => "TABLE_CAT",
-                _ => null,
-            };
-
-            IReadOnlyList<Field> fields = schema.FieldsList;
-            int catalogFieldIndex = catalogFieldName != null ? FindFieldIndex(fields, catalogFieldName) : -1;
-            bool filterParent = operation == MetadataOperation.GetCrossReference &&
-                (parentCatalog != null || parentSchema != null || parentTable != null);
-            int pkCatIndex = filterParent ? FindFieldIndex(fields, "PKTABLE_CAT") : -1;
-            int pkSchemIndex = filterParent ? FindFieldIndex(fields, "PKTABLE_SCHEM") : -1;
-            int pkTableIndex = filterParent ? FindFieldIndex(fields, "PKTABLE_NAME") : -1;
-
+            int catalogFieldIndex = FindFieldIndex(schema.FieldsList, "TABLE_CAT");
             List<BatchSlice> slices = new List<BatchSlice>();
             totalRows = 0;
 
@@ -193,43 +232,26 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 for (int b = 0; b < batches.Count; b++)
                 {
                     RecordBatch batch = batches[b];
-                    NativeMetadataColumns columns = new NativeMetadataColumns(batch, schema, operation);
+                    NativeMetadataColumns columns = new NativeMetadataColumns(batch, schema, MetadataOperation.GetColumns);
                     int length = batch.Length;
                     if (length == 0)
                         continue;
 
-                    if (!filterCatalog && !filterParent)
+                    if (!filterCatalog)
                     {
                         slices.Add(new BatchSlice(columns, sourceCatalog, null, length));
                         totalRows += length;
                         continue;
                     }
 
-                    StringArray? catalogArray = filterCatalog ? (StringArray)columns.Column(catalogFieldIndex)! : null;
-                    StringArray? pkCatArray = filterParent && pkCatIndex >= 0 ? (StringArray)columns.Column(pkCatIndex)! : null;
-                    StringArray? pkSchemArray = filterParent && pkSchemIndex >= 0 ? (StringArray)columns.Column(pkSchemIndex)! : null;
-                    StringArray? pkTableArray = filterParent && pkTableIndex >= 0 ? (StringArray)columns.Column(pkTableIndex)! : null;
-
+                    StringArray catalogArray = (StringArray)columns.Column(catalogFieldIndex)!;
                     int[] kept = new int[length];
                     int keptCount = 0;
                     for (int row = 0; row < length; row++)
                     {
-                        if (catalogArray != null)
-                        {
-                            string? actualCatalog = catalogArray.IsNull(row) ? sourceCatalog : catalogArray.GetString(row);
-                            if (!MetadataRowReader.MatchesCatalog(result.CatalogFilter, actualCatalog))
-                                continue;
-                        }
-                        if (filterParent)
-                        {
-                            string? actualPkCat = pkCatArray == null || pkCatArray.IsNull(row) ? null : pkCatArray.GetString(row);
-                            string? actualPkSchem = pkSchemArray == null || pkSchemArray.IsNull(row) ? null : pkSchemArray.GetString(row);
-                            string? actualPkTable = pkTableArray == null || pkTableArray.IsNull(row) ? null : pkTableArray.GetString(row);
-                            if (!MetadataRowReader.MatchesParent(parentCatalog, parentSchema, parentTable,
-                                actualPkCat, actualPkSchem, actualPkTable))
-                                continue;
-                        }
-                        kept[keptCount++] = row;
+                        string? actualCatalog = catalogArray.IsNull(row) ? sourceCatalog : catalogArray.GetString(row);
+                        if (MetadataRowReader.MatchesCatalog(result.CatalogFilter, actualCatalog))
+                            kept[keptCount++] = row;
                     }
 
                     if (keptCount == 0)
@@ -243,203 +265,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
             return slices;
         }
 
-        private static QueryResult BuildSortedTables(
-            IReadOnlyList<MetadataBatches> results, Schema schema, IReadOnlyCollection<string>? tableTypes)
-        {
-            List<NativeMetadataRow> rows = MetadataRowReader.NativeRows(
-                results, schema, MetadataOperation.GetTables, tableTypes);
-
-            IReadOnlyList<Field> fields = schema.FieldsList;
-            IArrowArray[] arrays = new IArrowArray[fields.Count];
-            int totalRows = rows.Count;
-
-            if (totalRows == 0)
-            {
-                for (int fieldIndex = 0; fieldIndex < fields.Count; fieldIndex++)
-                {
-                    arrays[fieldIndex] = CreateEmptyArray(fields[fieldIndex].DataType);
-                }
-                return new QueryResult(0, new HiveInfoArrowStream(schema, arrays));
-            }
-
-            for (int fieldIndex = 0; fieldIndex < fields.Count; fieldIndex++)
-            {
-                Field field = fields[fieldIndex];
-                if (field.DataType.TypeId != ArrowTypeId.String)
-                {
-                    arrays[fieldIndex] = BuildSortedIntegerArray(rows, fieldIndex, field.DataType);
-                    continue;
-                }
-
-                bool isTableCat = field.Name == "TABLE_CAT";
-                bool isTableType = field.Name == "TABLE_TYPE";
-                arrays[fieldIndex] = BuildSortedStringArray(rows, fieldIndex, isTableCat, isTableType);
-            }
-
-            return new QueryResult(totalRows, new HiveInfoArrowStream(schema, arrays));
-        }
-
-        private static StringArray BuildSortedStringArray(
-            List<NativeMetadataRow> rows, int fieldIndex, bool isTableCat, bool isTableType)
-        {
-            int totalRows = rows.Count;
-            int totalBytes = 0;
-            bool anyNulls = false;
-            Dictionary<string, byte[]>? sourceCatalogBytes = null;
-
-            for (int i = 0; i < totalRows; i++)
-            {
-                NativeMetadataRow row = rows[i];
-                StringArray src = (StringArray)row.Columns.Column(fieldIndex)!;
-                int srcRow = row.Index;
-                bool isNull = src.IsNull(srcRow);
-                if (isTableType)
-                {
-                    if (isNull)
-                    {
-                        totalBytes = checked(totalBytes + s_defaultTableTypeUtf8.Length);
-                    }
-                    else
-                    {
-                        ReadOnlySpan<int> offsets = src.ValueOffsets;
-                        int len = offsets[srcRow + 1] - offsets[srcRow];
-                        totalBytes = checked(totalBytes + (len == 0 ? s_defaultTableTypeUtf8.Length : len));
-                    }
-                }
-                else if (isNull)
-                {
-                    if (isTableCat)
-                    {
-                        string fallback = row.SourceCatalog ?? "";
-                        if (fallback.Length > 0)
-                        {
-                            byte[] fb = GetCachedUtf8(ref sourceCatalogBytes, fallback);
-                            totalBytes = checked(totalBytes + fb.Length);
-                        }
-                    }
-                    else
-                    {
-                        anyNulls = true;
-                    }
-                }
-                else
-                {
-                    ReadOnlySpan<int> offsets = src.ValueOffsets;
-                    totalBytes = checked(totalBytes + (offsets[srcRow + 1] - offsets[srcRow]));
-                }
-            }
-
-            ArrowBuffer.Builder<int> offsetsBuilder = new ArrowBuffer.Builder<int>(totalRows + 1);
-            offsetsBuilder.Resize(totalRows + 1);
-            Span<int> dstOffsets = offsetsBuilder.Span;
-
-            ArrowBuffer.Builder<byte> valuesBuilder = new ArrowBuffer.Builder<byte>(totalBytes);
-            if (totalBytes > 0)
-                valuesBuilder.Resize(totalBytes);
-            Span<byte> dstValues = totalBytes > 0 ? valuesBuilder.Span : Span<byte>.Empty;
-
-            ArrowBuffer.BitmapBuilder? validity = anyNulls ? new ArrowBuffer.BitmapBuilder(totalRows) : null;
-
-            int bytePos = 0;
-            for (int i = 0; i < totalRows; i++)
-            {
-                dstOffsets[i] = bytePos;
-                NativeMetadataRow row = rows[i];
-                StringArray src = (StringArray)row.Columns.Column(fieldIndex)!;
-                int srcRow = row.Index;
-                bool isNull = src.IsNull(srcRow);
-
-                if (isTableType)
-                {
-                    ReadOnlySpan<byte> bytes = isNull ? ReadOnlySpan<byte>.Empty : src.GetBytes(srcRow);
-                    if (bytes.Length == 0)
-                        bytes = s_defaultTableTypeUtf8;
-                    bytes.CopyTo(dstValues.Slice(bytePos, bytes.Length));
-                    bytePos += bytes.Length;
-                }
-                else if (isNull)
-                {
-                    if (isTableCat)
-                    {
-                        string fallback = row.SourceCatalog ?? "";
-                        if (fallback.Length > 0)
-                        {
-                            byte[] fb = GetCachedUtf8(ref sourceCatalogBytes, fallback);
-                            fb.AsSpan().CopyTo(dstValues.Slice(bytePos, fb.Length));
-                            bytePos += fb.Length;
-                        }
-                    }
-                    else
-                    {
-                        validity!.Append(false);
-                    }
-                }
-                else
-                {
-                    if (validity != null)
-                        validity.Append(true);
-                    ReadOnlySpan<byte> bytes = src.GetBytes(srcRow);
-                    if (bytes.Length > 0)
-                    {
-                        bytes.CopyTo(dstValues.Slice(bytePos, bytes.Length));
-                        bytePos += bytes.Length;
-                    }
-                }
-            }
-            dstOffsets[totalRows] = bytePos;
-
-            ArrowBuffer nullBuffer = validity != null ? validity.Build() : ArrowBuffer.Empty;
-            int nullCount = validity != null ? validity.UnsetBitCount : 0;
-            return new StringArray(totalRows, offsetsBuilder.Build(), valuesBuilder.Build(), nullBuffer, nullCount);
-        }
-
-        private static IArrowArray BuildSortedIntegerArray(
-            List<NativeMetadataRow> rows, int fieldIndex, IArrowType dataType)
-        {
-            int totalRows = rows.Count;
-            switch (dataType.TypeId)
-            {
-                case ArrowTypeId.Int8:
-                    Int8Array.Builder int8 = new Int8Array.Builder().Reserve(totalRows);
-                    for (int i = 0; i < totalRows; i++)
-                    {
-                        long? value = ReadInteger(rows[i].Columns.Column(fieldIndex)!, rows[i].Index);
-                        int8.Append(value.HasValue ? checked((sbyte)value.Value) : (sbyte?)null);
-                    }
-                    return int8.Build();
-
-                case ArrowTypeId.Int16:
-                    Int16Array.Builder int16 = new Int16Array.Builder().Reserve(totalRows);
-                    for (int i = 0; i < totalRows; i++)
-                    {
-                        long? value = ReadInteger(rows[i].Columns.Column(fieldIndex)!, rows[i].Index);
-                        int16.Append(value.HasValue ? checked((short)value.Value) : (short?)null);
-                    }
-                    return int16.Build();
-
-                case ArrowTypeId.Int32:
-                    Int32Array.Builder int32 = new Int32Array.Builder().Reserve(totalRows);
-                    for (int i = 0; i < totalRows; i++)
-                    {
-                        long? value = ReadInteger(rows[i].Columns.Column(fieldIndex)!, rows[i].Index);
-                        int32.Append(value.HasValue ? checked((int)value.Value) : (int?)null);
-                    }
-                    return int32.Build();
-
-                case ArrowTypeId.Int64:
-                    Int64Array.Builder int64 = new Int64Array.Builder().Reserve(totalRows);
-                    for (int i = 0; i < totalRows; i++)
-                    {
-                        int64.Append(ReadInteger(rows[i].Columns.Column(fieldIndex)!, rows[i].Index));
-                    }
-                    return int64.Build();
-
-                default:
-                    throw new DatabricksException($"Unsupported native metadata field type: {dataType}");
-            }
-        }
-
-        private static void BuildGetColumnsDerivedArrays(
+        private static void BuildColumnsDerivedArrays(
             List<BatchSlice> slices, IReadOnlyList<Field> fields, int totalRows,
             int typeNameIndex, int baseTypeNameIndex, int columnSizeIndex, int decimalDigitsIndex,
             IArrowArray[] arrays)
@@ -599,8 +425,10 @@ namespace AdbcDrivers.Databricks.StatementExecution
             return false;
         }
 
-        private static StringArray BuildPassThroughStringArray(List<BatchSlice> slices, int fieldIndex, int totalRows)
+        private static StringArray BuildStringArray(
+            List<BatchSlice> slices, int fieldIndex, int totalRows, bool applyCatalogFallback)
         {
+            byte[][]? fallbacks = applyCatalogFallback ? new byte[slices.Count][] : null;
             int totalBytes = 0;
             bool anyNulls = false;
 
@@ -609,27 +437,38 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 BatchSlice slice = slices[s];
                 StringArray src = (StringArray)slice.Columns.Column(fieldIndex)!;
                 ReadOnlySpan<int> srcOffsets = src.ValueOffsets;
-                if (slice.KeptIndices == null)
+                byte[] fallback = System.Array.Empty<byte>();
+                if (fallbacks != null)
                 {
-                    if (src.NullCount > 0)
+                    fallback = string.IsNullOrEmpty(slice.SourceCatalog)
+                        ? System.Array.Empty<byte>()
+                        : Encoding.UTF8.GetBytes(slice.SourceCatalog!);
+                    fallbacks[s] = fallback;
+                }
+
+                if (slice.KeptIndices == null && (!applyCatalogFallback || src.NullCount == 0))
+                {
+                    if (!applyCatalogFallback && src.NullCount > 0)
                         anyNulls = true;
                     totalBytes = checked(totalBytes + (srcOffsets[slice.RowCount] - srcOffsets[0]));
+                    continue;
                 }
-                else
+
+                int[]? kept = slice.KeptIndices;
+                int count = slice.RowCount;
+                bool srcHasNulls = src.NullCount > 0;
+                for (int i = 0; i < count; i++)
                 {
-                    int[] kept = slice.KeptIndices;
-                    int count = slice.RowCount;
-                    bool srcHasNulls = src.NullCount > 0;
-                    for (int i = 0; i < count; i++)
+                    int r = kept == null ? i : kept[i];
+                    if (srcHasNulls && src.IsNull(r))
                     {
-                        int r = kept[i];
-                        if (srcHasNulls && src.IsNull(r))
-                        {
+                        if (applyCatalogFallback)
+                            totalBytes = checked(totalBytes + fallback.Length);
+                        else
                             anyNulls = true;
-                            continue;
-                        }
-                        totalBytes = checked(totalBytes + (srcOffsets[r + 1] - srcOffsets[r]));
+                        continue;
                     }
+                    totalBytes = checked(totalBytes + (srcOffsets[r + 1] - srcOffsets[r]));
                 }
             }
 
@@ -653,129 +492,25 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 ReadOnlySpan<int> srcOffsets = src.ValueOffsets;
                 ReadOnlySpan<byte> srcBytes = src.ValueBuffer.Span;
 
-                if (slice.KeptIndices == null)
+                if (slice.KeptIndices == null && (!applyCatalogFallback || src.NullCount == 0))
                 {
                     int count = slice.RowCount;
                     int startByte = srcOffsets[0];
                     int sliceBytes = srcOffsets[count] - startByte;
                     if (sliceBytes > 0)
-                    {
                         srcBytes.Slice(startByte, sliceBytes).CopyTo(dstValues.Slice(bytePos, sliceBytes));
-                    }
                     int offsetDelta = bytePos - startByte;
                     for (int i = 0; i < count; i++)
-                    {
                         dstOffsets[dstRow + i] = srcOffsets[i] + offsetDelta;
-                    }
                     bytePos += sliceBytes;
                     dstRow += count;
 
                     if (validity != null)
                         AppendUnfilteredValidity(validity, src, count);
-                }
-                else
-                {
-                    int[] kept = slice.KeptIndices;
-                    int count = slice.RowCount;
-                    bool srcHasNulls = src.NullCount > 0;
-                    for (int i = 0; i < count; i++)
-                    {
-                        int r = kept[i];
-                        dstOffsets[dstRow++] = bytePos;
-                        if (srcHasNulls && src.IsNull(r))
-                        {
-                            validity!.Append(false);
-                            continue;
-                        }
-                        if (validity != null)
-                            validity.Append(true);
-                        int start = srcOffsets[r];
-                        int len = srcOffsets[r + 1] - start;
-                        if (len > 0)
-                        {
-                            srcBytes.Slice(start, len).CopyTo(dstValues.Slice(bytePos, len));
-                            bytePos += len;
-                        }
-                    }
-                }
-            }
-            dstOffsets[totalRows] = bytePos;
-
-            ArrowBuffer nullBuffer = validity != null ? validity.Build() : ArrowBuffer.Empty;
-            int nullCount = validity != null ? validity.UnsetBitCount : 0;
-            return new StringArray(totalRows, offsetsBuilder.Build(), valuesBuilder.Build(), nullBuffer, nullCount);
-        }
-
-        private static StringArray BuildCatalogFallbackStringArray(List<BatchSlice> slices, int fieldIndex, int totalRows)
-        {
-            byte[][] fallbacks = new byte[slices.Count][];
-            int totalBytes = 0;
-
-            for (int s = 0; s < slices.Count; s++)
-            {
-                BatchSlice slice = slices[s];
-                StringArray src = (StringArray)slice.Columns.Column(fieldIndex)!;
-                ReadOnlySpan<int> srcOffsets = src.ValueOffsets;
-                byte[] fallback = string.IsNullOrEmpty(slice.SourceCatalog)
-                    ? System.Array.Empty<byte>()
-                    : Encoding.UTF8.GetBytes(slice.SourceCatalog!);
-                fallbacks[s] = fallback;
-
-                if (slice.KeptIndices == null && src.NullCount == 0)
-                {
-                    totalBytes = checked(totalBytes + (srcOffsets[slice.RowCount] - srcOffsets[0]));
                     continue;
                 }
 
-                int[]? kept = slice.KeptIndices;
-                int count = slice.RowCount;
-                bool srcHasNulls = src.NullCount > 0;
-                for (int i = 0; i < count; i++)
-                {
-                    int r = kept == null ? i : kept[i];
-                    int len = srcHasNulls && src.IsNull(r) ? fallback.Length : (srcOffsets[r + 1] - srcOffsets[r]);
-                    totalBytes = checked(totalBytes + len);
-                }
-            }
-
-            ArrowBuffer.Builder<int> offsetsBuilder = new ArrowBuffer.Builder<int>(totalRows + 1);
-            offsetsBuilder.Resize(totalRows + 1);
-            Span<int> dstOffsets = offsetsBuilder.Span;
-
-            ArrowBuffer.Builder<byte> valuesBuilder = new ArrowBuffer.Builder<byte>(totalBytes);
-            if (totalBytes > 0)
-                valuesBuilder.Resize(totalBytes);
-            Span<byte> dstValues = totalBytes > 0 ? valuesBuilder.Span : Span<byte>.Empty;
-
-            int dstRow = 0;
-            int bytePos = 0;
-            for (int s = 0; s < slices.Count; s++)
-            {
-                BatchSlice slice = slices[s];
-                StringArray src = (StringArray)slice.Columns.Column(fieldIndex)!;
-                ReadOnlySpan<int> srcOffsets = src.ValueOffsets;
-                ReadOnlySpan<byte> srcBytes = src.ValueBuffer.Span;
-                byte[] fallback = fallbacks[s];
-
-                if (slice.KeptIndices == null && src.NullCount == 0)
-                {
-                    int count = slice.RowCount;
-                    int startByte = srcOffsets[0];
-                    int sliceBytes = srcOffsets[count] - startByte;
-                    if (sliceBytes > 0)
-                    {
-                        srcBytes.Slice(startByte, sliceBytes).CopyTo(dstValues.Slice(bytePos, sliceBytes));
-                    }
-                    int offsetDelta = bytePos - startByte;
-                    for (int i = 0; i < count; i++)
-                    {
-                        dstOffsets[dstRow + i] = srcOffsets[i] + offsetDelta;
-                    }
-                    bytePos += sliceBytes;
-                    dstRow += count;
-                    continue;
-                }
-
+                byte[] fallback = fallbacks != null ? fallbacks[s] : System.Array.Empty<byte>();
                 int[]? kept = slice.KeptIndices;
                 int countRows = slice.RowCount;
                 bool srcHasNulls = src.NullCount > 0;
@@ -785,27 +520,36 @@ namespace AdbcDrivers.Databricks.StatementExecution
                     dstOffsets[dstRow++] = bytePos;
                     if (srcHasNulls && src.IsNull(r))
                     {
-                        if (fallback.Length > 0)
+                        if (applyCatalogFallback)
                         {
-                            fallback.AsSpan().CopyTo(dstValues.Slice(bytePos, fallback.Length));
-                            bytePos += fallback.Length;
+                            if (fallback.Length > 0)
+                            {
+                                fallback.AsSpan().CopyTo(dstValues.Slice(bytePos, fallback.Length));
+                                bytePos += fallback.Length;
+                            }
                         }
+                        else
+                        {
+                            validity!.Append(false);
+                        }
+                        continue;
                     }
-                    else
+                    if (validity != null)
+                        validity.Append(true);
+                    int start = srcOffsets[r];
+                    int len = srcOffsets[r + 1] - start;
+                    if (len > 0)
                     {
-                        int start = srcOffsets[r];
-                        int len = srcOffsets[r + 1] - start;
-                        if (len > 0)
-                        {
-                            srcBytes.Slice(start, len).CopyTo(dstValues.Slice(bytePos, len));
-                            bytePos += len;
-                        }
+                        srcBytes.Slice(start, len).CopyTo(dstValues.Slice(bytePos, len));
+                        bytePos += len;
                     }
                 }
             }
             dstOffsets[totalRows] = bytePos;
 
-            return new StringArray(totalRows, offsetsBuilder.Build(), valuesBuilder.Build(), ArrowBuffer.Empty, 0);
+            ArrowBuffer nullBuffer = validity != null ? validity.Build() : ArrowBuffer.Empty;
+            int nullCount = validity != null ? validity.UnsetBitCount : 0;
+            return new StringArray(totalRows, offsetsBuilder.Build(), valuesBuilder.Build(), nullBuffer, nullCount);
         }
 
         private static TArray BuildIntegerArray<T, TArray>(
@@ -869,16 +613,14 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 return;
             }
 
-            if (src.Offset == 0 && (validity.Length & 7) == 0 && src is Apache.Arrow.Array arrowArray)
+            if (src.Offset == 0 && src is Apache.Arrow.Array arrowArray)
             {
                 validity.Append(arrowArray.NullBitmapBuffer.Span, count);
                 return;
             }
 
             for (int i = 0; i < count; i++)
-            {
                 validity.Append(!src.IsNull(i));
-            }
         }
 
         private static IArrowArray CreateEmptyArray(IArrowType dataType)
@@ -906,31 +648,6 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
         private static bool IsIntegerType(ArrowTypeId typeId)
             => typeId is ArrowTypeId.Int8 or ArrowTypeId.Int16 or ArrowTypeId.Int32 or ArrowTypeId.Int64;
-
-        private static long? ReadInteger(IArrowArray array, int row)
-        {
-            if (array.IsNull(row))
-                return null;
-            return array switch
-            {
-                Int8Array values => values.GetValue(row),
-                Int16Array values => values.GetValue(row),
-                Int32Array values => values.GetValue(row),
-                Int64Array values => values.GetValue(row),
-                _ => throw new DatabricksException($"Expected a native metadata integer, found {array.GetType().Name}")
-            };
-        }
-
-        private static byte[] GetCachedUtf8(ref Dictionary<string, byte[]>? cache, string value)
-        {
-            cache ??= new Dictionary<string, byte[]>(StringComparer.Ordinal);
-            if (!cache.TryGetValue(value, out byte[]? bytes))
-            {
-                bytes = Encoding.UTF8.GetBytes(value);
-                cache[value] = bytes;
-            }
-            return bytes;
-        }
 
         private readonly struct IntegerColumnReader
         {
@@ -1073,9 +790,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
                         return GetOrAddOverflow(typeName);
                     }
                     if (slot.Hash == hash && utf8.SequenceEqual(slot.Utf8))
-                    {
                         return slot.Value;
-                    }
                 }
 
                 return GetOrAddOverflow(source.GetString(row));

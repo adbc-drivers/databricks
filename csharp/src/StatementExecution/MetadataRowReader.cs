@@ -225,8 +225,8 @@ namespace AdbcDrivers.Databricks.StatementExecution
             SourceCatalog = sourceCatalog;
         }
 
-        internal NativeMetadataColumns Columns { get; }
-        internal int Index { get; }
+        private NativeMetadataColumns Columns { get; }
+        private int Index { get; }
         internal string? SourceCatalog { get; }
         internal string? String(string name) => Columns.String(name, Index);
         internal long? Integer(string name) => Columns.Integer(name, Index);
@@ -447,8 +447,8 @@ namespace AdbcDrivers.Databricks.StatementExecution
                         String(tables, index),
                         name,
                         typeName,
-                        Integer(nullables, index) == 1,
-                        checked((int)(Integer(ordinals, index) ?? 0)),
+                        NativeMetadataColumns.ReadInteger(nullables, index) == 1,
+                        checked((int)(NativeMetadataColumns.ReadInteger(ordinals, index) ?? 0)),
                         String(defs, index),
                         string.Equals(String(autoIncs, index), "YES", StringComparison.OrdinalIgnoreCase));
                 }
@@ -589,7 +589,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 ? MatchesCatalogPattern(filter.Value, actual)
                 : string.Equals(filter.Value, actual, StringComparison.OrdinalIgnoreCase)));
 
-        internal static bool MatchesParent(string? catalog, string? schema, string? table,
+        private static bool MatchesParent(string? catalog, string? schema, string? table,
             string? actualCatalog, string? actualSchema, string? actualTable)
             => MatchesCatalog(CatalogFilter.Exact(catalog), actualCatalog) &&
                 MatchesCatalog(CatalogFilter.Exact(schema), actualSchema) &&
@@ -602,19 +602,6 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
         private static int? Integer(Int32Array? values, int row)
             => values == null || values.IsNull(row) ? null : values.GetValue(row);
-
-        private static long? Integer(IArrowArray array, int row)
-        {
-            if (array.IsNull(row)) return null;
-            return array switch
-            {
-                Int8Array values => values.GetValue(row),
-                Int16Array values => values.GetValue(row),
-                Int32Array values => values.GetValue(row),
-                Int64Array values => values.GetValue(row),
-                _ => throw new DatabricksException($"Expected a native metadata integer, found {array.GetType().Name}")
-            };
-        }
 
         private static T? TryGetColumn<T>(RecordBatch batch, string name) where T : class, IArrowArray
         {

@@ -187,15 +187,13 @@ namespace AdbcDrivers.Databricks.StatementExecution
         internal readonly struct ResolvedColumnType
         {
             internal ResolvedColumnType(
-                string baseTypeName, byte[] baseTypeNameUtf8, long? columnSizeOverride, long? decimalDigitsOverride)
+                byte[] baseTypeNameUtf8, long? columnSizeOverride, long? decimalDigitsOverride)
             {
-                BaseTypeName = baseTypeName;
                 BaseTypeNameUtf8 = baseTypeNameUtf8;
                 ColumnSizeOverride = columnSizeOverride;
                 DecimalDigitsOverride = decimalDigitsOverride;
             }
 
-            internal string BaseTypeName { get; }
             internal byte[] BaseTypeNameUtf8 { get; }
             internal long? ColumnSizeOverride { get; }
             internal long? DecimalDigitsOverride { get; }
@@ -215,7 +213,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
                     precision = decimalResult.Precision;
                     scale = decimalResult.Scale;
                 }
-                return new ResolvedColumnType(baseName, baseNameUtf8, precision, scale);
+                return new ResolvedColumnType(baseNameUtf8, precision, scale);
             }
             if (s_charBaseTypes.Contains(baseName))
             {
@@ -225,9 +223,9 @@ namespace AdbcDrivers.Databricks.StatementExecution
                     "CHAR" or "NCHAR" => GetParsedColumnSize(typeName) ?? 255,
                     _ => GetParsedColumnSize(typeName) ?? SqlVarcharTypeParser.VarcharColumnSizeDefault,
                 };
-                return new ResolvedColumnType(baseName, baseNameUtf8, columnSize, null);
+                return new ResolvedColumnType(baseNameUtf8, columnSize, null);
             }
-            return new ResolvedColumnType(baseName, baseNameUtf8, null, null);
+            return new ResolvedColumnType(baseNameUtf8, null, null);
         }
 
         internal static (long ColumnSize, long DecimalDigits) NormalizePrecisionAndScale(

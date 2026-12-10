@@ -29,7 +29,6 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
         internal NativeMetadataColumns(RecordBatch batch, Schema schema, MetadataOperation operation)
         {
-            RowCount = batch.Length;
             IReadOnlyList<Field> schemaFields = schema.FieldsList;
             int expectedCount = 0;
             for (int i = 0; i < schemaFields.Count; i++)
@@ -65,8 +64,6 @@ namespace AdbcDrivers.Databricks.StatementExecution
             }
         }
 
-        internal int RowCount { get; }
-
         internal IArrowArray? Column(int fieldIndex) => _columnsByIndex[fieldIndex];
 
         internal string? String(string name, int row)
@@ -75,9 +72,10 @@ namespace AdbcDrivers.Databricks.StatementExecution
             return array.IsNull(row) ? null : array.GetString(row);
         }
 
-        internal long? Integer(string name, int row)
+        internal long? Integer(string name, int row) => ReadInteger(_columns[name], row);
+
+        internal static long? ReadInteger(IArrowArray array, int row)
         {
-            var array = _columns[name];
             if (array.IsNull(row)) return null;
             return array switch
             {

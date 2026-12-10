@@ -671,5 +671,129 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
             Assert.Equal(rowCount, cmr.Rows.Count);
         }
 #endif
+
+        [Fact]
+        public async Task GetColumns_CatalogFilteredNonPrefixRows_PreservesAllIntegerAndStringValues()
+        {
+            Schema target = MetadataSchemaFactory.CreateColumnMetadataSchema();
+            Field[] sourceFields = target.FieldsList.Where(f => f.Name != "BASE_TYPE_NAME").ToArray();
+            Schema sourceSchema = new Schema(sourceFields, null);
+
+            // Kept rows are indices {1, 3, 5} (not a prefix) so any fast path that ignores KeptIndices
+            // copies rows {0, 1, 2} and fails assertions on every integer and string column.
+            string[] catalogs = { "other", "main", "other", "main", "other", "main" };
+            string[] types = { "INT", "INT", "BIGINT", "DECIMAL(12,3)", "STRING", "VARCHAR(40)" };
+            int[] dataTypes = { 100, 101, 102, 103, 104, 105 };
+            int?[] colSizes = { 10, 11, 12, 0, 14, 0 };
+            int?[] bufLens = { 20, null, 22, 23, 24, 25 };
+            int?[] decDigits = { 30, 31, 32, 0, 34, 35 };
+            int[] numPrec = { 40, 41, 42, 43, 44, 45 };
+            int[] nullables = { 0, 1, 0, 1, 0, 1 };
+            int[] sqlDataTypes = { 50, 51, 52, 53, 54, 55 };
+            int?[] sqlDtSubs = { 60, 61, 62, null, 64, 65 };
+            int?[] charOctets = { 70, 71, 72, 73, 74, null };
+            int[] ordinals = { 1, 2, 3, 4, 5, 6 };
+            short?[] sourceDataTypes = { 80, 81, 82, null, 84, 85 };
+
+            IArrowArray[] cols = sourceFields.Select(field =>
+            {
+                if (field.DataType.TypeId == ArrowTypeId.String)
+                {
+                    StringArray.Builder sb = new StringArray.Builder();
+                    for (int i = 0; i < catalogs.Length; i++)
+                    {
+                        string? value = field.Name switch
+                        {
+                            "TABLE_CAT" => catalogs[i],
+                            "TYPE_NAME" => types[i],
+                            "COLUMN_NAME" => $"col_{i}",
+                            "REMARKS" => i == 3 ? null : $"remark_{i}",
+                            _ => $"{field.Name}_{i}",
+                        };
+                        if (value == null) sb.AppendNull(); else sb.Append(value);
+                    }
+                    return (IArrowArray)sb.Build();
+                }
+                if (field.DataType.TypeId == ArrowTypeId.Int16)
+                {
+                    Int16Array.Builder ib = new Int16Array.Builder();
+                    for (int i = 0; i < catalogs.Length; i++)
+                    {
+                        if (sourceDataTypes[i].HasValue) ib.Append(sourceDataTypes[i]!.Value); else ib.AppendNull();
+                    }
+                    return (IArrowArray)ib.Build();
+                }
+                Int32Array.Builder i32 = new Int32Array.Builder();
+                for (int i = 0; i < catalogs.Length; i++)
+                {
+                    int? value = field.Name switch
+                    {
+                        "DATA_TYPE" => dataTypes[i],
+                        "COLUMN_SIZE" => colSizes[i],
+                        "BUFFER_LENGTH" => bufLens[i],
+                        "DECIMAL_DIGITS" => decDigits[i],
+                        "NUM_PREC_RADIX" => numPrec[i],
+                        "NULLABLE" => nullables[i],
+                        "SQL_DATA_TYPE" => sqlDataTypes[i],
+                        "SQL_DATETIME_SUB" => sqlDtSubs[i],
+                        "CHAR_OCTET_LENGTH" => charOctets[i],
+                        "ORDINAL_POSITION" => ordinals[i],
+                        _ => i,
+                    };
+                    if (value.HasValue) i32.Append(value.Value); else i32.AppendNull();
+                }
+                return (IArrowArray)i32.Build();
+            }).ToArray();
+
+            using RecordBatch batch = new RecordBatch(sourceSchema, cols, catalogs.Length);
+            MetadataBatches response = new MetadataBatches(
+                new List<RecordBatch> { batch }, true, "main", CatalogFilter.Exact("main"));
+
+            QueryResult result = NativeMetadataResultBuilder.Build(response, target, MetadataOperation.GetColumns);
+            using var stream = result.Stream!;
+            using RecordBatch output = (await stream.ReadNextRecordBatchAsync())!;
+
+            int[] keptRows = { 1, 3, 5 };
+            Assert.Equal(keptRows.Length, result.RowCount);
+            Assert.Equal(keptRows.Length, output.Length);
+
+            Int32Array outDataType = (Int32Array)output.Column("DATA_TYPE");
+            Int32Array outColSize = (Int32Array)output.Column("COLUMN_SIZE");
+            Int32Array outBufLen = (Int32Array)output.Column("BUFFER_LENGTH");
+            Int32Array outDecDigits = (Int32Array)output.Column("DECIMAL_DIGITS");
+            Int32Array outNumPrec = (Int32Array)output.Column("NUM_PREC_RADIX");
+            Int32Array outNullable = (Int32Array)output.Column("NULLABLE");
+            Int32Array outSqlDataType = (Int32Array)output.Column("SQL_DATA_TYPE");
+            Int32Array outSqlDtSub = (Int32Array)output.Column("SQL_DATETIME_SUB");
+            Int32Array outCharOctet = (Int32Array)output.Column("CHAR_OCTET_LENGTH");
+            Int32Array outOrdinal = (Int32Array)output.Column("ORDINAL_POSITION");
+            Int16Array outSourceType = (Int16Array)output.Column("SOURCE_DATA_TYPE");
+            StringArray outColName = (StringArray)output.Column("COLUMN_NAME");
+            StringArray outRemarks = (StringArray)output.Column("REMARKS");
+            StringArray outBaseType = (StringArray)output.Column("BASE_TYPE_NAME");
+
+            int[] expectedSizes = { 11, 12, 40 };
+            int[] expectedDigits = { 31, 3, 35 };
+            string[] expectedBases = { "INTEGER", "DECIMAL", "VARCHAR" };
+
+            for (int outRow = 0; outRow < keptRows.Length; outRow++)
+            {
+                int srcRow = keptRows[outRow];
+                Assert.Equal($"col_{srcRow}", outColName.GetString(outRow));
+                Assert.Equal(srcRow == 3 ? null : $"remark_{srcRow}", outRemarks.IsNull(outRow) ? null : outRemarks.GetString(outRow));
+                Assert.Equal(expectedBases[outRow], outBaseType.GetString(outRow));
+                Assert.Equal(dataTypes[srcRow], outDataType.GetValue(outRow));
+                Assert.Equal(expectedSizes[outRow], outColSize.GetValue(outRow));
+                Assert.Equal(bufLens[srcRow], outBufLen.GetValue(outRow));
+                Assert.Equal(expectedDigits[outRow], outDecDigits.GetValue(outRow));
+                Assert.Equal(numPrec[srcRow], outNumPrec.GetValue(outRow));
+                Assert.Equal(nullables[srcRow], outNullable.GetValue(outRow));
+                Assert.Equal(sqlDataTypes[srcRow], outSqlDataType.GetValue(outRow));
+                Assert.Equal(sqlDtSubs[srcRow], outSqlDtSub.GetValue(outRow));
+                Assert.Equal(charOctets[srcRow], outCharOctet.GetValue(outRow));
+                Assert.Equal(ordinals[srcRow], outOrdinal.GetValue(outRow));
+                Assert.Equal(sourceDataTypes[srcRow], outSourceType.GetValue(outRow));
+            }
+        }
     }
 }
