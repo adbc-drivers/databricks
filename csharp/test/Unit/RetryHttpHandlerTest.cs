@@ -175,13 +175,15 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             using HttpClient client = new HttpClient(new RetryHttpHandler(new CallbackHandler(async (request, token) =>
             {
                 source.ExpectedToken = token;
-#if NET8_0_OR_GREATER
                 if (useCancellationOverload)
                 {
+#if NET8_0_OR_GREATER
                     await request.Content!.CopyToAsync(Stream.Null, token);
+#else
+                    Assert.False(useCancellationOverload);
+#endif
                 }
                 else
-#endif
                 {
                     await request.Content!.CopyToAsync(Stream.Null);
                 }
