@@ -19,6 +19,8 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -614,7 +616,60 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         }
 
         [Fact]
-        public async Task DirectPooledBuffers_RetainBatchesEmptyAllNullMultiColumnAndIpcRoundTrip()
+        public async Task Date32_OverriddenDateTimeFormatCalendar_MatchesReferenceAndExceptions()
+        {
+            CultureInfo original = CultureInfo.CurrentCulture;
+            try
+            {
+                // ko-KR with overridden DateTimeFormat.Calendar = KoreanCalendar (culture.Calendar stays GregorianCalendar)
+                CultureInfo korean = (CultureInfo)CultureInfo.GetCultureInfo("ko-KR").Clone();
+                korean.DateTimeFormat.Calendar = new KoreanCalendar();
+                CultureInfo.CurrentCulture = korean;
+
+                Date32Array koreanDates = new Date32Array.Builder()
+                    .Append(new DateTime(1, 1, 1))
+                    .AppendNull()
+                    .Append(new DateTime(1989, 1, 7))
+                    .Append(new DateTime(2024, 2, 29))
+                    .Build();
+                StructType st = new StructType(new[] { new Field("d", Date32Type.Default, true) });
+                using StructArray koreanStructs = new StructArray(st, 4, new IArrowArray[] { koreanDates }, ArrowBuffer.Empty);
+                await AssertMatchesReference(koreanStructs, "STRUCT<d:DATE>");
+
+                ArrowBuffer.Builder<int> listOffsets = new ArrowBuffer.Builder<int>();
+                listOffsets.Append(0);
+                listOffsets.Append(4);
+                using ListArray koreanList = new ListArray(new ListType(Date32Type.Default), 1, listOffsets.Build(), koreanDates, ArrowBuffer.Empty);
+                await AssertMatchesReference(koreanList, "ARRAY<DATE>");
+
+                // ja-JP with overridden DateTimeFormat.Calendar = JapaneseCalendar
+                CultureInfo japanese = (CultureInfo)CultureInfo.GetCultureInfo("ja-JP").Clone();
+                japanese.DateTimeFormat.Calendar = new JapaneseCalendar();
+                CultureInfo.CurrentCulture = japanese;
+
+                Date32Array inRangeJapanese = new Date32Array.Builder()
+                    .Append(new DateTime(1989, 1, 7))
+                    .Append(new DateTime(2024, 2, 29))
+                    .Build();
+                using StructArray jpStructs = new StructArray(st, 2, new IArrowArray[] { inRangeJapanese }, ArrowBuffer.Empty);
+                await AssertMatchesReference(jpStructs, "STRUCT<d:DATE>");
+
+                // Out-of-range date for JapaneseCalendar must throw ArgumentOutOfRangeException just like ReferenceValue.
+                Date32Array outOfRangeJapanese = new Date32Array.Builder()
+                    .Append(new DateTime(1, 1, 1))
+                    .Build();
+                using StructArray jpOutOfRange = new StructArray(st, 1, new IArrowArray[] { outOfRangeJapanese }, ArrowBuffer.Empty);
+                Assert.Throws<ArgumentOutOfRangeException>(() => ReferenceValue(jpOutOfRange, 0));
+                await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => Serialize("STRUCT<d:DATE>", jpOutOfRange));
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = original;
+            }
+        }
+
+        [Fact]
+        public async Task DirectBuffers_UseExactSizeNativeAllocatorReleaseScratchAtEofAndRoundTripIpc()
         {
             StructType st = new StructType(new[]
             {
@@ -650,30 +705,35 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             }, 3);
 
             // Batch 2 & 3: distinct non-null data retained simultaneously (tests builder reuse isolation)
-            RecordBatch MakeDataBatch(int seed)
+            // Use 200 rows so JSON payload (~6 KB) would trigger power-of-two over-allocation if pooled.
+            RecordBatch MakeDataBatch(int seed, int rowCount)
             {
+                Int32Array.Builder ib = new Int32Array.Builder();
+                StringArray.Builder sb = new StringArray.Builder();
                 ListArray.Builder lb = new ListArray.Builder(Int64Type.Default);
                 Int64Array.Builder vb = (Int64Array.Builder)lb.ValueBuilder;
-                lb.Append(); vb.Append(seed); vb.Append(seed + 1L);
-                lb.Append(); vb.AppendNull(); vb.Append(seed + 2L);
+                for (int r = 0; r < rowCount; r++)
+                {
+                    ib.Append(seed + r);
+                    sb.Append("row_" + (seed + r));
+                    lb.Append();
+                    if (r == 1) vb.AppendNull(); else vb.Append(seed + r);
+                    vb.Append(seed + r + 1L);
+                }
                 return new RecordBatch(schema, new IArrowArray[]
                 {
-                    new StructArray(st, 2, new IArrowArray[]
-                    {
-                        new Int32Array.Builder().Append(seed).Append(seed + 10).Build(),
-                        new StringArray.Builder().Append("row_" + seed).Append("next_" + seed).Build(),
-                    }, ArrowBuffer.Empty),
+                    new StructArray(st, rowCount, new IArrowArray[] { ib.Build(), sb.Build() }, ArrowBuffer.Empty),
                     lb.Build(),
-                }, 2);
+                }, rowCount);
             }
 
-            RecordBatch dataBatch1 = MakeDataBatch(100);
-            RecordBatch dataBatch2 = MakeDataBatch(200);
+            RecordBatch dataBatch1 = MakeDataBatch(100, 200);
+            RecordBatch dataBatch2 = MakeDataBatch(500, 200);
 
             using StubArrowArrayStream inner = new StubArrowArrayStream(schema, new[] { emptyBatch, allNullBatch, dataBatch1, dataBatch2 });
             using ComplexTypeSerializingStream stream = new ComplexTypeSerializingStream(inner);
 
-            // Read all batches BEFORE disposing any of them to verify pooled buffers do not alias.
+            // Read all batches BEFORE disposing any of them to verify scratch builders do not alias.
             List<RecordBatch> retained = new List<RecordBatch>();
             while (true)
             {
@@ -687,6 +747,13 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 Assert.Equal(4, retained.Count);
                 Assert.Equal(0, retained[0].Length);
                 Assert.Equal(0, retained[0].Column(0).Length);
+
+                // Verify scratch builders and map key cache were released on EOF before Dispose().
+                BindingFlags privateField = BindingFlags.Instance | BindingFlags.NonPublic;
+                Assert.Null(typeof(ComplexTypeSerializingStream).GetField("_utf8Writer", privateField)!.GetValue(stream));
+                Assert.Null(typeof(ComplexTypeSerializingStream).GetField("_offsetBuilder", privateField)!.GetValue(stream));
+                Assert.Null(typeof(ComplexTypeSerializingStream).GetField("_validityBuilder", privateField)!.GetValue(stream));
+                Assert.Null(typeof(ComplexTypeSerializingStream).GetField("_mapKeyCache", privateField)!.GetValue(stream));
 
                 Assert.Equal(3, retained[1].Length);
                 Assert.Equal(3, retained[1].Column(0).NullCount);
@@ -702,18 +769,31 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 Assert.Equal("[100,101]", ((StringArray)retained[2].Column(1)).GetString(0));
                 Assert.Equal("[null,102]", ((StringArray)retained[2].Column(1)).GetString(1));
 
-                Assert.Equal("{\"i\":200,\"s\":\"row_200\"}", ((StringArray)retained[3].Column(0)).GetString(0));
-                Assert.Equal("[200,201]", ((StringArray)retained[3].Column(1)).GetString(0));
+                Assert.Equal("{\"i\":500,\"s\":\"row_500\"}", ((StringArray)retained[3].Column(0)).GetString(0));
+                Assert.Equal("[500,501]", ((StringArray)retained[3].Column(1)).GetString(0));
 
-                // Verify Arrow IPC round-trip and zeroed 64-byte padding tail.
+                // Verify output Arrow buffers are exact 64-byte-padded native memory (not managed ArrayPool arrays).
                 StringArray col0 = (StringArray)retained[2].Column(0);
                 int dataEnd = col0.ValueOffsets[col0.Length];
+                int expectedDataLen = (dataEnd + 63) & ~63;
+                int expectedOffsetsLen = (((col0.Length + 1) * sizeof(int)) + 63) & ~63;
+                Assert.Equal(expectedDataLen, col0.ValueBuffer.Length);
+                Assert.Equal(expectedOffsetsLen, col0.ValueOffsetsBuffer.Length);
+                Assert.False(MemoryMarshal.TryGetArray(col0.ValueBuffer.Memory, out _));
+                Assert.False(MemoryMarshal.TryGetArray(col0.ValueOffsetsBuffer.Memory, out _));
+
+                StringArray allNullCol = (StringArray)retained[1].Column(0);
+                Assert.Equal(64, allNullCol.NullBitmapBuffer.Length);
+                Assert.False(MemoryMarshal.TryGetArray(allNullCol.NullBitmapBuffer.Memory, out _));
+
+                // Verify zeroed 64-byte padding tail.
                 ReadOnlySpan<byte> tail = col0.ValueBuffer.Span.Slice(dataEnd);
                 for (int i = 0; i < tail.Length; i++)
                 {
                     Assert.Equal(0, tail[i]);
                 }
 
+                // Verify Arrow IPC round-trip.
                 using MemoryStream ms = new MemoryStream();
                 using (ArrowStreamWriter ipcWriter = new ArrowStreamWriter(ms, stream.Schema, leaveOpen: true))
                 {
@@ -745,41 +825,61 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             }
         }
 
-        [Fact]
-        public async Task SpecializedLists_NonNullAndNullableInt32Int64DoubleStringMatchReference()
+        [Theory]
+        [InlineData("INT", false)]
+        [InlineData("INT", true)]
+        [InlineData("BIGINT", false)]
+        [InlineData("BIGINT", true)]
+        [InlineData("DOUBLE", false)]
+        [InlineData("DOUBLE", true)]
+        [InlineData("STRING", false)]
+        [InlineData("STRING", true)]
+        public async Task SpecializedLists_NonNullAndNullableMatchReference(string elementType, bool includeNulls)
         {
-            ListArray.Builder i32 = new ListArray.Builder(Int32Type.Default);
-            i32.Append(); ((Int32Array.Builder)i32.ValueBuilder).Append(1).Append(2);
-            i32.Append();
-            await AssertMatchesReference(i32.Build(), "ARRAY<INT>");
+            IArrowArray list = elementType switch
+            {
+                "INT" => BuildPrimitiveList(Int32Type.Default, (Int32Array.Builder b) =>
+                {
+                    b.Append(1);
+                    if (includeNulls) b.AppendNull();
+                    b.Append(-5);
+                }),
+                "BIGINT" => BuildPrimitiveList(Int64Type.Default, (Int64Array.Builder b) =>
+                {
+                    b.Append(long.MinValue);
+                    if (includeNulls) b.AppendNull();
+                    b.Append(long.MaxValue);
+                }),
+                "DOUBLE" => BuildPrimitiveList(DoubleType.Default, (DoubleArray.Builder b) =>
+                {
+                    b.Append(0.0);
+                    if (includeNulls) b.AppendNull();
+                    b.Append(-1.5);
+                    b.Append(3.25);
+                }),
+                "STRING" => BuildPrimitiveList(StringType.Default, (StringArray.Builder b) =>
+                {
+                    b.Append("hello");
+                    if (includeNulls) b.AppendNull();
+                    b.Append("quote\"雪");
+                }),
+                _ => throw new ArgumentOutOfRangeException(nameof(elementType)),
+            };
 
-            ListArray.Builder i32Null = new ListArray.Builder(Int32Type.Default);
-            i32Null.Append(); ((Int32Array.Builder)i32Null.ValueBuilder).Append(1).AppendNull().Append(-5);
-            await AssertMatchesReference(i32Null.Build(), "ARRAY<INT>");
+            using (list)
+            {
+                await AssertMatchesReference(list, $"ARRAY<{elementType}>");
+            }
+        }
 
-            ListArray.Builder i64 = new ListArray.Builder(Int64Type.Default);
-            i64.Append(); ((Int64Array.Builder)i64.ValueBuilder).Append(long.MinValue).Append(long.MaxValue);
-            await AssertMatchesReference(i64.Build(), "ARRAY<BIGINT>");
-
-            ListArray.Builder i64Null = new ListArray.Builder(Int64Type.Default);
-            i64Null.Append(); ((Int64Array.Builder)i64Null.ValueBuilder).AppendNull().Append(42L);
-            await AssertMatchesReference(i64Null.Build(), "ARRAY<BIGINT>");
-
-            ListArray.Builder dbl = new ListArray.Builder(DoubleType.Default);
-            dbl.Append(); ((DoubleArray.Builder)dbl.ValueBuilder).Append(0.0).Append(-1.5).Append(3.25);
-            await AssertMatchesReference(dbl.Build(), "ARRAY<DOUBLE>");
-
-            ListArray.Builder dblNull = new ListArray.Builder(DoubleType.Default);
-            dblNull.Append(); ((DoubleArray.Builder)dblNull.ValueBuilder).Append(1.25).AppendNull();
-            await AssertMatchesReference(dblNull.Build(), "ARRAY<DOUBLE>");
-
-            ListArray.Builder str = new ListArray.Builder(StringType.Default);
-            str.Append(); ((StringArray.Builder)str.ValueBuilder).Append("hello").Append("quote\"雪");
-            await AssertMatchesReference(str.Build(), "ARRAY<STRING>");
-
-            ListArray.Builder strNull = new ListArray.Builder(StringType.Default);
-            strNull.Append(); ((StringArray.Builder)strNull.ValueBuilder).AppendNull().Append("ok");
-            await AssertMatchesReference(strNull.Build(), "ARRAY<STRING>");
+        private static ListArray BuildPrimitiveList<TBuilder>(IArrowType valueType, Action<TBuilder> appendElements)
+            where TBuilder : class
+        {
+            ListArray.Builder builder = new ListArray.Builder(valueType);
+            builder.Append();
+            appendElements((TBuilder)(object)builder.ValueBuilder);
+            builder.Append(); // empty list row
+            return builder.Build();
         }
 
         private static StringArray BuildRawStringArray(byte[][] values)

@@ -79,7 +79,7 @@ namespace AdbcDrivers.Databricks
     internal sealed class ComplexTypeSerializingStream : IArrowArrayStream
     {
         private const int MaxDepth = 64;
-        private const int MaxRetainedBufferBytes = 4 * 1024 * 1024;
+        private const int MaxRetainedBufferBytes = 1 * 1024 * 1024;
 
         // Use the relaxed encoder so complex-type values are serialized as data, not HTML:
         // a double quote becomes \" (not ") and non-ASCII / < > & are emitted verbatim
@@ -97,8 +97,6 @@ namespace AdbcDrivers.Databricks
         };
 
         private static readonly byte[] s_nullUtf8 = new byte[] { (byte)'n', (byte)'u', (byte)'l', (byte)'l' };
-
-        private static readonly PooledMemoryAllocator s_memoryAllocator = new PooledMemoryAllocator();
 
         private readonly IArrowArrayStream _inner;
         private readonly Schema _schema;
@@ -142,7 +140,10 @@ namespace AdbcDrivers.Databricks
         {
             RecordBatch? batch = await _inner.ReadNextRecordBatchAsync(cancellationToken).ConfigureAwait(false);
             if (batch == null)
+            {
+                ReleaseScratchBuffers();
                 return null;
+            }
 
             if (_complexColumnIndices.Count == 0)
                 return batch;
@@ -152,11 +153,16 @@ namespace AdbcDrivers.Databricks
 
         public void Dispose()
         {
+            ReleaseScratchBuffers();
+            _inner.Dispose();
+        }
+
+        private void ReleaseScratchBuffers()
+        {
             _utf8Writer = null;
             _offsetBuilder = null;
             _validityBuilder = null;
             _mapKeyCache = null;
-            _inner.Dispose();
         }
 
         private RecordBatch ConvertComplexColumns(RecordBatch batch)
@@ -175,15 +181,15 @@ namespace AdbcDrivers.Databricks
             int offsetByteLength = checked((length + 1) * sizeof(int));
             if (length == 0)
             {
-                byte[] emptyOffsets = new byte[sizeof(int)];
-                return new StringArray(0, new ArrowBuffer(emptyOffsets), ArrowBuffer.Empty, ArrowBuffer.Empty, 0, 0);
+                ArrowBuffer emptyOffsets = new ArrowBuffer.Builder<int>(1).Append(0).Build(MemoryAllocator.Default.Value);
+                return new StringArray(0, emptyOffsets, ArrowBuffer.Empty, ArrowBuffer.Empty, 0, 0);
             }
 
             CultureInfo culture = CultureInfo.CurrentCulture;
             BatchWriteContext context = new BatchWriteContext(
                 this,
                 culture,
-                culture.Calendar is GregorianCalendar,
+                culture.DateTimeFormat.Calendar is GregorianCalendar,
                 culture.NumberFormat.NegativeSign == "-");
 
             Action<Utf8JsonWriter, int> writeValue = CreateValueWriter(array, context, checkNull: false);
@@ -275,19 +281,21 @@ namespace AdbcDrivers.Databricks
                 _estimatedBytesPerRow[columnIndex] = Math.Max(8, bytesPerRow);
             }
 
+            MemoryAllocator allocator = MemoryAllocator.Default.Value;
+
             if (offsetPaddedLength > offsetByteLength)
             {
                 offsetBuilder.Span.Slice(offsetByteLength, offsetPaddedLength - offsetByteLength).Clear();
             }
             offsetBuilder.Resize(offsetPaddedLength);
-            ArrowBuffer offsetsBuffer = offsetBuilder.Build(s_memoryAllocator);
+            ArrowBuffer offsetsBuffer = offsetBuilder.Build(allocator);
             offsetBuilder.Clear();
             if (offsetBuilder.Capacity > MaxRetainedBufferBytes)
             {
                 _offsetBuilder = null;
             }
 
-            ArrowBuffer dataBuffer = bufferWriter.BuildPooledBuffer();
+            ArrowBuffer dataBuffer = bufferWriter.BuildBuffer(allocator);
             if (bufferWriter.Capacity > MaxRetainedBufferBytes)
             {
                 _utf8Writer = null;
@@ -297,7 +305,7 @@ namespace AdbcDrivers.Databricks
             if (nullCount > 0)
             {
                 validityBuilder!.Resize(bitmapPaddedLength);
-                validityBuffer = validityBuilder.Build(s_memoryAllocator);
+                validityBuffer = validityBuilder.Build(allocator);
                 validityBuilder.Clear();
                 if (validityBuilder.Capacity > MaxRetainedBufferBytes)
                 {
@@ -475,150 +483,63 @@ namespace AdbcDrivers.Databricks
             if (array.Values is StructArray entries && IsMapStruct(entries))
                 return CreateMapWriter(array, entries, context);
 
-            switch (array.Values)
+            return array.Values switch
             {
-                case Int32Array intValues:
-                {
-                    bool elemHasNulls = MayHaveNulls(intValues);
-                    return (writer, index) =>
-                    {
-                        writer.WriteStartArray();
-                        ReadOnlySpan<int> offsets = array.ValueOffsets;
-                        int start = offsets[index];
-                        int end = offsets[index + 1];
-                        if (start < end)
-                        {
-                            ValidateDepth(writer);
-                            ReadOnlySpan<int> vals = intValues.Values;
-                            if (!elemHasNulls)
-                            {
-                                for (int element = start; element < end; element++)
-                                    writer.WriteNumberValue(vals[element]);
-                            }
-                            else
-                            {
-                                for (int element = start; element < end; element++)
-                                {
-                                    if (intValues.IsNull(element)) writer.WriteNullValue();
-                                    else writer.WriteNumberValue(vals[element]);
-                                }
-                            }
-                        }
-                        writer.WriteEndArray();
-                    };
-                }
+                Int32Array intValues => CreateTypedListWriter(array, intValues, new Int32ListElementWriter(intValues)),
+                Int64Array longValues => CreateTypedListWriter(array, longValues, new Int64ListElementWriter(longValues)),
+                DoubleArray doubleValues => CreateTypedListWriter(array, doubleValues, new DoubleListElementWriter(doubleValues)),
+                StringArray stringValues => CreateTypedListWriter(array, stringValues, new StringListElementWriter(stringValues)),
+                _ => CreateGenericListWriter(array, CreateValueWriter(array.Values, context, checkNull: true)),
+            };
+        }
 
-                case Int64Array longValues:
+        private static Action<Utf8JsonWriter, int> CreateTypedListWriter<TElementWriter>(
+            ListArray array,
+            IArrowArray values,
+            TElementWriter elementWriter)
+            where TElementWriter : struct, IListElementWriter
+        {
+            bool elemHasNulls = MayHaveNulls(values);
+            return (writer, index) =>
+            {
+                writer.WriteStartArray();
+                ReadOnlySpan<int> offsets = array.ValueOffsets;
+                int start = offsets[index];
+                int end = offsets[index + 1];
+                if (start < end)
                 {
-                    bool elemHasNulls = MayHaveNulls(longValues);
-                    return (writer, index) =>
+                    ValidateDepth(writer);
+                    if (!elemHasNulls)
                     {
-                        writer.WriteStartArray();
-                        ReadOnlySpan<int> offsets = array.ValueOffsets;
-                        int start = offsets[index];
-                        int end = offsets[index + 1];
-                        if (start < end)
-                        {
-                            ValidateDepth(writer);
-                            ReadOnlySpan<long> vals = longValues.Values;
-                            if (!elemHasNulls)
-                            {
-                                for (int element = start; element < end; element++)
-                                    writer.WriteNumberValue(vals[element]);
-                            }
-                            else
-                            {
-                                for (int element = start; element < end; element++)
-                                {
-                                    if (longValues.IsNull(element)) writer.WriteNullValue();
-                                    else writer.WriteNumberValue(vals[element]);
-                                }
-                            }
-                        }
-                        writer.WriteEndArray();
-                    };
+                        elementWriter.WriteRange(writer, start, end);
+                    }
+                    else
+                    {
+                        elementWriter.WriteNullableRange(writer, start, end);
+                    }
                 }
+                writer.WriteEndArray();
+            };
+        }
 
-                case DoubleArray doubleValues:
+        private static Action<Utf8JsonWriter, int> CreateGenericListWriter(
+            ListArray array,
+            Action<Utf8JsonWriter, int> writeElement)
+        {
+            return (writer, index) =>
+            {
+                writer.WriteStartArray();
+                ReadOnlySpan<int> offsets = array.ValueOffsets;
+                int start = offsets[index];
+                int end = offsets[index + 1];
+                if (start < end)
                 {
-                    bool elemHasNulls = MayHaveNulls(doubleValues);
-                    return (writer, index) =>
-                    {
-                        writer.WriteStartArray();
-                        ReadOnlySpan<int> offsets = array.ValueOffsets;
-                        int start = offsets[index];
-                        int end = offsets[index + 1];
-                        if (start < end)
-                        {
-                            ValidateDepth(writer);
-                            ReadOnlySpan<double> vals = doubleValues.Values;
-                            if (!elemHasNulls)
-                            {
-                                for (int element = start; element < end; element++)
-                                    writer.WriteNumberValue(vals[element]);
-                            }
-                            else
-                            {
-                                for (int element = start; element < end; element++)
-                                {
-                                    if (doubleValues.IsNull(element)) writer.WriteNullValue();
-                                    else writer.WriteNumberValue(vals[element]);
-                                }
-                            }
-                        }
-                        writer.WriteEndArray();
-                    };
+                    ValidateDepth(writer);
+                    for (int element = start; element < end; element++)
+                        writeElement(writer, element);
                 }
-
-                case StringArray stringValues:
-                {
-                    bool elemHasNulls = MayHaveNulls(stringValues);
-                    return (writer, index) =>
-                    {
-                        writer.WriteStartArray();
-                        ReadOnlySpan<int> offsets = array.ValueOffsets;
-                        int start = offsets[index];
-                        int end = offsets[index + 1];
-                        if (start < end)
-                        {
-                            ValidateDepth(writer);
-                            if (!elemHasNulls)
-                            {
-                                for (int element = start; element < end; element++)
-                                    WriteUtf8StringValue(writer, stringValues, element);
-                            }
-                            else
-                            {
-                                for (int element = start; element < end; element++)
-                                {
-                                    if (stringValues.IsNull(element)) writer.WriteNullValue();
-                                    else WriteUtf8StringValue(writer, stringValues, element);
-                                }
-                            }
-                        }
-                        writer.WriteEndArray();
-                    };
-                }
-
-                default:
-                {
-                    Action<Utf8JsonWriter, int> writeElement = CreateValueWriter(array.Values, context, checkNull: true);
-                    return (writer, index) =>
-                    {
-                        writer.WriteStartArray();
-                        ReadOnlySpan<int> offsets = array.ValueOffsets;
-                        int start = offsets[index];
-                        int end = offsets[index + 1];
-                        if (start < end)
-                        {
-                            ValidateDepth(writer);
-                            for (int element = start; element < end; element++)
-                                writeElement(writer, element);
-                        }
-                        writer.WriteEndArray();
-                    };
-                }
-            }
+                writer.WriteEndArray();
+            };
         }
 
         private static Action<Utf8JsonWriter, int> CreateMapWriter(
@@ -635,14 +556,14 @@ namespace AdbcDrivers.Databricks
                 return CreateCachedMapWriter(array, new StringMapKeyReader(stringKeys), writeElement, context.Stream.GetMapKeyCache(compareInfo), compareInfo);
             }
 
-            if (keys is Int32Array int32Keys && context.IsAsciiNegativeSign)
+            if (context.IsAsciiNegativeSign && keys is Int32Array int32Keys)
             {
-                return CreateCachedMapWriter(array, new Int32MapKeyReader(int32Keys, context.Culture), writeElement, context.Stream.GetMapKeyCache(compareInfo), compareInfo);
+                return CreateCachedMapWriter(array, new IntegerMapKeyReader(int32Keys, context.Culture), writeElement, context.Stream.GetMapKeyCache(compareInfo), compareInfo);
             }
 
-            if (keys is Int64Array int64Keys && context.IsAsciiNegativeSign)
+            if (context.IsAsciiNegativeSign && keys is Int64Array int64Keys)
             {
-                return CreateCachedMapWriter(array, new Int64MapKeyReader(int64Keys, context.Culture), writeElement, context.Stream.GetMapKeyCache(compareInfo), compareInfo);
+                return CreateCachedMapWriter(array, new IntegerMapKeyReader(int64Keys, context.Culture), writeElement, context.Stream.GetMapKeyCache(compareInfo), compareInfo);
             }
 
             return CreateFallbackMapWriter(array, keys, writeElement, compareInfo);
@@ -1144,6 +1065,102 @@ namespace AdbcDrivers.Databricks
             return dict;
         }
 
+        private interface IListElementWriter
+        {
+            void WriteRange(Utf8JsonWriter writer, int start, int end);
+            void WriteNullableRange(Utf8JsonWriter writer, int start, int end);
+        }
+
+        private readonly struct Int32ListElementWriter : IListElementWriter
+        {
+            private readonly Int32Array _values;
+
+            public Int32ListElementWriter(Int32Array values) => _values = values;
+
+            public void WriteRange(Utf8JsonWriter writer, int start, int end)
+            {
+                ReadOnlySpan<int> span = _values.Values;
+                for (int i = start; i < end; i++) writer.WriteNumberValue(span[i]);
+            }
+
+            public void WriteNullableRange(Utf8JsonWriter writer, int start, int end)
+            {
+                ReadOnlySpan<int> span = _values.Values;
+                for (int i = start; i < end; i++)
+                {
+                    if (_values.IsNull(i)) writer.WriteNullValue();
+                    else writer.WriteNumberValue(span[i]);
+                }
+            }
+        }
+
+        private readonly struct Int64ListElementWriter : IListElementWriter
+        {
+            private readonly Int64Array _values;
+
+            public Int64ListElementWriter(Int64Array values) => _values = values;
+
+            public void WriteRange(Utf8JsonWriter writer, int start, int end)
+            {
+                ReadOnlySpan<long> span = _values.Values;
+                for (int i = start; i < end; i++) writer.WriteNumberValue(span[i]);
+            }
+
+            public void WriteNullableRange(Utf8JsonWriter writer, int start, int end)
+            {
+                ReadOnlySpan<long> span = _values.Values;
+                for (int i = start; i < end; i++)
+                {
+                    if (_values.IsNull(i)) writer.WriteNullValue();
+                    else writer.WriteNumberValue(span[i]);
+                }
+            }
+        }
+
+        private readonly struct DoubleListElementWriter : IListElementWriter
+        {
+            private readonly DoubleArray _values;
+
+            public DoubleListElementWriter(DoubleArray values) => _values = values;
+
+            public void WriteRange(Utf8JsonWriter writer, int start, int end)
+            {
+                ReadOnlySpan<double> span = _values.Values;
+                for (int i = start; i < end; i++) writer.WriteNumberValue(span[i]);
+            }
+
+            public void WriteNullableRange(Utf8JsonWriter writer, int start, int end)
+            {
+                ReadOnlySpan<double> span = _values.Values;
+                for (int i = start; i < end; i++)
+                {
+                    if (_values.IsNull(i)) writer.WriteNullValue();
+                    else writer.WriteNumberValue(span[i]);
+                }
+            }
+        }
+
+        private readonly struct StringListElementWriter : IListElementWriter
+        {
+            private readonly StringArray _values;
+
+            public StringListElementWriter(StringArray values) => _values = values;
+
+            public void WriteRange(Utf8JsonWriter writer, int start, int end)
+            {
+                for (int i = start; i < end; i++) WriteUtf8StringValue(writer, _values, i);
+            }
+
+            public void WriteNullableRange(Utf8JsonWriter writer, int start, int end)
+            {
+                for (int i = start; i < end; i++)
+                {
+                    if (_values.IsNull(i)) writer.WriteNullValue();
+                    else WriteUtf8StringValue(writer, _values, i);
+                }
+            }
+        }
+
         private interface IMapKeyReader
         {
             bool TryCacheKey(Utf8MapKeyCache cache, int element, Span<byte> scratch, out int slotIndex);
@@ -1181,25 +1198,42 @@ namespace AdbcDrivers.Databricks
                 (_hasNulls && _keys.IsNull(element)) ? "null" : _keys.GetString(element);
         }
 
-        private readonly struct Int32MapKeyReader : IMapKeyReader
+        private readonly struct IntegerMapKeyReader : IMapKeyReader
         {
-            private readonly Int32Array _keys;
+            private readonly IArrowArray _keys;
+            private readonly Int32Array? _int32Keys;
+            private readonly Int64Array? _int64Keys;
             private readonly CultureInfo _culture;
             private readonly bool _hasNulls;
 
-            public Int32MapKeyReader(Int32Array keys, CultureInfo culture)
+            public IntegerMapKeyReader(Int32Array keys, CultureInfo culture)
             {
                 _keys = keys;
+                _int32Keys = keys;
+                _int64Keys = null;
                 _culture = culture;
                 _hasNulls = MayHaveNulls(keys);
             }
+
+            public IntegerMapKeyReader(Int64Array keys, CultureInfo culture)
+            {
+                _keys = keys;
+                _int32Keys = null;
+                _int64Keys = keys;
+                _culture = culture;
+                _hasNulls = MayHaveNulls(keys);
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            private long GetValue(int element) =>
+                _int32Keys != null ? _int32Keys.Values[element] : _int64Keys!.Values[element];
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public bool TryCacheKey(Utf8MapKeyCache cache, int element, Span<byte> scratch, out int slotIndex)
             {
                 if (_hasNulls && _keys.IsNull(element))
                     return cache.TryGetOrAdd(s_nullUtf8, out slotIndex);
-                Utf8Formatter.TryFormat(_keys.Values[element], scratch, out int written);
+                Utf8Formatter.TryFormat(GetValue(element), scratch, out int written);
                 return cache.TryGetOrAdd(scratch.Slice(0, written), out slotIndex);
             }
 
@@ -1211,52 +1245,13 @@ namespace AdbcDrivers.Databricks
                 }
                 else
                 {
-                    Utf8Formatter.TryFormat(_keys.Values[element], scratch, out int written);
+                    Utf8Formatter.TryFormat(GetValue(element), scratch, out int written);
                     writer.WritePropertyName(scratch.Slice(0, written));
                 }
             }
 
             public string GetKeyString(int element) =>
-                (_hasNulls && _keys.IsNull(element)) ? "null" : _keys.Values[element].ToString(_culture);
-        }
-
-        private readonly struct Int64MapKeyReader : IMapKeyReader
-        {
-            private readonly Int64Array _keys;
-            private readonly CultureInfo _culture;
-            private readonly bool _hasNulls;
-
-            public Int64MapKeyReader(Int64Array keys, CultureInfo culture)
-            {
-                _keys = keys;
-                _culture = culture;
-                _hasNulls = MayHaveNulls(keys);
-            }
-
-            [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            public bool TryCacheKey(Utf8MapKeyCache cache, int element, Span<byte> scratch, out int slotIndex)
-            {
-                if (_hasNulls && _keys.IsNull(element))
-                    return cache.TryGetOrAdd(s_nullUtf8, out slotIndex);
-                Utf8Formatter.TryFormat(_keys.Values[element], scratch, out int written);
-                return cache.TryGetOrAdd(scratch.Slice(0, written), out slotIndex);
-            }
-
-            public void WritePropertyNameUncached(Utf8JsonWriter writer, int element, Span<byte> scratch)
-            {
-                if (_hasNulls && _keys.IsNull(element))
-                {
-                    writer.WritePropertyName(s_nullUtf8);
-                }
-                else
-                {
-                    Utf8Formatter.TryFormat(_keys.Values[element], scratch, out int written);
-                    writer.WritePropertyName(scratch.Slice(0, written));
-                }
-            }
-
-            public string GetKeyString(int element) =>
-                (_hasNulls && _keys.IsNull(element)) ? "null" : _keys.Values[element].ToString(_culture);
+                (_hasNulls && _keys.IsNull(element)) ? "null" : GetValue(element).ToString(_culture);
         }
 
         private readonly struct BatchWriteContext
@@ -1403,7 +1398,7 @@ namespace AdbcDrivers.Databricks
 
         /// <summary>
         /// Writes serialized UTF-8 JSON directly into a reusable <see cref="ArrowBuffer.Builder{Byte}"/>
-        /// and copies once into a pooled 64-byte-aligned Arrow buffer on batch completion.
+        /// and copies once into an exact-size 64-byte-aligned native Arrow buffer on batch completion.
         /// </summary>
         private sealed class ArrowUtf8BufferWriter : IBufferWriter<byte>
         {
@@ -1439,7 +1434,7 @@ namespace AdbcDrivers.Databricks
                 return _builder.Span.Slice(_builder.Length);
             }
 
-            public ArrowBuffer BuildPooledBuffer()
+            public ArrowBuffer BuildBuffer(MemoryAllocator allocator)
             {
                 int written = _builder.Length;
                 if (written == 0)
@@ -1458,7 +1453,7 @@ namespace AdbcDrivers.Databricks
                     _builder.Resize(padded);
                 }
 
-                ArrowBuffer result = _builder.Build(s_memoryAllocator);
+                ArrowBuffer result = _builder.Build(allocator);
                 _builder.Clear();
                 return result;
             }
@@ -1470,61 +1465,6 @@ namespace AdbcDrivers.Databricks
                 if (_builder.Capacity - _builder.Length < needed)
                 {
                     _builder.Reserve(needed);
-                }
-            }
-        }
-
-        private sealed class PooledMemoryAllocator : MemoryAllocator
-        {
-            protected override IMemoryOwner<byte> AllocateInternal(int length, out int bytesAllocated)
-            {
-                if (length == 0)
-                {
-                    bytesAllocated = 0;
-                    return EmptyMemoryOwner.Instance;
-                }
-
-                byte[] rented = ArrayPool<byte>.Shared.Rent(length);
-                bytesAllocated = length;
-                return new PooledMemoryOwner(rented, length);
-            }
-        }
-
-        private sealed class EmptyMemoryOwner : IMemoryOwner<byte>
-        {
-            public static readonly EmptyMemoryOwner Instance = new EmptyMemoryOwner();
-            public Memory<byte> Memory => Memory<byte>.Empty;
-            public void Dispose() { }
-        }
-
-        private sealed class PooledMemoryOwner : IMemoryOwner<byte>
-        {
-            private byte[]? _array;
-            private readonly int _length;
-
-            public PooledMemoryOwner(byte[] array, int length)
-            {
-                _array = array;
-                _length = length;
-            }
-
-            public Memory<byte> Memory
-            {
-                get
-                {
-                    byte[]? array = _array;
-                    if (array == null)
-                        throw new ObjectDisposedException(nameof(PooledMemoryOwner));
-                    return new Memory<byte>(array, 0, _length);
-                }
-            }
-
-            public void Dispose()
-            {
-                byte[]? array = Interlocked.Exchange(ref _array, null);
-                if (array != null)
-                {
-                    ArrayPool<byte>.Shared.Return(array);
                 }
             }
         }
