@@ -105,19 +105,19 @@ namespace AdbcDrivers.Databricks
         /// Asynchronously decompresses LZ4 compressed data into memory.
         /// Returns a RecyclableMemoryStream that must be disposed by the caller.
         /// </summary>
-        /// <param name="compressedData">The compressed data bytes.</param>
+        /// <param name="inputStream">The compressed input stream, left open for the caller.</param>
         /// <param name="memoryStreamManager">The RecyclableMemoryStreamManager to use (from DatabricksDatabase).</param>
         /// <param name="bufferPool">The ArrayPool to use for buffer allocation (from DatabricksDatabase).</param>
         /// <param name="cancellationToken">Cancellation token for the async operation.</param>
         /// <returns>A RecyclableMemoryStream containing the decompressed data. Caller must dispose.</returns>
         /// <exception cref="AdbcException">Thrown when decompression fails.</exception>
         public static Task<RecyclableMemoryStream> DecompressLz4Async(
-            byte[] compressedData,
+            Stream inputStream,
             RecyclableMemoryStreamManager memoryStreamManager,
             ArrayPool<byte> bufferPool,
             CancellationToken cancellationToken = default)
         {
-            return DecompressLz4Async(compressedData, DefaultBufferSize, memoryStreamManager, bufferPool, cancellationToken);
+            return DecompressLz4Async(inputStream, DefaultBufferSize, memoryStreamManager, bufferPool, cancellationToken);
         }
 
         /// <summary>
@@ -125,7 +125,7 @@ namespace AdbcDrivers.Databricks
         /// Returns a RecyclableMemoryStream that must be disposed by the caller to return the buffer to the pool.
         /// Uses CustomLZ4DecoderStream with custom ArrayPool to efficiently pool 4MB+ buffers.
         /// </summary>
-        /// <param name="compressedData">The compressed data bytes.</param>
+        /// <param name="inputStream">The compressed input stream, left open for the caller.</param>
         /// <param name="bufferSize">The buffer size to use for decompression operations.</param>
         /// <param name="memoryStreamManager">The RecyclableMemoryStreamManager to use (from DatabricksDatabase).</param>
         /// <param name="bufferPool">The ArrayPool to use for buffer allocation (from DatabricksDatabase).</param>
@@ -133,26 +133,6 @@ namespace AdbcDrivers.Databricks
         /// <returns>A RecyclableMemoryStream containing the decompressed data. Caller must dispose.</returns>
         /// <exception cref="AdbcException">Thrown when decompression fails.</exception>
         public static async Task<RecyclableMemoryStream> DecompressLz4Async(
-            byte[] compressedData,
-            int bufferSize,
-            RecyclableMemoryStreamManager memoryStreamManager,
-            ArrayPool<byte> bufferPool,
-            CancellationToken cancellationToken = default)
-        {
-            try
-            {
-                using (var inputStream = new MemoryStream(compressedData))
-                {
-                    return await DecompressLz4Async(inputStream, bufferSize, memoryStreamManager, bufferPool, cancellationToken).ConfigureAwait(false);
-                }
-            }
-            catch (Exception ex) when (!(ex is AdbcException))
-            {
-                throw new AdbcException($"Failed to decompress LZ4 data: {ex.Message}", ex);
-            }
-        }
-
-        internal static async Task<RecyclableMemoryStream> DecompressLz4Async(
             Stream inputStream,
             int bufferSize,
             RecyclableMemoryStreamManager memoryStreamManager,

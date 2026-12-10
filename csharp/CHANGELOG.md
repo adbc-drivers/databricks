@@ -20,7 +20,7 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 
 ## [Unreleased]
 
-- Reuse compressed CloudFetch response buffers to reduce garbage collection during large reads.
+- Reuse compressed CloudFetch response buffers to reduce allocations during large reads.
 
 ### Added
 

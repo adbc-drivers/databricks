@@ -62,7 +62,8 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         public async Task DecompressLz4Async_ValidData_Success()
         {
             var compressed = Compress("async test");
-            using var result = await Lz4Utilities.DecompressLz4Async(compressed, _memoryManager, _bufferPool);
+            using var input = new MemoryStream(compressed);
+            using var result = await Lz4Utilities.DecompressLz4Async(input, _memoryManager, _bufferPool);
             Assert.Equal("async test", Encoding.UTF8.GetString(result.ToArray()));
             Assert.Equal(0, result.Position); // Stream positioned at start
         }
@@ -71,8 +72,9 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         public async Task DecompressLz4Async_InvalidData_ThrowsAdbcException()
         {
             var invalid = new byte[] { 0xFF, 0xFE };
+            using var input = new MemoryStream(invalid);
             await Assert.ThrowsAsync<AdbcException>(() =>
-                Lz4Utilities.DecompressLz4Async(invalid, _memoryManager, _bufferPool));
+                Lz4Utilities.DecompressLz4Async(input, _memoryManager, _bufferPool));
         }
 
         // ES-2356918: a CloudFetch file can be many concatenated LZ4 frames. K4os returns 0 from a read
@@ -140,7 +142,8 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         {
             var (compressed, expected) = MultiFrame(0, 81_920, 0, 131_072, 70_000, 0);
             Assert.Equal(expected, Lz4Utilities.DecompressLz4(compressed, _memoryManager, _bufferPool).ToArray());
-            using var asyncResult = await Lz4Utilities.DecompressLz4Async(compressed, _memoryManager, _bufferPool);
+            using var input = new MemoryStream(compressed);
+            using var asyncResult = await Lz4Utilities.DecompressLz4Async(input, _memoryManager, _bufferPool);
             Assert.Equal(expected, asyncResult.ToArray());
         }
 
