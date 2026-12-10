@@ -115,9 +115,15 @@ namespace AdbcDrivers.Databricks.StatementExecution
             DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
         };
 
+        internal static string SerializeExecuteStatementRequest(ExecuteStatementRequest request) =>
+            JsonSerializer.Serialize(request, s_jsonOptions);
+
+        internal static ExecuteStatementResponse? DeserializeExecuteStatementResponse(ReadOnlySpan<byte> utf8Json) =>
+            JsonSerializer.Deserialize<ExecuteStatementResponse>(utf8Json, s_jsonOptions);
+
         /// <summary>
         /// Warms the Statement Execution API JSON serializer metadata cache using in-memory sample
-        /// payloads so first-statement execution avoids cold metadata construction on the critical path.
+        /// payloads through the same serializer call path as <see cref="ExecuteStatementAsync"/>.
         /// </summary>
         internal static ExecuteStatementResponse? WarmUpJsonSerialization(byte[] sampleResponseJson)
         {
@@ -132,8 +138,8 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 ResultCompression = "LZ4_FRAME",
                 OnWaitTimeout = "CONTINUE",
             };
-            _ = JsonSerializer.Serialize(sampleRequest, s_jsonOptions);
-            return JsonSerializer.Deserialize<ExecuteStatementResponse>(sampleResponseJson, s_jsonOptions);
+            _ = SerializeExecuteStatementRequest(sampleRequest);
+            return DeserializeExecuteStatementResponse(sampleResponseJson);
         }
 
         /// <summary>
@@ -251,7 +257,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
             {
                 body = body.WithoutRoutingIds();
             }
-            var jsonContent = JsonSerializer.Serialize(body, s_jsonOptions);
+            var jsonContent = SerializeExecuteStatementRequest(body);
             var content = new StringContent(jsonContent, Encoding.UTF8, "application/json");
 
             var httpRequest = new HttpRequestMessage(HttpMethod.Post, url)
@@ -284,7 +290,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
             await EnsureSuccessStatusCodeAsync(response).ConfigureAwait(false);
 
             var responseBytes = await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
-            var executeResponse = JsonSerializer.Deserialize<ExecuteStatementResponse>(responseBytes, s_jsonOptions);
+            var executeResponse = DeserializeExecuteStatementResponse(responseBytes);
 
             if (executeResponse == null)
             {

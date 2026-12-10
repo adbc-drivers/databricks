@@ -138,6 +138,7 @@ CloudFetch is Databricks' high-performance result retrieval system that download
 | `adbc.apache.statement.batch_size` | Sets the maximum number of rows to retrieve in a single batch request | `2000000` |
 | `adbc.apache.connection.polltime_ms` | The time in milliseconds between each poll for query execution status. Databricks default is 100ms (Apache default: 500ms) | `100` |
 | `adbc.databricks.fail_on_row_count_mismatch` | Whether reading a result fails when it decodes to fewer rows than the server declared. When `false`, the partial result is returned and the shortfall is recorded in traces only (and, on Thrift, in statement telemetry). Currently checked for CloudFetch results only (per file for Thrift, for the whole result for SEA). | `false` |
+| `adbc.databricks.cold_start_warmup` | Whether to run a one-time background warm-up during connection open on hosts with more than 2 logical CPUs (`Environment.ProcessorCount > 2`), overlapping with the session-open round trip. Warms LZ4 decode, Arrow IPC reading, geospatial and complex-type wrappers on Thrift, plus SEA JSON metadata, SQL type parsing, and SEA result wrappers on SEA/REST. | `true` |
 
 Native geospatial values nested inside ARRAY, MAP, or STRUCT also require
 `adbc.databricks.enable_complex_datatype_support=true`. Otherwise, the outer complex value is

@@ -17,8 +17,6 @@
 using System;
 using System.Collections.Generic;
 using System.Text;
-using System.Text.Json;
-using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using AdbcDrivers.Databricks.StatementExecution;
@@ -28,6 +26,8 @@ namespace AdbcDrivers.Databricks.Tests.Unit
 {
     public class ColdStartWarmupTests
     {
+        private static int HighCpuCount() => 8;
+
         [Fact]
         public void IsWarmupEnabled_DefaultsToTrue()
         {
@@ -83,65 +83,187 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             Assert.False(FeatureFlagValueValidator.IsAcceptable(DatabricksParameters.ColdStartWarmup, "not-a-bool"));
         }
 
-        [Fact]
-        public void TriggerWhenDisabled_DoesNotRunAndDoesNotConsumeLatch()
+        [Theory]
+        [InlineData("rest")]
+        [InlineData("thrift")]
+        public void ConnectCore_WhenWarmupDisabled_DoesNotTriggerAndDoesNotConsumeLatch(string protocol)
         {
-            int seaCalls = 0;
-            int sharedCalls = 0;
+            int thriftCalls = 0;
+            int seaJsonCalls = 0;
+            int seaPipelineCalls = 0;
             using ManualResetEventSlim done = new ManualResetEventSlim(false);
 
             ColdStartWarmup.WarmupCoordinator coordinator = new ColdStartWarmup.WarmupCoordinator(
+                HighCpuCount,
                 () =>
                 {
-                    Interlocked.Increment(ref seaCalls);
+                    Interlocked.Increment(ref thriftCalls);
+                    done.Set();
+                },
+                () =>
+                {
+                    Interlocked.Increment(ref seaJsonCalls);
                     return null;
                 },
-                _ =>
+                (_, _) =>
                 {
-                    Interlocked.Increment(ref sharedCalls);
+                    Interlocked.Increment(ref seaPipelineCalls);
                     done.Set();
                 });
 
             Dictionary<string, string> disabledProps = new Dictionary<string, string>
             {
+                [DatabricksParameters.Protocol] = protocol,
+                [DatabricksParameters.ColdStartWarmup] = "false",
+                [DatabricksParameters.FeatureFlagCacheEnabled] = "false",
+            };
+
+            using DatabricksDatabase disabledDb = new DatabricksDatabase(disabledProps);
+            string result = disabledDb.ConnectCore(
+                options: null,
+                (_, beforeOpen) => { beforeOpen(); return "thrift"; },
+                (_, beforeOpen) => { beforeOpen(); return "rest"; },
+                coordinator);
+
+            Assert.Equal(protocol, result);
+            Assert.False(done.Wait(TimeSpan.FromMilliseconds(50)));
+            Assert.Equal(0, Volatile.Read(ref thriftCalls));
+            Assert.Equal(0, Volatile.Read(ref seaJsonCalls));
+            Assert.Equal(0, Volatile.Read(ref seaPipelineCalls));
+
+            // Subsequent connect with warm-up enabled still warms up because the disabled connect
+            // did not consume the once-per-process latch.
+            Dictionary<string, string> enabledProps = new Dictionary<string, string>
+            {
+                [DatabricksParameters.Protocol] = protocol,
+                [DatabricksParameters.ColdStartWarmup] = "true",
+                [DatabricksParameters.FeatureFlagCacheEnabled] = "false",
+            };
+            using DatabricksDatabase enabledDb = new DatabricksDatabase(enabledProps);
+            _ = enabledDb.ConnectCore(
+                options: null,
+                (_, beforeOpen) => { beforeOpen(); return "thrift"; },
+                (_, beforeOpen) => { beforeOpen(); return "rest"; },
+                coordinator);
+
+            Assert.True(done.Wait(TimeSpan.FromSeconds(5)));
+            if (protocol == "thrift")
+            {
+                Assert.Equal(1, Volatile.Read(ref thriftCalls));
+                Assert.Equal(0, Volatile.Read(ref seaJsonCalls));
+                Assert.Equal(0, Volatile.Read(ref seaPipelineCalls));
+            }
+            else
+            {
+                Assert.Equal(0, Volatile.Read(ref thriftCalls));
+                Assert.Equal(1, Volatile.Read(ref seaJsonCalls));
+                Assert.Equal(1, Volatile.Read(ref seaPipelineCalls));
+            }
+        }
+
+        [Fact]
+        public void ConnectCore_DisabledViaConnectOptions_SuppressesDatabaseDefault()
+        {
+            int seaJsonCalls = 0;
+            int seaPipelineCalls = 0;
+            ColdStartWarmup.WarmupCoordinator coordinator = new ColdStartWarmup.WarmupCoordinator(
+                HighCpuCount,
+                () => { },
+                () => { Interlocked.Increment(ref seaJsonCalls); return null; },
+                (_, _) => Interlocked.Increment(ref seaPipelineCalls));
+
+            Dictionary<string, string> dbProps = new Dictionary<string, string>
+            {
+                [DatabricksParameters.Protocol] = "rest",
+                [DatabricksParameters.FeatureFlagCacheEnabled] = "false",
+            };
+            Dictionary<string, string> connectOptions = new Dictionary<string, string>
+            {
                 [DatabricksParameters.ColdStartWarmup] = "false",
             };
 
-            Assert.False(coordinator.TriggerStatementExecutionWarmup(disabledProps));
-            Assert.False(coordinator.TriggerSharedWarmup(disabledProps));
-            Assert.Equal(0, Volatile.Read(ref seaCalls));
-            Assert.Equal(0, Volatile.Read(ref sharedCalls));
+            using DatabricksDatabase db = new DatabricksDatabase(dbProps);
+            _ = db.ConnectCore(
+                connectOptions,
+                (_, beforeOpen) => { beforeOpen(); return "thrift"; },
+                (_, beforeOpen) => { beforeOpen(); return "rest"; },
+                coordinator);
 
-            // Subsequent connection with warm-up enabled still warms up once.
-            Dictionary<string, string> enabledProps = new Dictionary<string, string>
-            {
-                [DatabricksParameters.ColdStartWarmup] = "true",
-            };
-            Assert.True(coordinator.TriggerStatementExecutionWarmup(enabledProps));
+            Assert.Equal(0, Volatile.Read(ref seaJsonCalls));
+            Assert.Equal(0, Volatile.Read(ref seaPipelineCalls));
+        }
+
+        [Theory]
+        [InlineData(1)]
+        [InlineData(2)]
+        public void Trigger_SkipsWarmupOnSmallHosts(int processorCount)
+        {
+            int thriftCalls = 0;
+            int seaJsonCalls = 0;
+            int seaPipelineCalls = 0;
+
+            ColdStartWarmup.WarmupCoordinator coordinator = new ColdStartWarmup.WarmupCoordinator(
+                () => processorCount,
+                () => Interlocked.Increment(ref thriftCalls),
+                () => { Interlocked.Increment(ref seaJsonCalls); return null; },
+                (_, _) => Interlocked.Increment(ref seaPipelineCalls));
+
+            Assert.False(coordinator.TriggerThriftWarmup());
+            Assert.False(coordinator.TriggerStatementExecutionWarmup());
+            Assert.Equal(0, Volatile.Read(ref thriftCalls));
+            Assert.Equal(0, Volatile.Read(ref seaJsonCalls));
+            Assert.Equal(0, Volatile.Read(ref seaPipelineCalls));
+        }
+
+        [Theory]
+        [InlineData(3)]
+        [InlineData(8)]
+        public void Trigger_RunsWarmupWhenProcessorCountExceedsThreshold(int processorCount)
+        {
+            int thriftCalls = 0;
+            using ManualResetEventSlim done = new ManualResetEventSlim(false);
+
+            ColdStartWarmup.WarmupCoordinator coordinator = new ColdStartWarmup.WarmupCoordinator(
+                () => processorCount,
+                () =>
+                {
+                    Interlocked.Increment(ref thriftCalls);
+                    done.Set();
+                },
+                () => null,
+                (_, _) => { });
+
+            Assert.True(coordinator.TriggerThriftWarmup());
             Assert.True(done.Wait(TimeSpan.FromSeconds(5)));
-            Assert.Equal(1, Volatile.Read(ref seaCalls));
-            Assert.Equal(1, Volatile.Read(ref sharedCalls));
+            Assert.Equal(1, Volatile.Read(ref thriftCalls));
         }
 
         [Fact]
         public async Task ConcurrentTriggers_ExecuteExactlyOnceAcrossFiftyCallers()
         {
-            int seaCalls = 0;
-            int sharedCalls = 0;
-            using CountdownEvent bothDone = new CountdownEvent(2);
+            int thriftCalls = 0;
+            int seaJsonCalls = 0;
+            int seaPipelineCalls = 0;
+            using ManualResetEventSlim seaDone = new ManualResetEventSlim(false);
+            using ManualResetEventSlim thriftDone = new ManualResetEventSlim(false);
             using ManualResetEventSlim startGate = new ManualResetEventSlim(false);
 
             ColdStartWarmup.WarmupCoordinator coordinator = new ColdStartWarmup.WarmupCoordinator(
+                HighCpuCount,
                 () =>
                 {
-                    Interlocked.Increment(ref seaCalls);
-                    bothDone.Signal();
+                    Interlocked.Increment(ref thriftCalls);
+                    thriftDone.Set();
+                },
+                () =>
+                {
+                    Interlocked.Increment(ref seaJsonCalls);
                     return new byte[] { 1, 2, 3 };
                 },
-                _ =>
+                (_, _) =>
                 {
-                    Interlocked.Increment(ref sharedCalls);
-                    bothDone.Signal();
+                    Interlocked.Increment(ref seaPipelineCalls);
+                    seaDone.Set();
                 });
 
             Task<bool>[] tasks = new Task<bool>[50];
@@ -153,15 +275,14 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                     startGate.Wait();
                     return useSea
                         ? coordinator.TriggerStatementExecutionWarmup()
-                        : coordinator.TriggerSharedWarmup();
+                        : coordinator.TriggerThriftWarmup();
                 });
             }
 
             startGate.Set();
             bool[] scheduled = await Task.WhenAll(tasks);
 
-            Assert.True(bothDone.Wait(TimeSpan.FromSeconds(5)));
-            // Allow any lingering concurrent caller to settle before asserting exact counts.
+            Assert.True(seaDone.Wait(TimeSpan.FromSeconds(5)));
             int scheduledCount = 0;
             foreach (bool s in scheduled)
             {
@@ -171,46 +292,62 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 }
             }
 
-            // At most 2 items can be scheduled (one for shared if Thrift won first, one for SEA JSON).
+            // At most 2 items can be scheduled (Thrift core if Thrift won first, plus SEA).
             Assert.InRange(scheduledCount, 1, 2);
-            Assert.Equal(1, Volatile.Read(ref seaCalls));
-            Assert.Equal(1, Volatile.Read(ref sharedCalls));
+            if (scheduledCount == 2)
+            {
+                Assert.True(thriftDone.Wait(TimeSpan.FromSeconds(5)));
+            }
+            Assert.InRange(Volatile.Read(ref thriftCalls), 0, 1);
+            Assert.Equal(1, Volatile.Read(ref seaJsonCalls));
+            Assert.Equal(1, Volatile.Read(ref seaPipelineCalls));
         }
 
         [Fact]
-        public void ThriftThenSea_RunsSharedOnceThenSeaJsonOnce()
+        public void ThriftThenSea_RunsThriftOnlyFirstThenSeaWithoutRedoingThriftCore()
         {
-            int seaCalls = 0;
-            int sharedCalls = 0;
-            using ManualResetEventSlim sharedDone = new ManualResetEventSlim(false);
+            int thriftCalls = 0;
+            int seaJsonCalls = 0;
+            int seaPipelineCalls = 0;
+            bool? observedIncludeThriftCore = null;
+            using ManualResetEventSlim thriftDone = new ManualResetEventSlim(false);
             using ManualResetEventSlim seaDone = new ManualResetEventSlim(false);
 
             ColdStartWarmup.WarmupCoordinator coordinator = new ColdStartWarmup.WarmupCoordinator(
+                HighCpuCount,
                 () =>
                 {
-                    Interlocked.Increment(ref seaCalls);
-                    seaDone.Set();
+                    Interlocked.Increment(ref thriftCalls);
+                    thriftDone.Set();
+                },
+                () =>
+                {
+                    Interlocked.Increment(ref seaJsonCalls);
                     return null;
                 },
-                _ =>
+                (_, includeThriftCore) =>
                 {
-                    Interlocked.Increment(ref sharedCalls);
-                    sharedDone.Set();
+                    observedIncludeThriftCore = includeThriftCore;
+                    Interlocked.Increment(ref seaPipelineCalls);
+                    seaDone.Set();
                 });
 
-            Assert.True(coordinator.TriggerSharedWarmup());
-            Assert.True(sharedDone.Wait(TimeSpan.FromSeconds(5)));
-            Assert.Equal(1, Volatile.Read(ref sharedCalls));
-            Assert.Equal(0, Volatile.Read(ref seaCalls));
+            Assert.True(coordinator.TriggerThriftWarmup());
+            Assert.True(thriftDone.Wait(TimeSpan.FromSeconds(5)));
+            Assert.Equal(1, Volatile.Read(ref thriftCalls));
+            Assert.Equal(0, Volatile.Read(ref seaJsonCalls));
+            Assert.Equal(0, Volatile.Read(ref seaPipelineCalls));
 
             // Second Thrift trigger is a no-op.
-            Assert.False(coordinator.TriggerSharedWarmup());
+            Assert.False(coordinator.TriggerThriftWarmup());
 
-            // Subsequent SEA trigger runs only SEA JSON, without re-running shared.
+            // Subsequent SEA trigger runs SEA JSON + SEA pipeline with includeThriftCore=false.
             Assert.True(coordinator.TriggerStatementExecutionWarmup());
             Assert.True(seaDone.Wait(TimeSpan.FromSeconds(5)));
-            Assert.Equal(1, Volatile.Read(ref seaCalls));
-            Assert.Equal(1, Volatile.Read(ref sharedCalls));
+            Assert.Equal(1, Volatile.Read(ref thriftCalls));
+            Assert.Equal(1, Volatile.Read(ref seaJsonCalls));
+            Assert.Equal(1, Volatile.Read(ref seaPipelineCalls));
+            Assert.Equal(false, observedIncludeThriftCore);
 
             // Subsequent SEA trigger is a no-op.
             Assert.False(coordinator.TriggerStatementExecutionWarmup());
@@ -219,29 +356,36 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         [Fact]
         public void SeaThenThrift_ThriftTriggerIsNoOp()
         {
-            int seaCalls = 0;
-            int sharedCalls = 0;
-            using ManualResetEventSlim sharedDone = new ManualResetEventSlim(false);
+            int thriftCalls = 0;
+            int seaJsonCalls = 0;
+            int seaPipelineCalls = 0;
+            bool? observedIncludeThriftCore = null;
+            using ManualResetEventSlim seaDone = new ManualResetEventSlim(false);
 
             ColdStartWarmup.WarmupCoordinator coordinator = new ColdStartWarmup.WarmupCoordinator(
+                HighCpuCount,
+                () => Interlocked.Increment(ref thriftCalls),
                 () =>
                 {
-                    Interlocked.Increment(ref seaCalls);
+                    Interlocked.Increment(ref seaJsonCalls);
                     return new byte[] { 42 };
                 },
-                payload =>
+                (payload, includeThriftCore) =>
                 {
                     Assert.Equal(new byte[] { 42 }, payload);
-                    Interlocked.Increment(ref sharedCalls);
-                    sharedDone.Set();
+                    observedIncludeThriftCore = includeThriftCore;
+                    Interlocked.Increment(ref seaPipelineCalls);
+                    seaDone.Set();
                 });
 
             Assert.True(coordinator.TriggerStatementExecutionWarmup());
-            Assert.True(sharedDone.Wait(TimeSpan.FromSeconds(5)));
-            Assert.False(coordinator.TriggerSharedWarmup());
+            Assert.True(seaDone.Wait(TimeSpan.FromSeconds(5)));
+            Assert.False(coordinator.TriggerThriftWarmup());
             Assert.False(coordinator.TriggerStatementExecutionWarmup());
-            Assert.Equal(1, Volatile.Read(ref seaCalls));
-            Assert.Equal(1, Volatile.Read(ref sharedCalls));
+            Assert.Equal(0, Volatile.Read(ref thriftCalls));
+            Assert.Equal(1, Volatile.Read(ref seaJsonCalls));
+            Assert.Equal(1, Volatile.Read(ref seaPipelineCalls));
+            Assert.Equal(true, observedIncludeThriftCore);
         }
 
         [Fact]
@@ -252,15 +396,16 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             using ManualResetEventSlim warmupFinished = new ManualResetEventSlim(false);
 
             ColdStartWarmup.WarmupCoordinator coordinator = new ColdStartWarmup.WarmupCoordinator(
+                HighCpuCount,
+                () => { },
                 () =>
                 {
                     warmupStarted.Set();
                     releaseWarmup.Wait(TimeSpan.FromSeconds(5));
                     return null;
                 },
-                _ => warmupFinished.Set());
+                (_, _) => warmupFinished.Set());
 
-            // Must return immediately even though the warm-up delegate is blocked.
             bool queued = coordinator.TriggerStatementExecutionWarmup();
             Assert.True(queued);
             Assert.True(warmupStarted.Wait(TimeSpan.FromSeconds(5)));
@@ -280,37 +425,41 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             using ManualResetEventSlim done = new ManualResetEventSlim(false);
 
             ColdStartWarmup.WarmupCoordinator coordinator = new ColdStartWarmup.WarmupCoordinator(
-                () => null,
-                _ =>
+                HighCpuCount,
+                () =>
                 {
                     observedInWarmup = ambient.Value;
                     done.Set();
-                });
+                },
+                () => null,
+                (_, _) => { });
 
-            Assert.True(coordinator.TriggerSharedWarmup());
+            Assert.True(coordinator.TriggerThriftWarmup());
             Assert.True(done.Wait(TimeSpan.FromSeconds(5)));
             Assert.Null(observedInWarmup);
         }
 
         [Fact]
-        public void Trigger_SwallowsExceptionsAndContinuesToSharedWarmup()
+        public void Trigger_SwallowsExceptionsAndContinuesToPipelineWarmup()
         {
-            int sharedCalls = 0;
-            using ManualResetEventSlim sharedDone = new ManualResetEventSlim(false);
+            int seaPipelineCalls = 0;
+            using ManualResetEventSlim pipelineDone = new ManualResetEventSlim(false);
 
             ColdStartWarmup.WarmupCoordinator coordinator = new ColdStartWarmup.WarmupCoordinator(
-                () => throw new InvalidOperationException("simulated sea failure"),
-                payload =>
+                HighCpuCount,
+                () => throw new InvalidOperationException("simulated thrift failure"),
+                () => throw new InvalidOperationException("simulated sea json failure"),
+                (payload, _) =>
                 {
                     Assert.Null(payload);
-                    Interlocked.Increment(ref sharedCalls);
-                    sharedDone.Set();
-                    throw new InvalidOperationException("simulated shared failure");
+                    Interlocked.Increment(ref seaPipelineCalls);
+                    pipelineDone.Set();
+                    throw new InvalidOperationException("simulated sea pipeline failure");
                 });
 
             Assert.True(coordinator.TriggerStatementExecutionWarmup());
-            Assert.True(sharedDone.Wait(TimeSpan.FromSeconds(5)));
-            Assert.Equal(1, Volatile.Read(ref sharedCalls));
+            Assert.True(pipelineDone.Wait(TimeSpan.FromSeconds(5)));
+            Assert.Equal(1, Volatile.Read(ref seaPipelineCalls));
         }
 
         [Fact]
@@ -330,22 +479,15 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             byte[]? attachment = ColdStartWarmup.RunSeaJsonWarmup();
             Assert.Equal(expectedLz4, attachment);
 
-            Assert.Equal(1, ColdStartWarmup.RunSharedWarmup(attachment));
-            Assert.Equal(1, ColdStartWarmup.RunSharedWarmup(null));
+            Assert.Equal(1, ColdStartWarmup.RunThriftCoreWarmup(null));
+            Assert.Equal(1, ColdStartWarmup.RunThriftCoreWarmup(attachment));
+            Assert.Equal(1, ColdStartWarmup.RunSeaPipelineWarmup(attachment, includeThriftCore: true));
+            Assert.Equal(1, ColdStartWarmup.RunSeaPipelineWarmup(null, includeThriftCore: false));
         }
 
         [Fact]
-        public void SeaModels_AfterWarmup_SerializeAndDeserializeConsistently()
+        public void StatementExecutionClientSerializer_ProducesIdenticalOutputBeforeAndAfterWarmup()
         {
-            // Run warm-up first, then verify SEA model serialization/deserialization handles
-            // null omission, unknown fields, status/error payloads, and attachments accurately.
-            _ = ColdStartWarmup.RunSeaJsonWarmup();
-
-            JsonSerializerOptions referenceOptions = new JsonSerializerOptions
-            {
-                DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-            };
-
             ExecuteStatementRequest req = new ExecuteStatementRequest
             {
                 Statement = "SELECT 1",
@@ -362,16 +504,21 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                     new QueryTag { Key = "k1", Value = "v1" },
                 },
             };
-            string serialized = JsonSerializer.Serialize(req, referenceOptions);
-            Assert.DoesNotContain("\"catalog\"", serialized);
-            Assert.Contains("\"version_id\":7", serialized);
 
-            string jsonWithUnknownAndError =
+            string beforeWarmup = StatementExecutionClient.SerializeExecuteStatementRequest(req);
+            _ = ColdStartWarmup.RunSeaJsonWarmup();
+            string afterWarmup = StatementExecutionClient.SerializeExecuteStatementRequest(req);
+
+            Assert.Equal(beforeWarmup, afterWarmup);
+            Assert.DoesNotContain("\"catalog\"", afterWarmup);
+            Assert.Contains("\"version_id\":7", afterWarmup);
+
+            byte[] errorPayload = Encoding.UTF8.GetBytes(
                 "{\"statement_id\":\"s-err\",\"unknown_root_field\":123," +
                 "\"status\":{\"state\":\"FAILED\",\"sql_state\":\"42601\",\"unknown_status\":\"x\"," +
-                "\"error\":{\"error_code\":\"SYNTAX_ERROR\",\"message\":\"bad sql\",\"unknown_err\":true}}}";
+                "\"error\":{\"error_code\":\"SYNTAX_ERROR\",\"message\":\"bad sql\",\"unknown_err\":true}}}");
             ExecuteStatementResponse? parsedError =
-                JsonSerializer.Deserialize<ExecuteStatementResponse>(Encoding.UTF8.GetBytes(jsonWithUnknownAndError), referenceOptions);
+                StatementExecutionClient.DeserializeExecuteStatementResponse(errorPayload);
             Assert.NotNull(parsedError);
             Assert.Equal("s-err", parsedError!.StatementId);
             Assert.Equal("FAILED", parsedError.Status?.State);

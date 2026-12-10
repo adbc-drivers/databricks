@@ -32,7 +32,7 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 
 ### Performance
 
-- Reduce first-statement cold-start latency on SEA and Thrift by running a one-time background warm-up of JSON, LZ4, Arrow IPC, and stream-wrapper metadata during connection open (disable with `adbc.databricks.cold_start_warmup=false`)
+- Reduce first-statement cold-start latency on hosts with more than 2 logical CPUs by running a one-time background warm-up during connection open: LZ4 decode, Arrow IPC reading, and geospatial/complex-type stream wrappers on Thrift, plus SEA JSON metadata, SQL type parsing, and SEA result wrappers on SEA/REST (disable with `adbc.databricks.cold_start_warmup=false`)
 
 ## [1.1.11] - 2026-10-06
 

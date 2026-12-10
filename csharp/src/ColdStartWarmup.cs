@@ -18,6 +18,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -30,14 +31,27 @@ using Microsoft.IO;
 namespace AdbcDrivers.Databricks
 {
     /// <summary>
-    /// Performs a one-time, non-blocking background warm-up of process-wide execution and
-    /// result-decoding metadata (JSON serializer metadata, LZ4 frame decoder, Arrow IPC reader,
-    /// SQL type parser, and result stream wrappers) overlapped with the session-open network
-    /// round trip. Uses only tiny in-memory payloads with no I/O, logging, or telemetry.
+    /// Performs a one-time background warm-up of process-wide execution and result-decoding
+    /// metadata overlapped with the session-open network round trip on hosts with more than two
+    /// logical CPUs (<see cref="Environment.ProcessorCount"/> &gt; 2).
+    /// <para>
+    /// On Thrift, warms only Thrift-used components: K4os LZ4 frame decoding,
+    /// <see cref="ArrowStreamReader"/>, <see cref="GeospatialTransformingStream"/> constructor,
+    /// and <see cref="ComplexTypeSerializingStream"/>.
+    /// On Statement Execution API (SEA/REST), additionally warms SEA JSON serializer metadata,
+    /// <see cref="ArrowTypeParser"/>, <see cref="ConcatenatedReadOnlyMemoryStream"/>,
+    /// <see cref="NullColumnSerializingStream"/>, <see cref="IntervalSerializingStream"/>, and
+    /// <see cref="GeospatialTransformingStream.CreateForStatementExecutionAsync"/>.
+    /// </para>
+    /// Uses only tiny in-memory payloads with isolated ephemeral pools and no I/O, logging, or telemetry.
     /// </summary>
     internal static class ColdStartWarmup
     {
-        private static readonly WarmupCoordinator s_processCoordinator = new WarmupCoordinator();
+        // Skip background warm-up on small hosts where a background JIT thread competes with
+        // connection open on the same 1-2 CPU cores.
+        internal const int MinProcessorCountExclusive = 2;
+
+        internal static readonly WarmupCoordinator ProcessCoordinator = new WarmupCoordinator();
 
         // Minimal 1-row, 4-column (INT32, INT64, STRING, DECIMAL(10,2)) Arrow IPC stream
         // compressed as an LZ4 frame with content checksum enabled (376 bytes).
@@ -66,24 +80,6 @@ namespace AdbcDrivers.Databricks
                 defaultValue: true);
         }
 
-        /// <summary>
-        /// Schedules the one-time shared result-pipeline warm-up (LZ4, Arrow IPC, type parser,
-        /// and stream wrappers) on a background ThreadPool item without capturing caller ExecutionContext.
-        /// </summary>
-        internal static void TriggerSharedWarmup()
-        {
-            s_processCoordinator.TriggerSharedWarmup();
-        }
-
-        /// <summary>
-        /// Schedules the one-time Statement Execution API warm-up (SEA JSON metadata plus the shared
-        /// result pipeline) on a background ThreadPool item without capturing caller ExecutionContext.
-        /// </summary>
-        internal static void TriggerStatementExecutionWarmup()
-        {
-            s_processCoordinator.TriggerStatementExecutionWarmup();
-        }
-
         internal static byte[]? RunSeaJsonWarmup()
         {
             try
@@ -99,16 +95,81 @@ namespace AdbcDrivers.Databricks
             }
         }
 
-        internal static int RunSharedWarmup(byte[]? predecodedLz4Attachment)
+        /// <summary>
+        /// Warms only components executed on the Thrift result path: K4os LZ4 frame decode,
+        /// <see cref="ArrowStreamReader"/>, <see cref="GeospatialTransformingStream"/> constructor,
+        /// and <see cref="ComplexTypeSerializingStream"/>.
+        /// </summary>
+        internal static int RunThriftCoreWarmup(byte[]? predecodedLz4Attachment)
         {
             try
             {
                 byte[] lz4Payload = predecodedLz4Attachment ?? Convert.FromBase64String(MinimalLz4ArrowIpcBase64);
 
+                // Isolated ephemeral pools: never share buffers with tenant DatabricksDatabase pools.
+                RecyclableMemoryStreamManager memoryStreamManager = new RecyclableMemoryStreamManager();
+                ArrayPool<byte> lz4BufferPool = ArrayPool<byte>.Create(maxArrayLength: 64 * 1024, maxArraysPerBucket: 1);
+
+                ReadOnlyMemory<byte> ipcBytes = Lz4Utilities.DecompressLz4(
+                    lz4Payload,
+                    memoryStreamManager,
+                    lz4BufferPool);
+
+                using MemoryStream ipcStream = CreateReadOnlyMemoryStream(ipcBytes);
+                using ArrowStreamReader arrowReader = new ArrowStreamReader(ipcStream, leaveOpen: true);
+
+                // Read first batch directly so ArrowStreamReader + ArrowArrayFactory are warmed,
+                // then pass through Thrift's stream wrappers (GeospatialTransformingStream ctor +
+                // ComplexTypeSerializingStream).
+                using RecordBatch? firstBatch = arrowReader.ReadNextRecordBatchAsync(CancellationToken.None)
+                    .AsTask().GetAwaiter().GetResult();
+                if (firstBatch == null)
+                {
+                    return 0;
+                }
+
+                using IArrowArrayStream singleBatchStream = new SingleBatchArrowStream(firstBatch.Schema, firstBatch);
+                IArrowArrayStream reader = new GeospatialTransformingStream(
+                    singleBatchStream,
+                    enableGeospatialSupport: false,
+                    enableComplexDatatypeSupport: false);
+                reader = new ComplexTypeSerializingStream(reader);
+                return DrainStream(reader);
+            }
+            catch
+            {
+                // Best-effort warm-up: never propagate exceptions from background work.
+                return 0;
+            }
+        }
+
+        /// <summary>
+        /// Warms SEA-specific result-pipeline components (<see cref="ArrowTypeParser"/>,
+        /// <see cref="ConcatenatedReadOnlyMemoryStream"/>, <see cref="NullColumnSerializingStream"/>,
+        /// <see cref="IntervalSerializingStream"/>, and
+        /// <see cref="GeospatialTransformingStream.CreateForStatementExecutionAsync"/>), plus the
+        /// shared LZ4/Arrow/geospatial/complex pipeline when <paramref name="includeThriftCore"/> is true.
+        /// </summary>
+        internal static int RunSeaPipelineWarmup(byte[]? predecodedLz4Attachment, bool includeThriftCore)
+        {
+            try
+            {
                 IArrowType intType = ArrowTypeParser.MapToArrowType("INT", enableComplexDatatypeSupport: false);
                 IArrowType longType = ArrowTypeParser.MapToArrowType("BIGINT", enableComplexDatatypeSupport: false);
                 IArrowType stringType = ArrowTypeParser.MapToArrowType("STRING", enableComplexDatatypeSupport: false);
                 IArrowType decimalType = ArrowTypeParser.MapToArrowType("DECIMAL(10,2)", enableComplexDatatypeSupport: false);
+
+                Schema manifestSchema = new Schema(
+                    new[]
+                    {
+                        new Field("i", intType, nullable: true, new Dictionary<string, string> { [ColumnMetadataHelper.ArrowMetadataKey] = "INT" }),
+                        new Field("l", longType, nullable: true, new Dictionary<string, string> { [ColumnMetadataHelper.ArrowMetadataKey] = "BIGINT" }),
+                        new Field("s", stringType, nullable: true, new Dictionary<string, string> { [ColumnMetadataHelper.ArrowMetadataKey] = "STRING" }),
+                        new Field("d", decimalType, nullable: true, new Dictionary<string, string> { [ColumnMetadataHelper.ArrowMetadataKey] = "DECIMAL(10,2)" }),
+                    },
+                    metadata: null);
+
+                byte[] lz4Payload = predecodedLz4Attachment ?? Convert.FromBase64String(MinimalLz4ArrowIpcBase64);
 
                 // Isolated ephemeral pools: never share buffers with tenant DatabricksDatabase pools.
                 RecyclableMemoryStreamManager memoryStreamManager = new RecyclableMemoryStreamManager();
@@ -122,17 +183,6 @@ namespace AdbcDrivers.Databricks
                 using ConcatenatedReadOnlyMemoryStream concatStream =
                     new ConcatenatedReadOnlyMemoryStream(new[] { ipcBytes });
 
-                Schema manifestSchema = new Schema(
-                    new[]
-                    {
-                        new Field("i", intType, nullable: true, new Dictionary<string, string> { [ColumnMetadataHelper.ArrowMetadataKey] = "INT" }),
-                        new Field("l", longType, nullable: true, new Dictionary<string, string> { [ColumnMetadataHelper.ArrowMetadataKey] = "BIGINT" }),
-                        new Field("s", stringType, nullable: true, new Dictionary<string, string> { [ColumnMetadataHelper.ArrowMetadataKey] = "STRING" }),
-                        new Field("d", decimalType, nullable: true, new Dictionary<string, string> { [ColumnMetadataHelper.ArrowMetadataKey] = "DECIMAL(10,2)" }),
-                    },
-                    metadata: null);
-
-                int rowsRead = 0;
                 using IArrowArrayStream inner = new WarmupArrowStream(concatStream, manifestSchema);
                 IArrowArrayStream reader = new NullColumnSerializingStream(inner);
                 reader = new IntervalSerializingStream(reader);
@@ -141,23 +191,11 @@ namespace AdbcDrivers.Databricks
                     enableGeospatialSupport: false,
                     enableComplexDatatypeSupport: false,
                     CancellationToken.None).GetAwaiter().GetResult();
-                reader = new ComplexTypeSerializingStream(reader);
-                using (reader)
+                if (includeThriftCore)
                 {
-                    _ = reader.Schema;
-                    while (true)
-                    {
-                        using RecordBatch? batch = reader.ReadNextRecordBatchAsync(CancellationToken.None)
-                            .AsTask().GetAwaiter().GetResult();
-                        if (batch == null)
-                        {
-                            break;
-                        }
-                        rowsRead += batch.Length;
-                    }
+                    reader = new ComplexTypeSerializingStream(reader);
                 }
-
-                return rowsRead;
+                return DrainStream(reader);
             }
             catch
             {
@@ -166,70 +204,105 @@ namespace AdbcDrivers.Databricks
             }
         }
 
+        private static MemoryStream CreateReadOnlyMemoryStream(ReadOnlyMemory<byte> memory)
+        {
+            if (MemoryMarshal.TryGetArray(memory, out ArraySegment<byte> segment) && segment.Array != null)
+            {
+                return new MemoryStream(segment.Array, segment.Offset, segment.Count, writable: false);
+            }
+
+            return new MemoryStream(memory.ToArray(), writable: false);
+        }
+
+        private static int DrainStream(IArrowArrayStream reader)
+        {
+            int rowsRead = 0;
+            using (reader)
+            {
+                _ = reader.Schema;
+                while (true)
+                {
+                    using RecordBatch? batch = reader.ReadNextRecordBatchAsync(CancellationToken.None)
+                        .AsTask().GetAwaiter().GetResult();
+                    if (batch == null)
+                    {
+                        break;
+                    }
+                    rowsRead += batch.Length;
+                }
+            }
+
+            return rowsRead;
+        }
+
         /// <summary>
-        /// Encapsulates the once-per-process latches so unit tests can instantiate isolated
-        /// coordinators without mutating process-wide static state.
+        /// Encapsulates the once-per-process latches and CPU-count gate so unit tests can
+        /// instantiate isolated coordinators without mutating process-wide static state.
         /// </summary>
         internal sealed class WarmupCoordinator
         {
-            private int _sharedWarmedUp;
+            private int _thriftCoreWarmedUp;
             private int _seaWarmedUp;
-            private readonly Func<byte[]?> _seaWarmup;
-            private readonly Action<byte[]?> _sharedWarmup;
+            private readonly Func<int> _getProcessorCount;
+            private readonly Action _thriftWarmup;
+            private readonly Func<byte[]?> _seaJsonWarmup;
+            private readonly Action<byte[]?, bool> _seaPipelineWarmup;
 
             public WarmupCoordinator()
-                : this(RunSeaJsonWarmup, payload => _ = RunSharedWarmup(payload))
+                : this(
+                    () => Environment.ProcessorCount,
+                    () => _ = RunThriftCoreWarmup(null),
+                    RunSeaJsonWarmup,
+                    (payload, includeThriftCore) => _ = RunSeaPipelineWarmup(payload, includeThriftCore))
             {
             }
 
-            internal WarmupCoordinator(Func<byte[]?> seaWarmup, Action<byte[]?> sharedWarmup)
+            internal WarmupCoordinator(
+                Func<int> getProcessorCount,
+                Action thriftWarmup,
+                Func<byte[]?> seaJsonWarmup,
+                Action<byte[]?, bool> seaPipelineWarmup)
             {
-                _seaWarmup = seaWarmup ?? throw new ArgumentNullException(nameof(seaWarmup));
-                _sharedWarmup = sharedWarmup ?? throw new ArgumentNullException(nameof(sharedWarmup));
+                _getProcessorCount = getProcessorCount ?? throw new ArgumentNullException(nameof(getProcessorCount));
+                _thriftWarmup = thriftWarmup ?? throw new ArgumentNullException(nameof(thriftWarmup));
+                _seaJsonWarmup = seaJsonWarmup ?? throw new ArgumentNullException(nameof(seaJsonWarmup));
+                _seaPipelineWarmup = seaPipelineWarmup ?? throw new ArgumentNullException(nameof(seaPipelineWarmup));
             }
 
-            public bool TriggerSharedWarmup(IReadOnlyDictionary<string, string>? properties = null)
+            public bool TriggerThriftWarmup()
             {
-                if (properties != null && !IsWarmupEnabled(properties))
+                if (_getProcessorCount() <= MinProcessorCountExclusive)
                 {
                     return false;
                 }
 
-                if (Interlocked.CompareExchange(ref _sharedWarmedUp, 1, 0) != 0)
+                if (Interlocked.CompareExchange(ref _thriftCoreWarmedUp, 1, 0) != 0)
                 {
                     return false;
                 }
 
-                ThreadPool.UnsafeQueueUserWorkItem(_ => ExecuteSafe(() => _sharedWarmup(null)), null);
+                ThreadPool.UnsafeQueueUserWorkItem(_ => ExecuteSafe(_thriftWarmup), null);
                 return true;
             }
 
-            public bool TriggerStatementExecutionWarmup(IReadOnlyDictionary<string, string>? properties = null)
+            public bool TriggerStatementExecutionWarmup()
             {
-                if (properties != null && !IsWarmupEnabled(properties))
+                if (_getProcessorCount() <= MinProcessorCountExclusive)
                 {
                     return false;
                 }
 
-                bool runSea = Interlocked.CompareExchange(ref _seaWarmedUp, 1, 0) == 0;
-                bool runShared = Interlocked.CompareExchange(ref _sharedWarmedUp, 1, 0) == 0;
-                if (!runSea && !runShared)
+                if (Interlocked.CompareExchange(ref _seaWarmedUp, 1, 0) != 0)
                 {
                     return false;
                 }
 
+                bool includeThriftCore = Interlocked.CompareExchange(ref _thriftCoreWarmedUp, 1, 0) == 0;
                 ThreadPool.UnsafeQueueUserWorkItem(_ =>
                 {
                     byte[]? attachment = null;
-                    if (runSea)
-                    {
-                        ExecuteSafe(() => attachment = _seaWarmup());
-                    }
-
-                    if (runShared)
-                    {
-                        ExecuteSafe(() => _sharedWarmup(attachment));
-                    }
+                    ExecuteSafe(() => attachment = _seaJsonWarmup());
+                    ExecuteSafe(() => _seaPipelineWarmup(attachment, includeThriftCore));
                 }, null);
                 return true;
             }
@@ -244,6 +317,32 @@ namespace AdbcDrivers.Databricks
                 {
                     // Best-effort warm-up: never let exceptions escape onto a ThreadPool thread.
                 }
+            }
+        }
+
+        private sealed class SingleBatchArrowStream : IArrowArrayStream
+        {
+            private RecordBatch? _batch;
+
+            public Schema Schema { get; }
+
+            public SingleBatchArrowStream(Schema schema, RecordBatch batch)
+            {
+                Schema = schema;
+                _batch = batch;
+            }
+
+            public ValueTask<RecordBatch?> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default)
+            {
+                RecordBatch? batch = _batch;
+                _batch = null;
+                return new ValueTask<RecordBatch?>(batch);
+            }
+
+            public void Dispose()
+            {
+                _batch?.Dispose();
+                _batch = null;
             }
         }
 

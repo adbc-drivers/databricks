@@ -87,6 +87,48 @@ namespace AdbcDrivers.Databricks
 
         public override AdbcConnection Connect(IReadOnlyDictionary<string, string>? options)
         {
+            return ConnectCore(
+                options,
+                OpenThriftConnection,
+                OpenStatementExecutionConnection,
+                ColdStartWarmup.ProcessCoordinator);
+
+            // Builds and opens a Statement Execution API (SEA) connection. It creates its own HTTP
+            // client with the proper handler chain (TracingDelegatingHandler, RetryHttpHandler, and
+            // OAuth handlers when OAuth is configured). Disposes the connection if the open fails so
+            // a fallback (or a propagated error) does not leak the failed connection's HTTP client /
+            // handler chain.
+            AdbcConnection OpenStatementExecutionConnection(IReadOnlyDictionary<string, string> props, Action beforeOpen) =>
+                OpenOrDispose(
+                    new StatementExecutionConnection(props, this.RecyclableMemoryStreamManager, this.Lz4BufferPool),
+                    seaConnection =>
+                    {
+                        beforeOpen();
+                        seaConnection.OpenAsync().Wait();
+                        // When apply_ssp_with_queries=true, run post-open SET statements for each
+                        // adbc.databricks.ssp_*. No-op when false (SSPs already in CreateSession.session_confs).
+                        seaConnection.ApplyServerSidePropertiesAsync().Wait();
+                    });
+
+            // Builds and opens a traditional Thrift/HiveServer2 connection, disposing it if the open
+            // fails so a fallback to SEA does not leak the failed connection's resources.
+            AdbcConnection OpenThriftConnection(IReadOnlyDictionary<string, string> props, Action beforeOpen) =>
+                OpenOrDispose(
+                    new DatabricksConnection(props, this.RecyclableMemoryStreamManager, this.Lz4BufferPool),
+                    thriftConnection =>
+                    {
+                        beforeOpen();
+                        thriftConnection.OpenAsync().Wait();
+                        thriftConnection.ApplyServerSidePropertiesAsync().Wait();
+                    });
+        }
+
+        internal TConnection ConnectCore<TConnection>(
+            IReadOnlyDictionary<string, string>? options,
+            Func<IReadOnlyDictionary<string, string>, Action, TConnection> openThriftConnection,
+            Func<IReadOnlyDictionary<string, string>, Action, TConnection> openStatementExecutionConnection,
+            ColdStartWarmup.WarmupCoordinator warmupCoordinator)
+        {
             try
             {
                 IReadOnlyDictionary<string, string> mergedProperties = options == null
@@ -104,42 +146,26 @@ namespace AdbcDrivers.Databricks
                 // Lakehouse-RT fallback (pre-check + Thrift-rejection interception). Extracted into a
                 // seam so the routing glue is unit-testable without a live warehouse (see
                 // ReydenFallbackTests.RouteConnection_*).
-                return RouteConnection(mergedProperties, OpenThriftConnection, OpenStatementExecutionConnection);
-
-                // Builds and opens a Statement Execution API (SEA) connection. It creates its own HTTP
-                // client with the proper handler chain (TracingDelegatingHandler, RetryHttpHandler, and
-                // OAuth handlers when OAuth is configured). Disposes the connection if the open fails so
-                // a fallback (or a propagated error) does not leak the failed connection's HTTP client /
-                // handler chain.
-                AdbcConnection OpenStatementExecutionConnection(IReadOnlyDictionary<string, string> props) =>
-                    OpenOrDispose(
-                        new StatementExecutionConnection(props, this.RecyclableMemoryStreamManager, this.Lz4BufferPool),
-                        seaConnection =>
+                return RouteConnection(
+                    mergedProperties,
+                    props => openThriftConnection(
+                        props,
+                        () =>
                         {
                             if (enableColdStartWarmup)
                             {
-                                ColdStartWarmup.TriggerStatementExecutionWarmup();
+                                warmupCoordinator.TriggerThriftWarmup();
                             }
-                            seaConnection.OpenAsync().Wait();
-                            // When apply_ssp_with_queries=true, run post-open SET statements for each
-                            // adbc.databricks.ssp_*. No-op when false (SSPs already in CreateSession.session_confs).
-                            seaConnection.ApplyServerSidePropertiesAsync().Wait();
-                        });
-
-                // Builds and opens a traditional Thrift/HiveServer2 connection, disposing it if the open
-                // fails so a fallback to SEA does not leak the failed connection's resources.
-                AdbcConnection OpenThriftConnection(IReadOnlyDictionary<string, string> props) =>
-                    OpenOrDispose(
-                        new DatabricksConnection(props, this.RecyclableMemoryStreamManager, this.Lz4BufferPool),
-                        thriftConnection =>
+                        }),
+                    props => openStatementExecutionConnection(
+                        props,
+                        () =>
                         {
                             if (enableColdStartWarmup)
                             {
-                                ColdStartWarmup.TriggerSharedWarmup();
+                                warmupCoordinator.TriggerStatementExecutionWarmup();
                             }
-                            thriftConnection.OpenAsync().Wait();
-                            thriftConnection.ApplyServerSidePropertiesAsync().Wait();
-                        });
+                        }));
             }
             catch (AggregateException ae)
             {
