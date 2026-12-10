@@ -16,6 +16,8 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using AdbcDrivers.Databricks.Telemetry;
@@ -132,11 +134,25 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
             connection.TelemetryForTesting = fake;
 
             connection.EmitCreateSessionTelemetry();
-            Task disposeTask = Task.Run(connection.Dispose);
+            ActivitySource activitySource = new ActivitySource("DriverTelemetryWiringTests");
+            ActivityListener listener = new ActivityListener
+            {
+                ShouldListenTo = source => ReferenceEquals(source, activitySource),
+                Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData
+            };
+            ActivitySource.AddActivityListener(listener);
+            Task<Activity?> disposeTask = Task.Run(() =>
+            {
+                using Activity? activity = activitySource.StartActivity("connection.dispose");
+                connection.Dispose();
+                return activity;
+            });
             try
             {
                 Assert.Same(disposeTask, await Task.WhenAny(disposeTask, Task.Delay(TimeSpan.FromSeconds(20))));
-                await disposeTask;
+                Activity? activity = await disposeTask;
+                Assert.NotNull(activity);
+                Assert.Equal(blockTelemetryDispose, activity!.Events.Any(e => e.Name == "telemetry.dispose.timeout"));
 
                 Assert.Equal(
                     new[] { OperationType.CreateSession, OperationType.DeleteSession },
@@ -146,6 +162,8 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
             {
                 disposeGate.TrySetResult(true);
                 await Task.WhenAny(disposeTask, Task.Delay(TimeSpan.FromSeconds(20)));
+                listener.Dispose();
+                activitySource.Dispose();
             }
         }
 

@@ -189,7 +189,14 @@ namespace AdbcDrivers.Databricks.Telemetry
             await client.CloseAsync().ConfigureAwait(false);
             if (removedSharedClient)
             {
-                CircuitBreakerManager.GetInstance().RemoveCircuitBreaker(host);
+                // A client registered during the drain shares this host's breaker.
+                lock (_lock)
+                {
+                    if (!_clients.ContainsKey(host))
+                    {
+                        CircuitBreakerManager.GetInstance().RemoveCircuitBreaker(host);
+                    }
+                }
             }
         }
     }

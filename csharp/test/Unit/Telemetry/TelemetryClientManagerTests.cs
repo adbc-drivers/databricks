@@ -15,8 +15,10 @@
 */
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
@@ -74,6 +76,36 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
             public Task<bool> ExportAsync(IReadOnlyList<TelemetryFrontendLog> logs, CancellationToken ct = default)
             {
                 return Task.FromResult(true);
+            }
+        }
+
+        private sealed class TrackingHttpMessageHandler : HttpMessageHandler
+        {
+            public ConcurrentQueue<string> Events { get; } = new ConcurrentQueue<string>();
+            public TaskCompletionSource<bool> SendStarted { get; } = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            public TaskCompletionSource<bool>? SendGate { get; set; }
+
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                Events.Enqueue("send");
+                SendStarted.TrySetResult(true);
+                if (SendGate != null)
+                {
+                    Task gate = SendGate.Task;
+                    if (await Task.WhenAny(gate, Task.Delay(TimeSpan.FromSeconds(10))) != gate)
+                    {
+                        throw new TimeoutException("Telemetry send gate did not open.");
+                    }
+                    await gate;
+                }
+                Events.Enqueue("sent");
+                return new HttpResponseMessage(HttpStatusCode.OK);
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing) Events.Enqueue("dispose");
+                base.Dispose(disposing);
             }
         }
 
@@ -169,6 +201,96 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
             {
                 await manager.ReleaseClientAsync(host, client1);
                 await manager.ReleaseClientAsync(host, client2);
+            }
+        }
+
+        [Fact]
+        public async Task GetOrCreateClient_DisposesUnusedAndFailedTransfers()
+        {
+            TelemetryClientManager manager = new TelemetryClientManager();
+            string host = $"ownership-{Guid.NewGuid():N}.databricks.com";
+            TelemetryConfiguration config = new TelemetryConfiguration
+            {
+                Enabled = true, BatchSize = 1000, FlushIntervalMs = 3_600_000, MaxRetries = 0
+            };
+            TrackingHttpMessageHandler adopted = new TrackingHttpMessageHandler();
+            TrackingHttpMessageHandler unused = new TrackingHttpMessageHandler();
+            TrackingHttpMessageHandler failed = new TrackingHttpMessageHandler();
+            using HttpClient adoptedHttpClient = new HttpClient(adopted);
+            using HttpClient unusedHttpClient = new HttpClient(unused);
+            using HttpClient failedHttpClient = new HttpClient(failed);
+            ITelemetryClient? first = null;
+            ITelemetryClient? shared = null;
+            try
+            {
+                first = manager.GetOrCreateClient(host, adoptedHttpClient, true, config);
+                shared = manager.GetOrCreateClient(host, unusedHttpClient, true, config);
+                Assert.Same(first, shared);
+                Assert.Equal(new[] { "dispose" }, unused.Events);
+                Assert.Empty(adopted.Events);
+
+                ArgumentNullException error = Assert.Throws<ArgumentNullException>(() =>
+                    manager.GetOrCreateClient(host, failedHttpClient, true, null!));
+                Assert.Equal("config", error.ParamName);
+                Assert.Equal(new[] { "dispose" }, failed.Events);
+                Assert.Empty(adopted.Events);
+            }
+            finally
+            {
+                Task cleanup = Task.WhenAll(
+                    first == null ? Task.CompletedTask : manager.ReleaseClientAsync(host, first),
+                    shared == null ? Task.CompletedTask : manager.ReleaseClientAsync(host, shared));
+                Assert.Same(cleanup, await Task.WhenAny(cleanup, Task.Delay(TimeSpan.FromSeconds(10))));
+                await cleanup;
+            }
+        }
+
+        [Fact]
+        public async Task ReleaseClientAsync_DrainsBeforeDisposalAndPreservesReplacementBreaker()
+        {
+            TelemetryClientManager manager = new TelemetryClientManager();
+            string host = $"drain-{Guid.NewGuid():N}.databricks.com";
+            TelemetryConfiguration config = new TelemetryConfiguration
+            {
+                Enabled = true, BatchSize = 1000, FlushIntervalMs = 3_600_000, MaxRetries = 0
+            };
+            TaskCompletionSource<bool> sendGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            TrackingHttpMessageHandler adopted = new TrackingHttpMessageHandler { SendGate = sendGate };
+            TrackingHttpMessageHandler replacement = new TrackingHttpMessageHandler();
+            using HttpClient adoptedHttpClient = new HttpClient(adopted);
+            using HttpClient replacementHttpClient = new HttpClient(replacement);
+            ITelemetryClient? first = null;
+            ITelemetryClient? next = null;
+            Task? release = null;
+            try
+            {
+                first = manager.GetOrCreateClient(host, adoptedHttpClient, true, config);
+                first.Enqueue(new TelemetryFrontendLog { FrontendLogEventId = "final-drain" });
+                release = manager.ReleaseClientAsync(host, first);
+                Task timeout = Task.Delay(TimeSpan.FromSeconds(10));
+                Assert.NotSame(timeout, await Task.WhenAny(adopted.SendStarted.Task, release, timeout));
+                Assert.Equal(new[] { "send" }, adopted.Events);
+                Assert.False(release.IsCompleted);
+
+                CircuitBreaker breaker = CircuitBreakerManager.GetInstance().GetCircuitBreaker(host);
+                next = manager.GetOrCreateClient(host, replacementHttpClient, true, config);
+                Assert.NotSame(first, next);
+                sendGate.TrySetResult(true);
+                Assert.Same(release, await Task.WhenAny(release, Task.Delay(TimeSpan.FromSeconds(10))));
+                await release;
+
+                Assert.Equal(new[] { "send", "sent", "dispose" }, adopted.Events);
+                Assert.Same(breaker, CircuitBreakerManager.GetInstance().GetCircuitBreaker(host));
+                Assert.Empty(replacement.Events);
+            }
+            finally
+            {
+                sendGate.TrySetResult(true);
+                Task cleanup = Task.WhenAll(
+                    release ?? (first == null ? Task.CompletedTask : manager.ReleaseClientAsync(host, first)),
+                    next == null ? Task.CompletedTask : manager.ReleaseClientAsync(host, next));
+                Assert.Same(cleanup, await Task.WhenAny(cleanup, Task.Delay(TimeSpan.FromSeconds(10))));
+                await cleanup;
             }
         }
 
