@@ -50,7 +50,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
     {
         public static IEnumerable<object[]> ReplayCases()
         {
-            foreach (string contentKind in new[] { "bytes", "string", "seekable", "offset", "moved", "nonseekable", "derived", "derived-string", "derived-stream", "empty", "null"
+            foreach (string contentKind in new[] { "bytes", "string", "seekable", "offset", "moved", "nonseekable", "derived", "derived-string", "derived-stream", "empty", "empty-stream", "null"
 #if NET8_0_OR_GREATER
                 , "memory"
 #endif
@@ -92,6 +92,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 case "memory": content = new ReadOnlyMemoryContent(expected); break;
 #endif
                 case "empty": content = new ByteArrayContent(Array.Empty<byte>()); expected = Array.Empty<byte>(); break;
+                case "empty-stream": content = new StreamContent(new MemoryStream(Array.Empty<byte>())); expected = Array.Empty<byte>(); break;
                 default: content = null; expected = Array.Empty<byte>(); break;
             }
             if (content != null)
