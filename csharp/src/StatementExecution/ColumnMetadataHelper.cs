@@ -184,6 +184,52 @@ namespace AdbcDrivers.Databricks.StatementExecution
             };
         }
 
+        internal readonly struct ResolvedColumnType
+        {
+            internal ResolvedColumnType(
+                string baseTypeName, byte[] baseTypeNameUtf8, long? columnSizeOverride, long? decimalDigitsOverride)
+            {
+                BaseTypeName = baseTypeName;
+                BaseTypeNameUtf8 = baseTypeNameUtf8;
+                ColumnSizeOverride = columnSizeOverride;
+                DecimalDigitsOverride = decimalDigitsOverride;
+            }
+
+            internal string BaseTypeName { get; }
+            internal byte[] BaseTypeNameUtf8 { get; }
+            internal long? ColumnSizeOverride { get; }
+            internal long? DecimalDigitsOverride { get; }
+        }
+
+        internal static ResolvedColumnType ResolveColumnType(string typeName)
+        {
+            string baseName = GetBaseTypeName(typeName);
+            byte[] baseNameUtf8 = System.Text.Encoding.UTF8.GetBytes(baseName);
+            if (baseName is "DECIMAL" or "NUMERIC")
+            {
+                int precision = SqlDecimalTypeParser.DecimalPrecisionDefault;
+                int scale = SqlDecimalTypeParser.DecimalScaleDefault;
+                if (SqlTypeNameParser<SqlDecimalParserResult>.TryParse(typeName, out SqlTypeNameParserResult? result)
+                    && result is SqlDecimalParserResult decimalResult)
+                {
+                    precision = decimalResult.Precision;
+                    scale = decimalResult.Scale;
+                }
+                return new ResolvedColumnType(baseName, baseNameUtf8, precision, scale);
+            }
+            if (s_charBaseTypes.Contains(baseName))
+            {
+                int columnSize = baseName switch
+                {
+                    "STRING" => int.MaxValue,
+                    "CHAR" or "NCHAR" => GetParsedColumnSize(typeName) ?? 255,
+                    _ => GetParsedColumnSize(typeName) ?? SqlVarcharTypeParser.VarcharColumnSizeDefault,
+                };
+                return new ResolvedColumnType(baseName, baseNameUtf8, columnSize, null);
+            }
+            return new ResolvedColumnType(baseName, baseNameUtf8, null, null);
+        }
+
         internal static (long ColumnSize, long DecimalDigits) NormalizePrecisionAndScale(
             string? typeName, long? columnSize, long? decimalDigits)
         {

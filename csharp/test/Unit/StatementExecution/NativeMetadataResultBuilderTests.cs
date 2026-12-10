@@ -14,13 +14,17 @@
  * limitations under the License.
  */
 
+using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using AdbcDrivers.Databricks.StatementExecution;
 using AdbcDrivers.HiveServer2;
 using AdbcDrivers.HiveServer2.Hive2;
 using Apache.Arrow;
+using Apache.Arrow.Adbc;
 using Apache.Arrow.Types;
 using Xunit;
 
@@ -287,5 +291,385 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
             Assert.Throws<DatabricksException>(() => NativeMetadataResultBuilder.Build(
                 new MetadataBatches(new List<RecordBatch> { nativeBatch }, true), target, MetadataOperation.GetColumns));
         }
+
+        [Fact]
+        public async Task GetColumns_MultiBatchNonAlignedNullsUnicodeAndTypeCacheOverflow_PreservesEveryCell()
+        {
+            // Non-multiple-of-8 batch lengths exercise bitmap alignment across batches; >64 distinct
+            // TYPE_NAME values exercise ColumnTypeCache overflow alongside repeated cache hits.
+            Schema target = new Schema(MetadataSchemaFactory.CreateColumnMetadataSchema().FieldsList.Reverse(), null);
+            Field[] sourceFields = target.FieldsList.Where(f => f.Name != "BASE_TYPE_NAME").ToArray();
+            Schema sourceSchema = new Schema(sourceFields, null);
+
+            string unicodeRemark = new string('A', 2048) + " café naïve 日本語 😀 " + new string('Z', 2048);
+            int[] batchLengths = { 3, 5, 7, 13, 60 };
+            int totalRows = batchLengths.Sum();
+
+            string?[] expectedTypes = new string?[totalRows];
+            string?[] expectedCats = new string?[totalRows];
+            string?[] expectedRemarks = new string?[totalRows];
+            int?[] rawSizes = new int?[totalRows];
+            int?[] rawDigits = new int?[totalRows];
+            int?[] rawBufLen = new int?[totalRows];
+
+            for (int r = 0; r < totalRows; r++)
+            {
+                expectedTypes[r] = r switch
+                {
+                    0 => null,
+                    1 => "",
+                    2 => "BYTE",
+                    3 => "SHORT",
+                    4 => "LONG",
+                    5 => "DECIMAL(12,4)",
+                    6 => "NUMERIC(7,2)",
+                    7 => "VARCHAR(33)",
+                    8 => "CHAR(8)",
+                    9 => "STRING",
+                    10 => "geometry(0)",
+                    11 => "DECIMAL",
+                    12 => "VARCHAR",
+                    _ => r < 80 ? $"STRUCT<f{r}:INT>" : "DECIMAL(12,4)",
+                };
+                expectedCats[r] = (r % 4 == 0) ? null : "main";
+                expectedRemarks[r] = (r % 5 == 0) ? null : (r % 3 == 0 ? "" : $"{unicodeRemark}_{r}");
+                rawSizes[r] = (r % 3 == 0) ? null : r + 1;
+                rawDigits[r] = (r % 4 == 0) ? null : r % 9;
+                rawBufLen[r] = (r % 2 == 0) ? null : r * 2;
+            }
+
+            List<RecordBatch> batches = new List<RecordBatch>();
+            int offset = 0;
+            foreach (int len in batchLengths)
+            {
+                IArrowArray[] cols = new IArrowArray[sourceFields.Length];
+                for (int f = 0; f < sourceFields.Length; f++)
+                {
+                    Field field = sourceFields[f];
+                    if (field.DataType.TypeId == ArrowTypeId.String)
+                    {
+                        StringArray.Builder sb = new StringArray.Builder();
+                        for (int i = 0; i < len; i++)
+                        {
+                            int g = offset + i;
+                            string? val = field.Name switch
+                            {
+                                "TABLE_CAT" => expectedCats[g],
+                                "TYPE_NAME" => expectedTypes[g],
+                                "REMARKS" => expectedRemarks[g],
+                                "COLUMN_NAME" => $"col_{g}",
+                                _ => (g % 7 == 0) ? null : $"{field.Name}_{g}",
+                            };
+                            if (val == null) sb.AppendNull(); else sb.Append(val);
+                        }
+                        cols[f] = sb.Build();
+                    }
+                    else if (field.DataType.TypeId == ArrowTypeId.Int16)
+                    {
+                        Int16Array.Builder ib = new Int16Array.Builder();
+                        for (int i = 0; i < len; i++)
+                        {
+                            int g = offset + i;
+                            if (g % 3 == 0) ib.AppendNull(); else ib.Append((short)(g - 10));
+                        }
+                        cols[f] = ib.Build();
+                    }
+                    else
+                    {
+                        Int32Array.Builder ib = new Int32Array.Builder();
+                        for (int i = 0; i < len; i++)
+                        {
+                            int g = offset + i;
+                            int? val = field.Name switch
+                            {
+                                "COLUMN_SIZE" => rawSizes[g],
+                                "DECIMAL_DIGITS" => rawDigits[g],
+                                "BUFFER_LENGTH" => rawBufLen[g],
+                                "ORDINAL_POSITION" => g + 1,
+                                _ => g,
+                            };
+                            if (val.HasValue) ib.Append(val.Value); else ib.AppendNull();
+                        }
+                        cols[f] = ib.Build();
+                    }
+                }
+                batches.Add(new RecordBatch(sourceSchema, cols, len));
+                offset += len;
+            }
+
+            try
+            {
+                MetadataBatches response = new MetadataBatches(batches, true, "fallback_cat");
+                QueryResult result = NativeMetadataResultBuilder.Build(response, target, MetadataOperation.GetColumns);
+                using var stream = result.Stream!;
+                using RecordBatch output = (await stream.ReadNextRecordBatchAsync())!;
+
+                Assert.Equal(totalRows, result.RowCount);
+                Assert.Equal(totalRows, output.Length);
+
+                StringArray outCat = (StringArray)output.Column("TABLE_CAT");
+                StringArray outType = (StringArray)output.Column("TYPE_NAME");
+                StringArray outBase = (StringArray)output.Column("BASE_TYPE_NAME");
+                StringArray outRemarks = (StringArray)output.Column("REMARKS");
+                Int32Array outSize = (Int32Array)output.Column("COLUMN_SIZE");
+                Int32Array outDigits = (Int32Array)output.Column("DECIMAL_DIGITS");
+                Int32Array outBuf = (Int32Array)output.Column("BUFFER_LENGTH");
+                Int16Array outSourceType = (Int16Array)output.Column("SOURCE_DATA_TYPE");
+
+                for (int r = 0; r < totalRows; r++)
+                {
+                    Assert.Equal(expectedCats[r] ?? "fallback_cat", outCat.GetString(r));
+                    Assert.Equal(expectedTypes[r], outType.IsNull(r) ? null : outType.GetString(r));
+                    string? expectedBase = expectedTypes[r] == null ? null : ColumnMetadataHelper.GetBaseTypeName(expectedTypes[r]!);
+                    Assert.Equal(expectedBase, outBase.IsNull(r) ? null : outBase.GetString(r));
+                    Assert.Equal(expectedRemarks[r], outRemarks.IsNull(r) ? null : outRemarks.GetString(r));
+
+                    var expectedNorm = ColumnMetadataHelper.NormalizePrecisionAndScale(expectedTypes[r], rawSizes[r], rawDigits[r]);
+                    Assert.Equal((int)expectedNorm.ColumnSize, outSize.GetValue(r));
+                    Assert.Equal((int)expectedNorm.DecimalDigits, outDigits.GetValue(r));
+                    Assert.Equal(rawBufLen[r], outBuf.GetValue(r));
+                    Assert.Equal(r % 3 == 0 ? (short?)null : (short)(r - 10), outSourceType.GetValue(r));
+                }
+            }
+            finally
+            {
+                foreach (RecordBatch batch in batches) batch.Dispose();
+            }
+        }
+
+        [Fact]
+        public async Task GetColumns_SlicedInputBatches_PreserveOffsetAndNulls()
+        {
+            Schema target = MetadataSchemaFactory.CreateColumnMetadataSchema();
+            Field[] sourceFields = target.FieldsList.Where(f => f.Name != "BASE_TYPE_NAME").ToArray();
+            Schema sourceSchema = new Schema(sourceFields, null);
+
+            IArrowArray[] fullArrays = sourceFields.Select(field =>
+            {
+                if (field.DataType.TypeId == ArrowTypeId.String)
+                {
+                    StringArray.Builder sb = new StringArray.Builder();
+                    for (int i = 0; i < 6; i++)
+                    {
+                        if (field.Name == "REMARKS" && i == 3) sb.AppendNull();
+                        else if (field.Name == "TYPE_NAME") sb.Append(i == 2 ? "DECIMAL(9,3)" : "INT");
+                        else if (field.Name == "TABLE_CAT") sb.Append("main");
+                        else sb.Append($"{field.Name}_{i}");
+                    }
+                    return (IArrowArray)sb.Build();
+                }
+                if (field.DataType.TypeId == ArrowTypeId.Int16)
+                {
+                    Int16Array.Builder ib = new Int16Array.Builder();
+                    for (int i = 0; i < 6; i++)
+                    {
+                        if (i == 4) ib.AppendNull(); else ib.Append((short)(i + 10));
+                    }
+                    return (IArrowArray)ib.Build();
+                }
+                Int32Array.Builder i32 = new Int32Array.Builder();
+                for (int i = 0; i < 6; i++)
+                {
+                    if (field.Name == "BUFFER_LENGTH" && i == 2) i32.AppendNull();
+                    else i32.Append(i + 100);
+                }
+                return (IArrowArray)i32.Build();
+            }).ToArray();
+
+            using RecordBatch fullBatch = new RecordBatch(sourceSchema, fullArrays, 6);
+            IArrowArray[] slicedArrays = Enumerable.Range(0, sourceFields.Length)
+                .Select(i => ArrowArrayFactory.Slice(fullBatch.Column(i), 2, 3))
+                .ToArray();
+            using RecordBatch slicedBatch = new RecordBatch(sourceSchema, slicedArrays, 3);
+
+            MetadataBatches response = new MetadataBatches(new List<RecordBatch> { slicedBatch }, true, "main");
+            QueryResult result = NativeMetadataResultBuilder.Build(response, target, MetadataOperation.GetColumns);
+            using var stream = result.Stream!;
+            using RecordBatch output = (await stream.ReadNextRecordBatchAsync())!;
+
+            Assert.Equal(3, output.Length);
+            StringArray colNames = (StringArray)output.Column("COLUMN_NAME");
+            StringArray remarks = (StringArray)output.Column("REMARKS");
+            Int32Array colSize = (Int32Array)output.Column("COLUMN_SIZE");
+            Int32Array decDigits = (Int32Array)output.Column("DECIMAL_DIGITS");
+            Int32Array bufLen = (Int32Array)output.Column("BUFFER_LENGTH");
+            Int16Array srcType = (Int16Array)output.Column("SOURCE_DATA_TYPE");
+
+            Assert.Equal("COLUMN_NAME_2", colNames.GetString(0));
+            Assert.Equal("COLUMN_NAME_3", colNames.GetString(1));
+            Assert.Equal("COLUMN_NAME_4", colNames.GetString(2));
+            Assert.Equal("REMARKS_2", remarks.GetString(0));
+            Assert.True(remarks.IsNull(1));
+            Assert.Equal("REMARKS_4", remarks.GetString(2));
+            Assert.Equal(9, colSize.GetValue(0));
+            Assert.Equal(3, decDigits.GetValue(0));
+            Assert.Equal(103, colSize.GetValue(1));
+            Assert.Equal(103, decDigits.GetValue(1));
+            Assert.True(bufLen.IsNull(0));
+            Assert.Equal(103, bufLen.GetValue(1));
+            Assert.Equal((short)12, srcType.GetValue(0));
+            Assert.Equal((short)13, srcType.GetValue(1));
+            Assert.True(srcType.IsNull(2));
+        }
+
+        [Fact]
+        public async Task GetColumns_OutputBuffersAreIndependentOfInputBatchDisposal()
+        {
+            Schema target = MetadataSchemaFactory.CreateColumnMetadataSchema();
+            Field[] sourceFields = target.FieldsList.Where(f => f.Name != "BASE_TYPE_NAME").ToArray();
+            Schema sourceSchema = new Schema(sourceFields, null);
+
+            RecordBatch CreateBatch(string remark)
+            {
+                IArrowArray[] arrays = sourceFields.Select(field => field.DataType.TypeId switch
+                {
+                    ArrowTypeId.String => (IArrowArray)new StringArray.Builder().Append(
+                        field.Name == "TYPE_NAME" ? "STRING" : field.Name == "REMARKS" ? remark : "val").Build(),
+                    ArrowTypeId.Int16 => new Int16Array.Builder().Append(7).Build(),
+                    _ => new Int32Array.Builder().Append(42).Build(),
+                }).ToArray();
+                return new RecordBatch(sourceSchema, arrays, 1);
+            }
+
+            // (a) Disposing input before consuming output stream must not invalidate output.
+            QueryResult result;
+            using (RecordBatch input = CreateBatch("persisted remark"))
+            {
+                result = NativeMetadataResultBuilder.Build(
+                    new MetadataBatches(new List<RecordBatch> { input }, true, "main"),
+                    target, MetadataOperation.GetColumns);
+            }
+            using (var stream = result.Stream!)
+            using (RecordBatch output = (await stream.ReadNextRecordBatchAsync())!)
+            {
+                Assert.Equal("persisted remark", ((StringArray)output.Column("REMARKS")).GetString(0));
+                Assert.Equal("STRING", ((StringArray)output.Column("BASE_TYPE_NAME")).GetString(0));
+                Assert.Equal(42, ((Int32Array)output.Column("ORDINAL_POSITION")).GetValue(0));
+            }
+
+            // (b) Disposing output before reading ColumnMetadataResult.Rows must not invalidate input.
+            using RecordBatch input2 = CreateBatch("still readable");
+            ColumnMetadataResult cmr = new ColumnMetadataResult(
+                new[] { new MetadataBatches(new List<RecordBatch> { input2 }, true, "main") });
+            QueryResult flat = await FlatColumnsResultBuilder.BuildFlatColumnsResultAsync(cmr, CancellationToken.None);
+            using (var stream = flat.Stream!)
+            using (RecordBatch output = (await stream.ReadNextRecordBatchAsync())!)
+            {
+                Assert.Equal("still readable", ((StringArray)output.Column("REMARKS")).GetString(0));
+            }
+            ColumnRow decoded = Assert.Single(cmr.Rows);
+            Assert.Equal("val", decoded.Name);
+            Assert.Equal("STRING", decoded.TypeName);
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(1)]
+        public void Build_RejectsUnsupportedTargetFieldTypeEvenWhenEmpty(int rowCount)
+        {
+            Schema target = new Schema(new[]
+            {
+                new Field("TABLE_CAT", StringType.Default, true),
+                new Field("UNSUPPORTED", BooleanType.Default, true),
+            }, null);
+            List<RecordBatch> batches = new List<RecordBatch>();
+            if (rowCount > 0)
+            {
+                Schema source = new Schema(new[] { new Field("TABLE_CAT", StringType.Default, true) }, null);
+                // Match count=2 so schema validation checks unsupported type rather than column count
+                batches.Add(new RecordBatch(target, new IArrowArray[]
+                {
+                    new StringArray.Builder().Append("main").Build(),
+                    new BooleanArray.Builder().Append(true).Build(),
+                }, 1));
+            }
+            try
+            {
+                Assert.Throws<DatabricksException>(() => NativeMetadataResultBuilder.Build(
+                    new MetadataBatches(batches, true), target, MetadataOperation.GetCatalogs));
+            }
+            finally
+            {
+                foreach (RecordBatch batch in batches) batch.Dispose();
+            }
+        }
+
+        [Fact]
+        public void GetColumns_NarrowingOverflowThrowsOverflowException()
+        {
+            Schema target = MetadataSchemaFactory.CreateColumnMetadataSchema();
+            Field[] sourceFields = target.FieldsList.Where(f => f.Name != "BASE_TYPE_NAME").Select(f =>
+                f.Name == "ORDINAL_POSITION" ? new Field(f.Name, Int64Type.Default, true) : f).ToArray();
+            Schema sourceSchema = new Schema(sourceFields, null);
+            IArrowArray[] arrays = sourceFields.Select(field => field.Name == "ORDINAL_POSITION"
+                ? (IArrowArray)new Int64Array.Builder().Append((long)int.MaxValue + 1).Build()
+                : field.DataType.TypeId == ArrowTypeId.String
+                    ? new StringArray.Builder().Append(field.Name == "TYPE_NAME" ? "INT" : "v").Build()
+                    : field.DataType.TypeId == ArrowTypeId.Int16
+                        ? new Int16Array.Builder().Append(0).Build()
+                        : new Int32Array.Builder().Append(0).Build()).ToArray();
+            using RecordBatch batch = new RecordBatch(sourceSchema, arrays, 1);
+
+            Assert.Throws<OverflowException>(() => NativeMetadataResultBuilder.Build(
+                new MetadataBatches(new List<RecordBatch> { batch }, true, "main"),
+                target, MetadataOperation.GetColumns));
+        }
+
+        [Fact]
+        public void ColumnMetadataResult_MalformedZeroRowNativeBatch_StillThrowsEagerly()
+        {
+            Schema badSchema = new Schema(new[] { new Field("ONLY_ONE", StringType.Default, true) }, null);
+            using RecordBatch emptyBad = new RecordBatch(badSchema, new IArrowArray[] { new StringArray.Builder().Build() }, 0);
+
+            Assert.Throws<DatabricksException>(() => new ColumnMetadataResult(
+                new[] { new MetadataBatches(new List<RecordBatch> { emptyBad }, true, "main") }));
+        }
+
+#if NET8_0_OR_GREATER
+        [Fact]
+        public void ColumnMetadataResult_NativeConstructor_DoesNotDecodeRowsEagerly()
+        {
+            Schema target = MetadataSchemaFactory.CreateColumnMetadataSchema();
+            Field[] sourceFields = target.FieldsList.Where(f => f.Name != "BASE_TYPE_NAME").ToArray();
+            Schema sourceSchema = new Schema(sourceFields, null);
+            const int rowCount = 2000;
+            IArrowArray[] arrays = sourceFields.Select(field =>
+            {
+                if (field.DataType.TypeId == ArrowTypeId.String)
+                {
+                    StringArray.Builder sb = new StringArray.Builder();
+                    for (int i = 0; i < rowCount; i++)
+                        sb.Append(field.Name == "TYPE_NAME" ? "INT" : $"v_{i}");
+                    return (IArrowArray)sb.Build();
+                }
+                if (field.DataType.TypeId == ArrowTypeId.Int16)
+                {
+                    Int16Array.Builder ib = new Int16Array.Builder();
+                    for (int i = 0; i < rowCount; i++) ib.Append(0);
+                    return (IArrowArray)ib.Build();
+                }
+                Int32Array.Builder i32 = new Int32Array.Builder();
+                for (int i = 0; i < rowCount; i++) i32.Append(i);
+                return (IArrowArray)i32.Build();
+            }).ToArray();
+
+            using RecordBatch batch = new RecordBatch(sourceSchema, arrays, rowCount);
+            MetadataBatches[] input = { new MetadataBatches(new List<RecordBatch> { batch }, true, "main") };
+
+            // Warm up JIT
+            _ = new ColumnMetadataResult(input);
+
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            ColumnMetadataResult cmr = new ColumnMetadataResult(input);
+            long ctorAllocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+            Assert.True(cmr.IsNative);
+            // Eagerly decoding 2000 ColumnRows allocates >1 MB; lazy construction validates schema only (<64 KB).
+            Assert.InRange(ctorAllocated, 0, 64 * 1024);
+
+            // Accessing Rows still decodes every row lazily.
+            Assert.Equal(rowCount, cmr.Rows.Count);
+        }
+#endif
     }
 }
