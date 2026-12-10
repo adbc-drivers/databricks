@@ -44,6 +44,8 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
     /// </summary>
     internal sealed class CloudFetchDownloader : ICloudFetchDownloader
     {
+        private const int CopyBufferSize = 81920;
+
         private readonly IActivityTracer _activityTracer;
         private readonly BlockingCollection<IDownloadResult> _downloadQueue;
         private readonly BlockingCollection<IDownloadResult> _resultQueue;
@@ -547,386 +549,400 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
             });
         }
 
-        private async Task DownloadFileAsync(IDownloadResult downloadResult, CancellationToken cancellationToken)
+        internal async Task DownloadFileAsync(IDownloadResult downloadResult, CancellationToken cancellationToken)
         {
             await _activityTracer.TraceActivityAsync(async activity =>
             {
                 string url = downloadResult.FileUrl;
                 string sanitizedUrl = SanitizeUrl(downloadResult.FileUrl);
                 byte[]? fileData = null;
+                // Use connection resources when provided, otherwise create a fallback manager.
                 var memoryStreamManager = _isLz4Compressed ? _memoryStreamManager ?? new RecyclableMemoryStreamManager() : null;
-                using var compressedData = memoryStreamManager?.GetStream();
+                RecyclableMemoryStream? compressedData = null;
                 bool downloaded = false;
 
-                // Use the size directly from the download result
-                long size = downloadResult.Size;
-
-                // Add tags to the Activity for filtering/searching
-                activity?.SetTag("cloudfetch.offset", downloadResult.StartRowOffset);
-                activity?.SetTag("cloudfetch.sanitized_url", sanitizedUrl);
-                activity?.SetTag("cloudfetch.expected_size_bytes", size);
-
-                // Create a stopwatch to track download time
-                var stopwatch = Stopwatch.StartNew();
-
-                // Log download start
-                activity?.AddEvent("cloudfetch.download_start", [
-                new("offset", downloadResult.StartRowOffset),
-                    new("sanitized_url", sanitizedUrl),
-                    new("expected_size_bytes", size),
-                    new("expected_size_kb", size / 1024.0)
-            ]);
-
-                long fileOffset = downloadResult.StartRowOffset;
-                CancellationToken effectiveToken = _stragglerDetector?.RegisterDownload(fileOffset, size, cancellationToken, activity)
-                                                   ?? cancellationToken;
-
-                // Retry logic with time-budget approach and exponential backoff with jitter.
-                // Same pattern as RetryHttpHandler: tracks cumulative backoff sleep time against
-                // the budget. This gives transient issues (firewall, proxy 502, connection drops)
-                // enough time to resolve.
-                int currentBackoffMs = (int)Math.Min(Math.Max(0L, (long)_retryDelayMs), 32_000L);
-                long retryTimeoutMs = Math.Min((long)_retryTimeoutSeconds, int.MaxValue / 1000L) * 1000L;
-                long totalRetryWaitMs = 0;
-                int attemptCount = 0;
-                Exception? lastException = null;
-
-                while (!cancellationToken.IsCancellationRequested)
+                try
                 {
-                    // Check max retry count before each attempt (0 = no limit, >0 = total attempts)
-                    if (_maxRetries > 0 && attemptCount >= _maxRetries)
+                    // Use the size directly from the download result
+                    long size = downloadResult.Size;
+
+                    // Add tags to the Activity for filtering/searching
+                    activity?.SetTag("cloudfetch.offset", downloadResult.StartRowOffset);
+                    activity?.SetTag("cloudfetch.sanitized_url", sanitizedUrl);
+                    activity?.SetTag("cloudfetch.expected_size_bytes", size);
+
+                    // Create a stopwatch to track download time
+                    var stopwatch = Stopwatch.StartNew();
+
+                    // Log download start
+                    activity?.AddEvent("cloudfetch.download_start", [
+                    new("offset", downloadResult.StartRowOffset),
+                        new("sanitized_url", sanitizedUrl),
+                        new("expected_size_bytes", size),
+                        new("expected_size_kb", size / 1024.0)
+                ]);
+
+                    long fileOffset = downloadResult.StartRowOffset;
+                    CancellationToken effectiveToken = _stragglerDetector?.RegisterDownload(fileOffset, size, cancellationToken, activity)
+                                                       ?? cancellationToken;
+
+                    // Retry logic with time-budget approach and exponential backoff with jitter.
+                    // Same pattern as RetryHttpHandler: tracks cumulative backoff sleep time against
+                    // the budget. This gives transient issues (firewall, proxy 502, connection drops)
+                    // enough time to resolve.
+                    int currentBackoffMs = (int)Math.Min(Math.Max(0L, (long)_retryDelayMs), 32_000L);
+                    long retryTimeoutMs = Math.Min((long)_retryTimeoutSeconds, int.MaxValue / 1000L) * 1000L;
+                    long totalRetryWaitMs = 0;
+                    int attemptCount = 0;
+                    Exception? lastException = null;
+
+                    while (!cancellationToken.IsCancellationRequested)
                     {
-                        activity?.AddEvent("cloudfetch.download_max_retries_exceeded", [
-                            new("offset", downloadResult.StartRowOffset),
-                            new("sanitized_url", sanitizedUrl),
-                            new("total_attempts", attemptCount),
-                            new("max_retries", _maxRetries)
-                        ]);
-                        break;
-                    }
-
-                    attemptCount++;
-                    try
-                    {
-                        // Create HTTP request with optional custom headers
-                        using var request = new HttpRequestMessage(HttpMethod.Get, url);
-
-                        // Add custom headers if provided
-                        if (downloadResult.HttpHeaders != null)
+                        // Check max retry count before each attempt (0 = no limit, >0 = total attempts)
+                        if (_maxRetries > 0 && attemptCount >= _maxRetries)
                         {
-                            foreach (var header in downloadResult.HttpHeaders)
-                            {
-                                request.Headers.TryAddWithoutValidation(header.Key, header.Value);
-                            }
-                        }
-
-                        // Download the file directly
-                        using HttpResponseMessage response = await _httpClient.SendAsync(
-                            request,
-                            HttpCompletionOption.ResponseHeadersRead,
-                            effectiveToken).ConfigureAwait(false);
-
-                        // Issue #480: stamp the OTel HTTP semantic attribute
-                        // http.response.status_code on the DownloadFile span
-                        // so 200 / 403 (expired URL) / 503 (throttle) /
-                        // other-server-error traces are distinguishable.
-                        // Set unconditionally — both success and error
-                        // responses (after retries) should carry the last
-                        // observed status code. The exception path (no
-                        // response received) intentionally leaves the tag
-                        // absent; the span's exception event already
-                        // captures the failure mode.
-                        activity?.SetTag("http.response.status_code", (int)response.StatusCode);
-
-                        // Check if the response indicates an expired URL (typically 403 or 401)
-                        if (response.StatusCode == System.Net.HttpStatusCode.Forbidden ||
-                            response.StatusCode == System.Net.HttpStatusCode.Unauthorized)
-                        {
-                            // If we've already tried refreshing too many times, fail
-                            if (downloadResult.RefreshAttempts >= _maxUrlRefreshAttempts)
-                            {
-                                throw new InvalidOperationException($"Failed to download file after {downloadResult.RefreshAttempts} URL refresh attempts.");
-                            }
-
-                            // Try to refresh the URL
-                            var refreshedResults = await _resultFetcher.RefreshUrlsAsync(downloadResult.StartRowOffset, cancellationToken);
-                            var refreshedResult = refreshedResults.FirstOrDefault(r => r.StartRowOffset == downloadResult.StartRowOffset);
-                            if (refreshedResult != null)
-                            {
-                                // Update the download result with the refreshed URL
-                                downloadResult.UpdateWithRefreshedUrl(refreshedResult.FileUrl, refreshedResult.ExpirationTime, refreshedResult.HttpHeaders);
-                                url = refreshedResult.FileUrl;
-                                sanitizedUrl = SanitizeUrl(url);
-
-                                activity?.AddEvent("cloudfetch.url_refreshed_after_auth_error", [
-                                    new("offset", refreshedResult.StartRowOffset),
-                                    new("sanitized_url", sanitizedUrl)
-                                ]);
-
-                                // Continue to the next retry attempt with the refreshed URL
-                                continue;
-                            }
-                            else
-                            {
-                                // If refresh failed, throw an exception
-                                throw new InvalidOperationException("Failed to refresh expired URL.");
-                            }
-                        }
-
-                        response.EnsureSuccessStatusCode();
-
-                        // Log the download size from response headers
-                        long? contentLength = response.Content.Headers.ContentLength;
-                        if (contentLength.HasValue && contentLength.Value > 0)
-                        {
-                            activity?.AddEvent("cloudfetch.content_length", [
+                            activity?.AddEvent("cloudfetch.download_max_retries_exceeded", [
                                 new("offset", downloadResult.StartRowOffset),
                                 new("sanitized_url", sanitizedUrl),
-                                new("content_length_bytes", contentLength.Value),
-                                new("content_length_mb", contentLength.Value / 1024.0 / 1024.0)
+                                new("total_attempts", attemptCount),
+                                new("max_retries", _maxRetries)
                             ]);
-                        }
-                        else
-                        {
-                            activity?.AddEvent("cloudfetch.content_length_missing", [
-                                new("offset", downloadResult.StartRowOffset),
-                                new("sanitized_url", sanitizedUrl)
-                            ]);
+                            break;
                         }
 
-                        // Read the file data with an explicit timeout.
-                        // ReadAsByteArrayAsync() on net472 has no CancellationToken overload,
-                        // and HttpClient.Timeout does not protect body reads when
-                        // HttpCompletionOption.ResponseHeadersRead is used — SendAsync returns
-                        // after headers, and the subsequent body read is a separate call on
-                        // HttpContent with no timeout coverage.
-                        // Using CopyToAsync with an explicit token ensures dead TCP connections
-                        // are detected on every 81920-byte chunk read.
-                        // When straggler detection is enabled, link from effectiveToken so both
-                        // the straggler deadline and the body timeout are respected.
-                        CancellationToken baseToken = _stragglerDetector != null ? effectiveToken : cancellationToken;
-                        using (var bodyTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(baseToken))
+                        attemptCount++;
+                        try
                         {
-                            bodyTimeoutCts.CancelAfter(TimeSpan.FromMinutes(_timeoutMinutes));
-                            using (var contentStream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false))
+                            // Create HTTP request with optional custom headers
+                            using var request = new HttpRequestMessage(HttpMethod.Get, url);
+
+                            // Add custom headers if provided
+                            if (downloadResult.HttpHeaders != null)
                             {
-                                if (compressedData != null)
+                                foreach (var header in downloadResult.HttpHeaders)
                                 {
-                                    downloaded = false;
-                                    compressedData.SetLength(0);
-                                    compressedData.Position = 0;
-#if NET8_0_OR_GREATER
-                                    int bytesRead;
-                                    while ((bytesRead = await contentStream.ReadAsync(compressedData.GetMemory(), bodyTimeoutCts.Token).ConfigureAwait(false)) != 0)
-                                    {
-                                        compressedData.Advance(bytesRead);
-                                    }
-#else
-                                    await contentStream.CopyToAsync(compressedData, 81920, bodyTimeoutCts.Token).ConfigureAwait(false);
-#endif
-                                    compressedData.Position = 0;
+                                    request.Headers.TryAddWithoutValidation(header.Key, header.Value);
+                                }
+                            }
+
+                            // Download the file directly
+                            using HttpResponseMessage response = await _httpClient.SendAsync(
+                                request,
+                                HttpCompletionOption.ResponseHeadersRead,
+                                effectiveToken).ConfigureAwait(false);
+
+                            // Issue #480: stamp the OTel HTTP semantic attribute
+                            // http.response.status_code on the DownloadFile span
+                            // so 200 / 403 (expired URL) / 503 (throttle) /
+                            // other-server-error traces are distinguishable.
+                            // Set unconditionally — both success and error
+                            // responses (after retries) should carry the last
+                            // observed status code. The exception path (no
+                            // response received) intentionally leaves the tag
+                            // absent; the span's exception event already
+                            // captures the failure mode.
+                            activity?.SetTag("http.response.status_code", (int)response.StatusCode);
+
+                            // Check if the response indicates an expired URL (typically 403 or 401)
+                            if (response.StatusCode == System.Net.HttpStatusCode.Forbidden ||
+                                response.StatusCode == System.Net.HttpStatusCode.Unauthorized)
+                            {
+                                // If we've already tried refreshing too many times, fail
+                                if (downloadResult.RefreshAttempts >= _maxUrlRefreshAttempts)
+                                {
+                                    throw new InvalidOperationException($"Failed to download file after {downloadResult.RefreshAttempts} URL refresh attempts.");
+                                }
+
+                                // Try to refresh the URL
+                                var refreshedResults = await _resultFetcher.RefreshUrlsAsync(downloadResult.StartRowOffset, cancellationToken);
+                                var refreshedResult = refreshedResults.FirstOrDefault(r => r.StartRowOffset == downloadResult.StartRowOffset);
+                                if (refreshedResult != null)
+                                {
+                                    // Update the download result with the refreshed URL
+                                    downloadResult.UpdateWithRefreshedUrl(refreshedResult.FileUrl, refreshedResult.ExpirationTime, refreshedResult.HttpHeaders);
+                                    url = refreshedResult.FileUrl;
+                                    sanitizedUrl = SanitizeUrl(url);
+
+                                    activity?.AddEvent("cloudfetch.url_refreshed_after_auth_error", [
+                                        new("offset", refreshedResult.StartRowOffset),
+                                        new("sanitized_url", sanitizedUrl)
+                                    ]);
+
+                                    // Continue to the next retry attempt with the refreshed URL
+                                    continue;
                                 }
                                 else
                                 {
-                                    fileData = await ReadResponseBodyAsync(contentStream, contentLength, bodyTimeoutCts.Token).ConfigureAwait(false);
+                                    // If refresh failed, throw an exception
+                                    throw new InvalidOperationException("Failed to refresh expired URL.");
                                 }
-                                downloaded = true;
                             }
+
+                            response.EnsureSuccessStatusCode();
+
+                            // Log the download size from response headers
+                            long? contentLength = response.Content.Headers.ContentLength;
+                            if (contentLength.HasValue && contentLength.Value > 0)
+                            {
+                                activity?.AddEvent("cloudfetch.content_length", [
+                                    new("offset", downloadResult.StartRowOffset),
+                                    new("sanitized_url", sanitizedUrl),
+                                    new("content_length_bytes", contentLength.Value),
+                                    new("content_length_mb", contentLength.Value / 1024.0 / 1024.0)
+                                ]);
+                            }
+                            else
+                            {
+                                activity?.AddEvent("cloudfetch.content_length_missing", [
+                                    new("offset", downloadResult.StartRowOffset),
+                                    new("sanitized_url", sanitizedUrl)
+                                ]);
+                            }
+
+                            // Read the file data with an explicit timeout.
+                            // ReadAsByteArrayAsync() on net472 has no CancellationToken overload,
+                            // and HttpClient.Timeout does not protect body reads when
+                            // HttpCompletionOption.ResponseHeadersRead is used — SendAsync returns
+                            // after headers, and the subsequent body read is a separate call on
+                            // HttpContent with no timeout coverage.
+                            // Using CopyToAsync with an explicit token ensures dead TCP connections
+                            // are detected on every 81920-byte chunk read.
+                            // When straggler detection is enabled, link from effectiveToken so both
+                            // the straggler deadline and the body timeout are respected.
+                            CancellationToken baseToken = _stragglerDetector != null ? effectiveToken : cancellationToken;
+                            using (var bodyTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(baseToken))
+                            {
+                                bodyTimeoutCts.CancelAfter(TimeSpan.FromMinutes(_timeoutMinutes));
+                                using (var contentStream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false))
+                                {
+                                    if (_isLz4Compressed)
+                                    {
+                                        downloaded = false;
+                                        compressedData = memoryStreamManager!.GetStream();
+#if NET8_0_OR_GREATER
+                                        int bytesRead;
+                                        while ((bytesRead = await contentStream.ReadAsync(compressedData.GetMemory(), bodyTimeoutCts.Token).ConfigureAwait(false)) != 0)
+                                        {
+                                            compressedData.Advance(bytesRead);
+                                        }
+#else
+                                        await contentStream.CopyToAsync(compressedData, CopyBufferSize, bodyTimeoutCts.Token).ConfigureAwait(false);
+#endif
+                                        compressedData.Position = 0;
+                                    }
+                                    else
+                                    {
+                                        fileData = await ReadResponseBodyAsync(contentStream, contentLength, bodyTimeoutCts.Token).ConfigureAwait(false);
+                                    }
+                                    downloaded = true;
+                                }
+                            }
+                            break; // Success, exit retry loop
                         }
-                        break; // Success, exit retry loop
-                    }
-                    catch (OperationCanceledException) when (
-                        effectiveToken.IsCancellationRequested
-                        && !cancellationToken.IsCancellationRequested)
-                    {
-                        if (downloaded)
+                        catch (OperationCanceledException) when (
+                            effectiveToken.IsCancellationRequested
+                            && !cancellationToken.IsCancellationRequested)
                         {
-                            activity?.AddEvent("cloudfetch.straggler_cancelled_but_completed", [
+                            if (downloaded)
+                            {
+                                activity?.AddEvent("cloudfetch.straggler_cancelled_but_completed", [
+                                    new("offset", downloadResult.StartRowOffset),
+                                    new("sanitized_url", sanitizedUrl),
+                                    new("file_size_mb", size / 1024.0 / 1024.0)
+                                ]);
+                                break;
+                            }
+
+                            compressedData?.Dispose();
+                            compressedData = null;
+
+                            activity?.AddEvent("cloudfetch.straggler_cancelled", [
                                 new("offset", downloadResult.StartRowOffset),
                                 new("sanitized_url", sanitizedUrl),
-                                new("file_size_mb", size / 1024.0 / 1024.0)
+                                new("file_size_mb", size / 1024.0 / 1024.0),
+                                new("elapsed_seconds", stopwatch.ElapsedMilliseconds / 1000.0),
+                                new("attempt", attemptCount),
+                                new("max_retries", _maxRetries)
                             ]);
+
+                            _stragglerDetector?.MarkCancelledAsStraggler(fileOffset, activity);
+                            effectiveToken = _stragglerDetector?.RegisterDownload(fileOffset, size, cancellationToken, activity)
+                                           ?? cancellationToken;
+
+                            // Exponential backoff with jitter (80-120% of base)
+                            int waitMs = (int)Math.Max(100, currentBackoffMs * (0.8 + new Random().NextDouble() * 0.4));
+
+                            // Check if we would exceed the time budget
+                            if (retryTimeoutMs > 0 && totalRetryWaitMs + waitMs > retryTimeoutMs)
+                            {
+                                activity?.AddEvent("cloudfetch.straggler_retry_timeout_exceeded", [
+                                    new("offset", downloadResult.StartRowOffset),
+                                    new("sanitized_url", sanitizedUrl),
+                                    new("total_attempts", attemptCount),
+                                    new("total_retry_wait_ms", totalRetryWaitMs)
+                                ]);
+                                lastException = new OperationCanceledException(
+                                    $"Straggler retry budget exhausted at offset {downloadResult.StartRowOffset} after {attemptCount} cancellation(s).");
+                                break;
+                            }
+
+                            totalRetryWaitMs += waitMs;
+                            await Task.Delay(waitMs, cancellationToken).ConfigureAwait(false);
+                            currentBackoffMs = (int)Math.Min((long)currentBackoffMs * 2L, 32_000L);
+                        }
+                        catch (ObjectDisposedException ex)
+                        {
+                            // The connection was closed and disposed the HttpClient; retrying can't succeed.
+                            lastException = ex;
                             break;
                         }
-
-                        activity?.AddEvent("cloudfetch.straggler_cancelled", [
-                            new("offset", downloadResult.StartRowOffset),
-                            new("sanitized_url", sanitizedUrl),
-                            new("file_size_mb", size / 1024.0 / 1024.0),
-                            new("elapsed_seconds", stopwatch.ElapsedMilliseconds / 1000.0),
-                            new("attempt", attemptCount),
-                            new("max_retries", _maxRetries)
-                        ]);
-
-                        _stragglerDetector?.MarkCancelledAsStraggler(fileOffset, activity);
-                        effectiveToken = _stragglerDetector?.RegisterDownload(fileOffset, size, cancellationToken, activity)
-                                       ?? cancellationToken;
-
-                        // Exponential backoff with jitter (80-120% of base)
-                        int waitMs = (int)Math.Max(100, currentBackoffMs * (0.8 + new Random().NextDouble() * 0.4));
-
-                        // Check if we would exceed the time budget
-                        if (retryTimeoutMs > 0 && totalRetryWaitMs + waitMs > retryTimeoutMs)
+                        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
                         {
-                            activity?.AddEvent("cloudfetch.straggler_retry_timeout_exceeded", [
+                            if (compressedData != null)
+                            {
+                                downloaded = false;
+                                compressedData.Dispose();
+                                compressedData = null;
+                            }
+                            lastException = ex;
+
+                            // Exponential backoff with jitter (80-120% of base)
+                            int waitMs = (int)Math.Max(100, currentBackoffMs * (0.8 + new Random().NextDouble() * 0.4));
+
+                            // Check if we would exceed the time budget
+                            if (retryTimeoutMs > 0 && totalRetryWaitMs + waitMs > retryTimeoutMs)
+                            {
+                                activity?.AddEvent("cloudfetch.download_retry_timeout_exceeded", [
+                                    new("offset", downloadResult.StartRowOffset),
+                                    new("sanitized_url", sanitizedUrl),
+                                    new("total_attempts", attemptCount),
+                                    new("total_retry_wait_ms", totalRetryWaitMs),
+                                    new("retry_timeout_seconds", _retryTimeoutSeconds),
+                                    new("last_error", ex.GetType().Name)
+                                ]);
+                                break;
+                            }
+
+                            totalRetryWaitMs += waitMs;
+
+                            activity?.AddEvent("cloudfetch.download_retry", [
                                 new("offset", downloadResult.StartRowOffset),
                                 new("sanitized_url", sanitizedUrl),
-                                new("total_attempts", attemptCount),
-                                new("total_retry_wait_ms", totalRetryWaitMs)
-                            ]);
-                            lastException = new OperationCanceledException(
-                                $"Straggler retry budget exhausted at offset {downloadResult.StartRowOffset} after {attemptCount} cancellation(s).");
-                            break;
-                        }
-
-                        totalRetryWaitMs += waitMs;
-                        await Task.Delay(waitMs, cancellationToken).ConfigureAwait(false);
-                        currentBackoffMs = (int)Math.Min((long)currentBackoffMs * 2L, 32_000L);
-                    }
-                    catch (ObjectDisposedException ex)
-                    {
-                        // The connection was closed and disposed the HttpClient; retrying can't succeed.
-                        lastException = ex;
-                        break;
-                    }
-                    catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
-                    {
-                        lastException = ex;
-
-                        // Exponential backoff with jitter (80-120% of base)
-                        int waitMs = (int)Math.Max(100, currentBackoffMs * (0.8 + new Random().NextDouble() * 0.4));
-
-                        // Check if we would exceed the time budget
-                        if (retryTimeoutMs > 0 && totalRetryWaitMs + waitMs > retryTimeoutMs)
-                        {
-                            activity?.AddEvent("cloudfetch.download_retry_timeout_exceeded", [
-                                new("offset", downloadResult.StartRowOffset),
-                                new("sanitized_url", sanitizedUrl),
-                                new("total_attempts", attemptCount),
+                                new("attempt", attemptCount),
                                 new("total_retry_wait_ms", totalRetryWaitMs),
                                 new("retry_timeout_seconds", _retryTimeoutSeconds),
-                                new("last_error", ex.GetType().Name)
+                                new("error_type", ex.GetType().Name),
+                                new("backoff_ms", waitMs)
                             ]);
-                            break;
+
+                            await Task.Delay(waitMs, cancellationToken).ConfigureAwait(false);
+                            currentBackoffMs = (int)Math.Min((long)currentBackoffMs * 2L, 32_000L);
                         }
-
-                        totalRetryWaitMs += waitMs;
-
-                        activity?.AddEvent("cloudfetch.download_retry", [
-                            new("offset", downloadResult.StartRowOffset),
-                            new("sanitized_url", sanitizedUrl),
-                            new("attempt", attemptCount),
-                            new("total_retry_wait_ms", totalRetryWaitMs),
-                            new("retry_timeout_seconds", _retryTimeoutSeconds),
-                            new("error_type", ex.GetType().Name),
-                            new("backoff_ms", waitMs)
-                        ]);
-
-                        await Task.Delay(waitMs, cancellationToken).ConfigureAwait(false);
-                        currentBackoffMs = (int)Math.Min((long)currentBackoffMs * 2L, 32_000L);
                     }
-                }
 
-                if (!downloaded)
-                {
-                    stopwatch.Stop();
-                    activity?.AddEvent("cloudfetch.download_failed_all_retries", [
-                        new("offset", downloadResult.StartRowOffset),
-                        new("sanitized_url", sanitizedUrl),
-                        new("total_attempts", attemptCount),
-                        new("total_retry_wait_ms", totalRetryWaitMs),
-                        new("elapsed_time_ms", stopwatch.ElapsedMilliseconds)
-                    ]);
-
-                    // Release the memory we acquired
-                    _memoryManager.ReleaseMemory(size);
-                    string retryLimits = _maxRetries > 0
-                        ? $"max_retries: {_maxRetries}, timeout: {_retryTimeoutSeconds}s"
-                        : $"timeout: {_retryTimeoutSeconds}s";
-                    throw new InvalidOperationException(
-                        $"Failed to download file from {sanitizedUrl} after {attemptCount} attempts over {stopwatch.Elapsed.TotalSeconds:F1}s ({retryLimits}). Last error: {lastException?.GetType().Name ?? "unknown"}");
-                }
-
-                // Process the downloaded file data
-                Stream dataStream;
-                long actualSize = compressedData?.Length ?? fileData!.Length;
-
-                // If the data is LZ4 compressed, decompress it
-                if (_isLz4Compressed)
-                {
-                    try
-                    {
-                        var decompressStopwatch = Stopwatch.StartNew();
-
-                        // Use shared Lz4Utilities for decompression with both RecyclableMemoryStream and ArrayPool
-                        // The returned stream must be disposed by Arrow after reading
-                        // Protocol-agnostic: use resources from config (populated by caller from connection)
-                        // Falls back to creating new instances if not provided (less efficient but works)
-                        var lz4BufferPool = _lz4BufferPool ?? ArrayPool<byte>.Shared;
-                        dataStream = await Lz4Utilities.DecompressLz4Async(
-                            compressedData!,
-                            81920,
-                            memoryStreamManager!,
-                            lz4BufferPool,
-                            cancellationToken).ConfigureAwait(false);
-
-                        decompressStopwatch.Stop();
-
-                        // Calculate throughput metrics
-                        double compressionRatio = (double)dataStream.Length / actualSize;
-
-                        activity?.AddEvent("cloudfetch.decompression_complete", [
-                            new("offset", downloadResult.StartRowOffset),
-                            new("sanitized_url", sanitizedUrl),
-                            new("decompression_time_ms", decompressStopwatch.ElapsedMilliseconds),
-                            new("compressed_size_bytes", actualSize),
-                            new("compressed_size_kb", actualSize / 1024.0),
-                            new("decompressed_size_bytes", dataStream.Length),
-                            new("decompressed_size_kb", dataStream.Length / 1024.0),
-                            new("compression_ratio", compressionRatio)
-                        ]);
-
-                        actualSize = dataStream.Length;
-                    }
-                    catch (Exception ex)
+                    if (!downloaded)
                     {
                         stopwatch.Stop();
-                        activity?.AddException(ex, [
-                            new("error.context", "cloudfetch.decompression"),
+                        activity?.AddEvent("cloudfetch.download_failed_all_retries", [
                             new("offset", downloadResult.StartRowOffset),
                             new("sanitized_url", sanitizedUrl),
+                            new("total_attempts", attemptCount),
+                            new("total_retry_wait_ms", totalRetryWaitMs),
                             new("elapsed_time_ms", stopwatch.ElapsedMilliseconds)
                         ]);
 
                         // Release the memory we acquired
                         _memoryManager.ReleaseMemory(size);
-                        throw new InvalidOperationException($"Error decompressing data: {ex.Message}", ex);
+                        string retryLimits = _maxRetries > 0
+                            ? $"max_retries: {_maxRetries}, timeout: {_retryTimeoutSeconds}s"
+                            : $"timeout: {_retryTimeoutSeconds}s";
+                        throw new InvalidOperationException(
+                            $"Failed to download file from {sanitizedUrl} after {attemptCount} attempts over {stopwatch.Elapsed.TotalSeconds:F1}s ({retryLimits}). Last error: {lastException?.GetType().Name ?? "unknown"}");
                     }
+
+                    // Process the downloaded file data
+                    Stream dataStream;
+                    long actualSize = compressedData?.Length ?? fileData!.Length;
+
+                    // If the data is LZ4 compressed, decompress it
+                    if (_isLz4Compressed)
+                    {
+                        try
+                        {
+                            var decompressStopwatch = Stopwatch.StartNew();
+
+                            // Use shared Lz4Utilities for decompression with both RecyclableMemoryStream and ArrayPool
+                            // The returned stream must be disposed by Arrow after reading
+                            // Protocol-agnostic: use resources from config (populated by caller from connection)
+                            var lz4BufferPool = _lz4BufferPool ?? ArrayPool<byte>.Shared;
+                            dataStream = await Lz4Utilities.DecompressLz4Async(
+                                compressedData!,
+                                memoryStreamManager!,
+                                lz4BufferPool,
+                                cancellationToken).ConfigureAwait(false);
+
+                            decompressStopwatch.Stop();
+
+                            // Calculate throughput metrics
+                            double compressionRatio = (double)dataStream.Length / actualSize;
+
+                            activity?.AddEvent("cloudfetch.decompression_complete", [
+                                new("offset", downloadResult.StartRowOffset),
+                                new("sanitized_url", sanitizedUrl),
+                                new("decompression_time_ms", decompressStopwatch.ElapsedMilliseconds),
+                                new("compressed_size_bytes", actualSize),
+                                new("compressed_size_kb", actualSize / 1024.0),
+                                new("decompressed_size_bytes", dataStream.Length),
+                                new("decompressed_size_kb", dataStream.Length / 1024.0),
+                                new("compression_ratio", compressionRatio)
+                            ]);
+
+                            actualSize = dataStream.Length;
+                        }
+                        catch (Exception ex)
+                        {
+                            stopwatch.Stop();
+                            activity?.AddException(ex, [
+                                new("error.context", "cloudfetch.decompression"),
+                                new("offset", downloadResult.StartRowOffset),
+                                new("sanitized_url", sanitizedUrl),
+                                new("elapsed_time_ms", stopwatch.ElapsedMilliseconds)
+                            ]);
+
+                            // Release the memory we acquired
+                            _memoryManager.ReleaseMemory(size);
+                            throw new InvalidOperationException($"Error decompressing data: {ex.Message}", ex);
+                        }
+                    }
+                    else
+                    {
+                        dataStream = new MemoryStream(fileData!);
+                    }
+
+                    // Stop the stopwatch and log download completion
+                    stopwatch.Stop();
+                    long downloadTimeMs = stopwatch.ElapsedMilliseconds;
+                    double throughputMBps = (actualSize / 1024.0 / 1024.0) / (downloadTimeMs / 1000.0);
+                    activity?.AddEvent("cloudfetch.download_complete", [
+                        new("offset", downloadResult.StartRowOffset),
+                        new("sanitized_url", sanitizedUrl),
+                        new("actual_size_bytes", actualSize),
+                        new("actual_size_kb", actualSize / 1024.0),
+                        new("latency_ms", downloadTimeMs),
+                        new("throughput_mbps", throughputMBps)
+                    ]);
+
+                    // Record chunk metrics
+                    RecordChunkMetrics(downloadTimeMs);
+
+                    // Set the download as completed with the original size
+                    downloadResult.SetCompleted(dataStream, size);
+                    _stragglerDetector?.MarkCompleted(fileOffset, activity);
                 }
-                else
+                finally
                 {
-                    dataStream = new MemoryStream(fileData!);
+                    compressedData?.Dispose();
                 }
-
-                // Stop the stopwatch and log download completion
-                stopwatch.Stop();
-                long downloadTimeMs = stopwatch.ElapsedMilliseconds;
-                double throughputMBps = (actualSize / 1024.0 / 1024.0) / (downloadTimeMs / 1000.0);
-                activity?.AddEvent("cloudfetch.download_complete", [
-                    new("offset", downloadResult.StartRowOffset),
-                    new("sanitized_url", sanitizedUrl),
-                    new("actual_size_bytes", actualSize),
-                    new("actual_size_kb", actualSize / 1024.0),
-                    new("latency_ms", downloadTimeMs),
-                    new("throughput_mbps", throughputMBps)
-                ]);
-
-                // Record chunk metrics
-                RecordChunkMetrics(downloadTimeMs);
-
-                // Set the download as completed with the original size
-                downloadResult.SetCompleted(dataStream, size);
-                _stragglerDetector?.MarkCompleted(fileOffset, activity);
             }, activityName: "DownloadFile");
         }
 
@@ -950,8 +966,6 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
             long? contentLength,
             CancellationToken cancellationToken)
         {
-            const int CopyBufferSize = 81920;
-
             if (contentLength.HasValue && contentLength.Value > 0 && contentLength.Value <= int.MaxValue)
             {
                 int length = (int)contentLength.Value;
