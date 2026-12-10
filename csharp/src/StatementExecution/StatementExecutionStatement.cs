@@ -1076,7 +1076,8 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 // When trimArrowBatchesToLimit=false (server default), the final Arrow IPC batch can
                 // carry more rows than manifest.total_row_count. RecordBatch.Slice creates a non-owning
                 // view over batch's native memory owner, so Clone it before disposing batch to avoid
-                // use-after-free when callers read the trimmed batch.
+                // use-after-free when callers read the trimmed batch. Clone() copies the source batch's
+                // underlying buffers, which is bounded to this single final trimmed batch.
                 RecordBatch trimmedBatch;
                 try
                 {

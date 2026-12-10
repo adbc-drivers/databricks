@@ -285,132 +285,65 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
             return (totalRows, batchLengths);
         }
 
-        [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task InlineSingleChunk_ExcessRowsInFinalBatch_TrimsAndPreservesAllValues(bool lz4Compressed)
+        public static IEnumerable<object?[]> InlineRowLimitCases()
         {
-            // Reproduces live SEA behavior (e.g. LIMIT 50000 returning 50,057 IPC rows across batches
-            // while manifest.total_row_count is 50000).
-            byte[] ipc = BuildArrowIpcStream(new[] { 100, 100, 57 });
-            using HttpClient http = CreateMockHttpClient(new[] { ipc }, totalRowCount: 230, lz4Compressed);
-            using StatementExecutionConnection conn = new StatementExecutionConnection(BaseProperties(), http);
-            using StatementExecutionStatement stmt = (StatementExecutionStatement)conn.CreateStatement();
-            stmt.SqlQuery = "SELECT * FROM t LIMIT 230";
-
-            QueryResult result = await stmt.ExecuteQueryAsync(CancellationToken.None);
-            using IArrowArrayStream stream = result.Stream!;
-
-            Assert.Equal(230, result.RowCount);
-            (long totalRows, List<int> batchLengths) = await DrainAndVerifyAllValuesAsync(stream);
-            Assert.Equal(230, totalRows);
-            Assert.Equal(new[] { 100, 100, 30 }, batchLengths);
+            // (ipcBatchLengths, totalRowCount, lz4Compressed, chunkCount, expectedBatchLengths)
+            // Excess rows in final batch (uncompressed & LZ4)
+            yield return new object?[] { new[] { 100, 100, 57 }, 230L, false, 1, new[] { 100, 100, 30 } };
+            yield return new object?[] { new[] { 100, 100, 57 }, 230L, true, 1, new[] { 100, 100, 30 } };
+            // Single oversized batch (uncompressed & LZ4)
+            yield return new object?[] { new[] { 150 }, 42L, false, 1, new[] { 42 } };
+            yield return new object?[] { new[] { 150 }, 42L, true, 1, new[] { 42 } };
+            // Multi-chunk inline stream split across 3 chunks (uncompressed & LZ4)
+            yield return new object?[] { new[] { 60, 60, 45 }, 135L, false, 3, new[] { 60, 60, 15 } };
+            yield return new object?[] { new[] { 60, 60, 45 }, 135L, true, 3, new[] { 60, 60, 15 } };
+            // Exact batch boundary with trailing excess batch
+            yield return new object?[] { new[] { 50, 50, 30 }, 100L, false, 1, new[] { 50, 50 } };
+            // Exact match (no trimming)
+            yield return new object?[] { new[] { 40, 60 }, 100L, false, 1, new[] { 40, 60 } };
+            // Explicit total_row_count: 0 with untrimmed attachment
+            yield return new object?[] { new[] { 15 }, 0L, false, 1, System.Array.Empty<int>() };
+            // Omitted total_row_count does not truncate to 0
+            yield return new object?[] { new[] { 25 }, null, false, 1, new[] { 25 } };
+            // Empty batch before data
+            yield return new object?[] { new[] { 0, 50, 30 }, 65L, false, 1, new[] { 0, 50, 15 } };
+            // Fewer IPC rows than manifest
+            yield return new object?[] { new[] { 20 }, 50L, false, 1, new[] { 20 } };
+            // Negative total_row_count treated as unlimited
+            yield return new object?[] { new[] { 12 }, -1L, false, 1, new[] { 12 } };
         }
 
-        [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task InlineSingleChunk_SingleOversizedBatch_TrimsWithoutUseAfterDispose(bool lz4Compressed)
+        private static byte[][] SplitIntoChunks(byte[] data, int chunkCount)
         {
-            byte[] ipc = BuildArrowIpcStream(new[] { 150 });
-            using HttpClient http = CreateMockHttpClient(new[] { ipc }, totalRowCount: 42, lz4Compressed);
-            using StatementExecutionConnection conn = new StatementExecutionConnection(BaseProperties(), http);
-            using StatementExecutionStatement stmt = (StatementExecutionStatement)conn.CreateStatement();
-            stmt.SqlQuery = "SELECT * FROM t LIMIT 42";
-
-            QueryResult result = await stmt.ExecuteQueryAsync(CancellationToken.None);
-            using IArrowArrayStream stream = result.Stream!;
-
-            (long totalRows, List<int> batchLengths) = await DrainAndVerifyAllValuesAsync(stream);
-            Assert.Equal(42, totalRows);
-            Assert.Equal(new[] { 42 }, batchLengths);
-        }
-
-        [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task InlineMultiChunk_ExcessRowsAcrossChunks_TrimsToManifestTotalRowCount(bool lz4Compressed)
-        {
-            // SEA splits a single Arrow IPC stream across N attachment chunks.
-            byte[] ipc = BuildArrowIpcStream(new[] { 60, 60, 45 });
-            int split1 = ipc.Length / 3;
-            int split2 = (2 * ipc.Length) / 3;
-            byte[][] chunks = new[]
+            if (chunkCount <= 1)
             {
-                ipc.Take(split1).ToArray(),
-                ipc.Skip(split1).Take(split2 - split1).ToArray(),
-                ipc.Skip(split2).ToArray(),
-            };
+                return new[] { data };
+            }
 
-            using HttpClient http = CreateMockHttpClient(chunks, totalRowCount: 135, lz4Compressed);
-            using StatementExecutionConnection conn = new StatementExecutionConnection(BaseProperties(), http);
-            using StatementExecutionStatement stmt = (StatementExecutionStatement)conn.CreateStatement();
-            stmt.SqlQuery = "SELECT * FROM t LIMIT 135";
-
-            QueryResult result = await stmt.ExecuteQueryAsync(CancellationToken.None);
-            using IArrowArrayStream stream = result.Stream!;
-
-            (long totalRows, List<int> batchLengths) = await DrainAndVerifyAllValuesAsync(stream);
-            Assert.Equal(135, totalRows);
-            Assert.Equal(new[] { 60, 60, 15 }, batchLengths);
+            byte[][] chunks = new byte[chunkCount][];
+            int offset = 0;
+            for (int i = 0; i < chunkCount; i++)
+            {
+                int remaining = data.Length - offset;
+                int size = i == chunkCount - 1 ? remaining : data.Length / chunkCount;
+                chunks[i] = data.Skip(offset).Take(size).ToArray();
+                offset += size;
+            }
+            return chunks;
         }
 
-        [Fact]
-        public async Task InlineSingleChunk_ExactBatchBoundaryWithTrailingExcessBatch_StopsAtBoundary()
+        [Theory]
+        [MemberData(nameof(InlineRowLimitCases))]
+        public async Task InlineResults_RespectManifestTotalRowCountAndPreserveValues(
+            int[] ipcBatchLengths,
+            long? totalRowCount,
+            bool lz4Compressed,
+            int chunkCount,
+            int[] expectedBatchLengths)
         {
-            byte[] ipc = BuildArrowIpcStream(new[] { 50, 50, 30 });
-            using HttpClient http = CreateMockHttpClient(new[] { ipc }, totalRowCount: 100, lz4Compressed: false);
-            using StatementExecutionConnection conn = new StatementExecutionConnection(BaseProperties(), http);
-            using StatementExecutionStatement stmt = (StatementExecutionStatement)conn.CreateStatement();
-            stmt.SqlQuery = "SELECT * FROM t LIMIT 100";
-
-            QueryResult result = await stmt.ExecuteQueryAsync(CancellationToken.None);
-            using IArrowArrayStream stream = result.Stream!;
-
-            (long totalRows, List<int> batchLengths) = await DrainAndVerifyAllValuesAsync(stream);
-            Assert.Equal(100, totalRows);
-            Assert.Equal(new[] { 50, 50 }, batchLengths);
-        }
-
-        [Fact]
-        public async Task InlineSingleChunk_ExactMatch_ReturnsAllRowsUnchanged()
-        {
-            byte[] ipc = BuildArrowIpcStream(new[] { 40, 60 });
-            using HttpClient http = CreateMockHttpClient(new[] { ipc }, totalRowCount: 100, lz4Compressed: false);
-            using StatementExecutionConnection conn = new StatementExecutionConnection(BaseProperties(), http);
-            using StatementExecutionStatement stmt = (StatementExecutionStatement)conn.CreateStatement();
-            stmt.SqlQuery = "SELECT * FROM t LIMIT 100";
-
-            QueryResult result = await stmt.ExecuteQueryAsync(CancellationToken.None);
-            using IArrowArrayStream stream = result.Stream!;
-
-            (long totalRows, List<int> batchLengths) = await DrainAndVerifyAllValuesAsync(stream);
-            Assert.Equal(100, totalRows);
-            Assert.Equal(new[] { 40, 60 }, batchLengths);
-        }
-
-        [Fact]
-        public async Task InlineSingleChunk_ExplicitZeroTotalRowCountWithUntrimmedAttachment_ReturnsZeroRows()
-        {
-            byte[] ipc = BuildArrowIpcStream(new[] { 15 });
-            using HttpClient http = CreateMockHttpClient(new[] { ipc }, totalRowCount: 0, lz4Compressed: false);
-            using StatementExecutionConnection conn = new StatementExecutionConnection(BaseProperties(), http);
-            using StatementExecutionStatement stmt = (StatementExecutionStatement)conn.CreateStatement();
-            stmt.SqlQuery = "SELECT * FROM t LIMIT 0";
-
-            QueryResult result = await stmt.ExecuteQueryAsync(CancellationToken.None);
-            using IArrowArrayStream stream = result.Stream!;
-
-            Assert.Equal(0, result.RowCount);
-            Assert.Equal(6, stream.Schema.FieldsList.Count);
-            Assert.Null(await stream.ReadNextRecordBatchAsync(CancellationToken.None));
-        }
-
-        [Fact]
-        public async Task InlineSingleChunk_OmittedTotalRowCountInManifest_DoesNotTruncateToZero()
-        {
-            byte[] ipc = BuildArrowIpcStream(new[] { 25 });
-            using HttpClient http = CreateMockHttpClient(new[] { ipc }, totalRowCount: null, lz4Compressed: false);
+            byte[] ipc = BuildArrowIpcStream(ipcBatchLengths);
+            byte[][] chunks = SplitIntoChunks(ipc, chunkCount);
+            using HttpClient http = CreateMockHttpClient(chunks, totalRowCount, lz4Compressed);
             using StatementExecutionConnection conn = new StatementExecutionConnection(BaseProperties(), http);
             using StatementExecutionStatement stmt = (StatementExecutionStatement)conn.CreateStatement();
             stmt.SqlQuery = "SELECT * FROM t";
@@ -418,43 +351,11 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
             QueryResult result = await stmt.ExecuteQueryAsync(CancellationToken.None);
             using IArrowArrayStream stream = result.Stream!;
 
+            Assert.Equal(totalRowCount ?? 0, result.RowCount);
+            Assert.Equal(6, stream.Schema.FieldsList.Count);
             (long totalRows, List<int> batchLengths) = await DrainAndVerifyAllValuesAsync(stream);
-            Assert.Equal(25, totalRows);
-            Assert.Equal(new[] { 25 }, batchLengths);
-        }
-
-        [Fact]
-        public async Task InlineSingleChunk_EmptyBatchBeforeData_RespectsTotalRowCount()
-        {
-            byte[] ipc = BuildArrowIpcStream(new[] { 0, 50, 30 });
-            using HttpClient http = CreateMockHttpClient(new[] { ipc }, totalRowCount: 65, lz4Compressed: false);
-            using StatementExecutionConnection conn = new StatementExecutionConnection(BaseProperties(), http);
-            using StatementExecutionStatement stmt = (StatementExecutionStatement)conn.CreateStatement();
-            stmt.SqlQuery = "SELECT * FROM t LIMIT 65";
-
-            QueryResult result = await stmt.ExecuteQueryAsync(CancellationToken.None);
-            using IArrowArrayStream stream = result.Stream!;
-
-            (long totalRows, List<int> batchLengths) = await DrainAndVerifyAllValuesAsync(stream);
-            Assert.Equal(65, totalRows);
-            Assert.Equal(new[] { 0, 50, 15 }, batchLengths);
-        }
-
-        [Fact]
-        public async Task InlineSingleChunk_FewerIpcRowsThanManifest_ReturnsAvailableRowsCleanly()
-        {
-            byte[] ipc = BuildArrowIpcStream(new[] { 20 });
-            using HttpClient http = CreateMockHttpClient(new[] { ipc }, totalRowCount: 50, lz4Compressed: false);
-            using StatementExecutionConnection conn = new StatementExecutionConnection(BaseProperties(), http);
-            using StatementExecutionStatement stmt = (StatementExecutionStatement)conn.CreateStatement();
-            stmt.SqlQuery = "SELECT * FROM t LIMIT 50";
-
-            QueryResult result = await stmt.ExecuteQueryAsync(CancellationToken.None);
-            using IArrowArrayStream stream = result.Stream!;
-
-            (long totalRows, List<int> batchLengths) = await DrainAndVerifyAllValuesAsync(stream);
-            Assert.Equal(20, totalRows);
-            Assert.Equal(new[] { 20 }, batchLengths);
+            Assert.Equal(expectedBatchLengths.Sum(), totalRows);
+            Assert.Equal(expectedBatchLengths, batchLengths);
         }
 
         [Fact]
@@ -517,22 +418,6 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
             }
 
             Assert.Null(await stream.ReadNextRecordBatchAsync(CancellationToken.None));
-        }
-
-        [Fact]
-        public async Task InlineSingleChunk_NegativeTotalRowCount_TreatedAsUnlimited()
-        {
-            byte[] ipc = BuildArrowIpcStream(new[] { 12 });
-            using HttpClient http = CreateMockHttpClient(new[] { ipc }, totalRowCount: -1, lz4Compressed: false);
-            using StatementExecutionConnection conn = new StatementExecutionConnection(BaseProperties(), http);
-            using StatementExecutionStatement stmt = (StatementExecutionStatement)conn.CreateStatement();
-            stmt.SqlQuery = "SELECT * FROM t";
-
-            QueryResult result = await stmt.ExecuteQueryAsync(CancellationToken.None);
-            using IArrowArrayStream stream = result.Stream!;
-
-            (long totalRows, _) = await DrainAndVerifyAllValuesAsync(stream);
-            Assert.Equal(12, totalRows);
         }
 
         [Fact]
