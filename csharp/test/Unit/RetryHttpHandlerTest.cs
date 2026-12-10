@@ -29,6 +29,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Apache.Arrow.Adbc;
@@ -47,6 +48,176 @@ namespace AdbcDrivers.Databricks.Tests.Unit
     /// </summary>
     public class RetryHttpHandlerTest
     {
+        public static IEnumerable<object[]> ReplayCases()
+        {
+            foreach (string contentKind in new[] { "bytes", "string", "seekable", "nonseekable", "derived", "empty", "null"
+#if NET8_0_OR_GREATER
+                , "memory"
+#endif
+            })
+            {
+                foreach (int status in new[] { 408, 429, 500, 502, 503, 504, -1, -2 })
+                {
+                    yield return new object[] { contentKind, status };
+                }
+            }
+        }
+
+        [Theory]
+        [MemberData(nameof(ReplayCases))]
+        public async Task RetriesPreserveOriginalContentAndHeaders(string contentKind, int status)
+        {
+            byte[] expected = Encoding.UTF8.GetBytes("SELECT '雪\0é' /*" + new string('x', 100000) + "*/");
+            HttpContent? content;
+            switch (contentKind)
+            {
+                case "bytes": content = new ByteArrayContent(expected); break;
+                case "string": content = new StringContent(Encoding.UTF8.GetString(expected), Encoding.UTF8); break;
+                case "seekable": content = new StreamContent(new MemoryStream(expected)); break;
+                case "nonseekable": content = new StreamContent(new NonSeekableStream(expected)); break;
+                case "derived": content = new SingleUseContent(expected); break;
+#if NET8_0_OR_GREATER
+                case "memory": content = new ReadOnlyMemoryContent(expected); break;
+#endif
+                case "empty": content = new ByteArrayContent(Array.Empty<byte>()); expected = Array.Empty<byte>(); break;
+                default: content = null; expected = Array.Empty<byte>(); break;
+            }
+            if (content != null)
+            {
+                content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/test");
+                content.Headers.ContentLength = expected.Length;
+                content.Headers.Add("X-Content-Values", new[] { "one", "two" });
+            }
+            int attempts = 0;
+            using CallbackHandler transport = new CallbackHandler(async (request, cancellationToken) =>
+            {
+                Assert.Same(content, request.Content);
+                Assert.Equal(HttpMethod.Post, request.Method);
+                Assert.Equal("https://example.com/statements", request.RequestUri!.AbsoluteUri);
+                Assert.Equal(new[] { "one", "two" }, request.Headers.GetValues("X-Request-Values"));
+                Assert.Equal("Bearer test-token", request.Headers.Authorization!.ToString());
+                using MemoryStream captured = new MemoryStream();
+                if (request.Content != null)
+                {
+                    Assert.Equal("application/test", request.Content.Headers.ContentType!.MediaType);
+                    Assert.Equal(expected.Length, request.Content.Headers.ContentLength);
+                    Assert.Equal(new[] { "one", "two" }, request.Content.Headers.GetValues("X-Content-Values"));
+                    await request.Content.CopyToAsync(captured);
+                }
+                Assert.Equal(expected, captured.ToArray());
+                attempts++;
+                if (attempts < 3 && status < 0)
+                {
+                    if (status == -1) throw new IOException("connection reset after upload");
+                    throw new HttpRequestException("connection reset", new IOException("interrupted upload"));
+                }
+                return new HttpResponseMessage(attempts < 3 ? (HttpStatusCode)status : HttpStatusCode.OK)
+                {
+                    Headers = { { "Retry-After", "1" } }
+                };
+            });
+            using HttpClient client = new HttpClient(new RetryHttpHandler(transport, new MockActivityTracer(), 30, 30, true, true));
+            using HttpRequestMessage original = new HttpRequestMessage(HttpMethod.Post, "https://example.com/statements") { Content = content };
+            original.Headers.Add("X-Request-Values", new[] { "one", "two" });
+            original.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", "test-token");
+            using HttpResponseMessage response = await client.SendAsync(original);
+            Assert.Equal(status == 500 ? HttpStatusCode.InternalServerError : HttpStatusCode.OK, response.StatusCode);
+            Assert.Equal(status == 500 ? 1 : 3, attempts);
+            if (content is SingleUseContent singleUse) Assert.Equal(1, singleUse.Serializations);
+        }
+
+#if NET8_0_OR_GREATER
+        [Theory]
+        [InlineData("bytes")]
+        [InlineData("string")]
+        [InlineData("memory")]
+        public async Task BufferedContentDoesNotAllocateAnotherPayloadOnSuccess(string contentKind)
+        {
+            byte[] payload = new byte[551000];
+            using HttpClient client = new HttpClient(new RetryHttpHandler(
+                new CallbackHandler((request, cancellationToken) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK))),
+                new MockActivityTracer(), 10, 10));
+            using HttpResponseMessage warmup = await client.GetAsync("https://example.com");
+            HttpContent content = contentKind == "string" ? new StringContent(new string('x', payload.Length))
+                : contentKind == "memory" ? new ReadOnlyMemoryContent(payload) : new ByteArrayContent(payload);
+            using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, "https://example.com") { Content = content };
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            using HttpResponseMessage response = await client.SendAsync(request);
+            long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+            Assert.InRange(allocated, 0, payload.Length / 2);
+        }
+#endif
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task BufferedStreamIsDisposedWithItsRequest(bool fail)
+        {
+            MemoryStream source = new MemoryStream(new byte[] { 1, 2, 3 });
+            using HttpClient client = new HttpClient(new RetryHttpHandler(
+                new CallbackHandler((request, cancellationToken) => fail
+                    ? Task.FromException<HttpResponseMessage>(new InvalidOperationException("send failed"))
+                    : Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK))), new MockActivityTracer(), 10, 10));
+            using (HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, "https://example.com") { Content = new StreamContent(source) })
+            {
+                if (fail) await Assert.ThrowsAsync<InvalidOperationException>(() => client.SendAsync(request));
+                else
+                {
+                    using HttpResponseMessage response = await client.SendAsync(request);
+                }
+#if NET8_0_OR_GREATER
+                Assert.True(source.CanRead);
+#endif
+            }
+            Assert.False(source.CanRead);
+        }
+
+        private sealed class CallbackHandler : HttpMessageHandler
+        {
+            private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _send;
+
+            public CallbackHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) => _send = send;
+
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => _send(request, cancellationToken);
+        }
+
+        private sealed class SingleUseContent : ByteArrayContent
+        {
+            public int Serializations { get; private set; }
+
+            public SingleUseContent(byte[] payload) : base(payload) { }
+
+            protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+            {
+                if (++Serializations != 1) throw new InvalidOperationException("Content serialized twice");
+                return base.SerializeToStreamAsync(stream, context);
+            }
+        }
+
+        private sealed class NonSeekableStream : Stream
+        {
+            private readonly MemoryStream _source;
+
+            public NonSeekableStream(byte[] payload) => _source = new MemoryStream(payload);
+
+            public override bool CanRead => _source.CanRead;
+            public override bool CanSeek => false;
+            public override bool CanWrite => false;
+            public override long Length => throw new NotSupportedException();
+            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+            public override int Read(byte[] buffer, int offset, int count) => _source.Read(buffer, offset, count);
+            public override void Flush() => throw new NotSupportedException();
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing) _source.Dispose();
+                base.Dispose(disposing);
+            }
+        }
+
         /// <summary>
         /// Mock activity tracer for testing.
         /// </summary>

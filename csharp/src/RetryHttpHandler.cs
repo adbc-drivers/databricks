@@ -95,10 +95,19 @@ namespace AdbcDrivers.Databricks
             HttpRequestMessage request,
             CancellationToken cancellationToken)
         {
-            // Clone the request content if it's not null so we can reuse it for retries
-            var requestContentClone = request.Content != null
-                ? await CloneHttpContentAsync(request.Content)
-                : null;
+            HttpContent? requestContent = request.Content;
+            if (requestContent != null)
+            {
+                Type contentType = requestContent.GetType();
+                if (contentType != typeof(ByteArrayContent) && contentType != typeof(StringContent)
+#if NET8_0_OR_GREATER
+                    && contentType != typeof(ReadOnlyMemoryContent)
+#endif
+                    )
+                {
+                    await requestContent.LoadIntoBufferAsync();
+                }
+            }
 
             HttpResponseMessage response;
             string? lastErrorMessage = null;
@@ -114,12 +123,6 @@ namespace AdbcDrivers.Databricks
             {
                 do
                 {
-                    // Set the content for each attempt (if needed)
-                    if (requestContentClone != null && request.Content == null)
-                    {
-                        request.Content = await CloneHttpContentAsync(requestContentClone);
-                    }
-
                     // Try to send the request, catching transport-level errors for retry.
                     // Use a per-request timeout to detect dead connections (e.g., TCP half-open).
                     // This is separate from the caller's cancellation token (query timeout).
@@ -145,9 +148,6 @@ namespace AdbcDrivers.Databricks
 
                         int transportWaitSeconds = CalculateBackoffWithJitter(currentBackoffSeconds);
                         lastErrorMessage = $"Transport error ({ex.GetType().Name}: {ex.Message}). Using exponential backoff of {transportWaitSeconds} seconds. Attempt {attemptCount}.";
-
-                        // Reset the request content for the next attempt
-                        request.Content = null;
 
                         // Check if we would exceed the transport error retry timeout
                         if (_retryTimeoutSeconds > 0 && totalTransportErrorRetrySeconds + transportWaitSeconds > _retryTimeoutSeconds)
@@ -231,9 +231,6 @@ namespace AdbcDrivers.Databricks
 
                     // Dispose the response before retrying
                     response.Dispose();
-
-                    // Reset the request content for the next attempt
-                    request.Content = null;
 
                     // Check if we would exceed the timeout after waiting, based on error type
                     if (isTooManyRequests)
@@ -418,26 +415,5 @@ namespace AdbcDrivers.Databricks
             return false;
         }
 
-        /// <summary>
-        /// Clones an HttpContent object so it can be reused for retries.
-        /// Per .NET guidance, we should not reuse the HTTP content across multiple
-        /// requests, as it may be disposed.
-        /// </summary>
-        private static async Task<HttpContent> CloneHttpContentAsync(HttpContent content)
-        {
-            var ms = new MemoryStream();
-            await content.CopyToAsync(ms);
-            ms.Position = 0;
-
-            var clone = new StreamContent(ms);
-            if (content.Headers != null)
-            {
-                foreach (var header in content.Headers)
-                {
-                    clone.Headers.Add(header.Key, header.Value);
-                }
-            }
-            return clone;
-        }
     }
 }
