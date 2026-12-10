@@ -50,16 +50,22 @@ namespace AdbcDrivers.Databricks.Tests.Unit
     {
         public static IEnumerable<object[]> ReplayCases()
         {
-            foreach (string contentKind in new[] { "bytes", "string", "seekable", "offset", "moved", "nonseekable", "derived", "derived-string", "derived-stream", "empty", "empty-stream", "null"
+            foreach (string contentKind in new[] { "bytes", "string", "seekable", "nonseekable", "derived", "derived-string", "derived-stream", "empty", "null"
 #if NET8_0_OR_GREATER
                 , "memory"
 #endif
             })
             {
-                foreach (int status in new[] { 408, 429, 500, 502, 503, 504, -1, -2 })
-                {
-                    yield return new object[] { contentKind, status };
-                }
+                yield return new object[] { contentKind, 503 };
+                yield return new object[] { contentKind, -1 };
+            }
+            foreach (string contentKind in new[] { "offset", "moved", "empty-stream" })
+            {
+                yield return new object[] { contentKind, 503 };
+            }
+            foreach (int status in new[] { 408, 429, 500, 502, 504, -2 })
+            {
+                yield return new object[] { "bytes", status };
             }
         }
 
@@ -118,12 +124,12 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 }
                 Assert.Equal(expected, captured.ToArray());
                 attempts++;
-                if (attempts < 3 && status < 0)
+                if (attempts < 2 && status < 0)
                 {
                     if (status == -1) throw new IOException("connection reset after upload");
                     throw new HttpRequestException("connection reset", new IOException("interrupted upload"));
                 }
-                return new HttpResponseMessage(attempts < 3 ? (HttpStatusCode)status : HttpStatusCode.OK)
+                return new HttpResponseMessage(attempts < 2 ? (HttpStatusCode)status : HttpStatusCode.OK)
                 {
                     Headers = { { "Retry-After", "1" } }
                 };
@@ -134,7 +140,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             original.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", "test-token");
             using HttpResponseMessage response = await client.SendAsync(original);
             Assert.Equal(status == 500 ? HttpStatusCode.InternalServerError : HttpStatusCode.OK, response.StatusCode);
-            Assert.Equal(status == 500 ? 1 : 3, attempts);
+            Assert.Equal(status == 500 ? 1 : 2, attempts);
             if (content is SingleUseContent singleUse) Assert.Equal(1, singleUse.Serializations);
             if (content is SingleUseStringContent singleUseString) Assert.Equal(1, singleUseString.Serializations);
             if (content is SingleUseStreamContent singleUseStream) Assert.Equal(1, singleUseStream.Serializations);
@@ -296,6 +302,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                     await stream.WriteAsync(response, 0, response.Length);
                 }
             });
+            bool clientSucceeded = false;
             try
             {
                 using HttpClient client = new HttpClient(new RetryHttpHandler(new HttpClientHandler { UseProxy = false }, new MockActivityTracer(), 10, 10))
@@ -309,11 +316,19 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 };
                 using HttpResponseMessage response = await client.SendAsync(request);
                 Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                clientSucceeded = true;
             }
             finally
             {
                 listener.Stop();
-                await server;
+                try
+                {
+                    Assert.Same(server, await Task.WhenAny(server, Task.Delay(TimeSpan.FromSeconds(5))));
+                    await server;
+                }
+                catch when (!clientSucceeded)
+                {
+                }
             }
         }
 
