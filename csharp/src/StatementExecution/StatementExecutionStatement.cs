@@ -572,12 +572,14 @@ namespace AdbcDrivers.Databricks.StatementExecution
         /// </summary>
         private async Task<ExecuteStatementResponse> PollUntilCompleteAsync(string statementId, CancellationToken cancellationToken)
         {
+            Stopwatch pollStopwatch = new Stopwatch();
             while (true)
             {
                 // Check for cancellation before each polling iteration
                 cancellationToken.ThrowIfCancellationRequested();
 
                 // Get statement status
+                pollStopwatch.Restart();
                 var response = await _client.GetStatementAsync(statementId, cancellationToken).ConfigureAwait(false);
 
                 // Convert GetStatementResponse to ExecuteStatementResponse
@@ -599,7 +601,11 @@ namespace AdbcDrivers.Databricks.StatementExecution
                     return executeResponse;
                 }
 
-                await Task.Delay(_pollingIntervalMs, cancellationToken).ConfigureAwait(false);
+                long remainingIntervalMs = _pollingIntervalMs - pollStopwatch.ElapsedMilliseconds;
+                if (remainingIntervalMs > 0)
+                {
+                    await Task.Delay((int)remainingIntervalMs, cancellationToken).ConfigureAwait(false);
+                }
             }
         }
 
