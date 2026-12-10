@@ -75,6 +75,19 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
         }
 
         [Fact]
+        public async Task Download_ExhaustedRetriesRejectPartialResponseAndReturnBuffers()
+        {
+            using var fixture = new DownloadFixture(_ => new BodyStream(Payload(300_000), failAfter: 150_000));
+            using DownloadResult result = fixture.CreateResult();
+
+            InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() => fixture.DownloadAsync(result));
+
+            Assert.Contains("Failed to download file", error.Message);
+            Assert.Equal(2, fixture.RequestCount);
+            Assert.Equal(0, fixture.Manager.SmallPoolInUseSize);
+        }
+
+        [Fact]
         public async Task Download_InvalidCompressedDataDoesNotRetryOrLeakBuffers()
         {
             using var fixture = new DownloadFixture(_ => new BodyStream(Payload(200_000)));

@@ -714,7 +714,15 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                                 {
                                     compressedData.SetLength(0);
                                     compressedData.Position = 0;
+#if NET8_0_OR_GREATER
+                                    int bytesRead;
+                                    while ((bytesRead = await contentStream.ReadAsync(compressedData.GetMemory(), bodyTimeoutCts.Token).ConfigureAwait(false)) != 0)
+                                    {
+                                        compressedData.Advance(bytesRead);
+                                    }
+#else
                                     await contentStream.CopyToAsync(compressedData, 81920, bodyTimeoutCts.Token).ConfigureAwait(false);
+#endif
                                     compressedData.Position = 0;
                                 }
                                 else
