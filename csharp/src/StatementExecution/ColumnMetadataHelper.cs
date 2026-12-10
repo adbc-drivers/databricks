@@ -62,12 +62,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
             { "OTHER", (short)ColumnTypeId.OTHER },
         };
 
-        private static readonly Dictionary<string, string> s_aliasToBaseType = new(StringComparer.OrdinalIgnoreCase)
-        {
-            { "BYTE", "TINYINT" },
-            { "SHORT", "SMALLINT" },
-            { "LONG", "BIGINT" },
-        };
+        private const int CharColumnSizeDefault = 255;
 
         private static readonly HashSet<string> s_numericBaseTypes = new(StringComparer.OrdinalIgnoreCase)
         {
@@ -91,18 +86,74 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
         internal static string GetBaseTypeName(string typeName)
         {
-            // Databricks-specific aliases the shared parser does not model. Checked first
-            // because these names (BYTE/SHORT/LONG) are not parseable, so Parse below would
-            // otherwise strip-fall-back to the alias itself instead of its canonical base.
-            string upper = typeName.Trim().ToUpperInvariant();
-            if (s_aliasToBaseType.TryGetValue(upper, out string? canonical))
-                return canonical;
-            // Parse returns the matched parser's base name for a recognized type, or a
-            // stripped, upper-cased fallback for a type the registry does not model
-            // (e.g. "geometry(0)" -> "GEOMETRY"), matching SparkConnection's Thrift path so
-            // both metadata paths report an identical BASE_TYPE_NAME. Parse never throws for
-            // the generic result type.
-            return SqlTypeNameParser<SqlTypeNameParserResult>.Parse(typeName).BaseTypeName;
+            ReadOnlySpan<char> trimmed = typeName.AsSpan().Trim();
+            if (trimmed.IsEmpty)
+                return string.Empty;
+
+            int tokenEnd = 0;
+            while (tokenEnd < trimmed.Length
+                && !char.IsWhiteSpace(trimmed[tokenEnd])
+                && trimmed[tokenEnd] != '('
+                && trimmed[tokenEnd] != '<')
+            {
+                tokenEnd++;
+            }
+
+            ReadOnlySpan<char> token = trimmed.Slice(0, tokenEnd);
+            ReadOnlySpan<char> rest = trimmed.Slice(tokenEnd);
+
+            if (rest.IsEmpty)
+            {
+                return NormalizeSimpleBaseTypeName(token);
+            }
+
+            // Parameterized / qualified types matching SqlTypeNameParser rules without regex compilation.
+            if (EqualsIgnoreCase(token, "DECIMAL") || EqualsIgnoreCase(token, "DEC") || EqualsIgnoreCase(token, "NUMERIC"))
+            {
+                if (TryParseDecimalSuffix(rest, out _, out _))
+                    return "DECIMAL";
+            }
+            else if (EqualsIgnoreCase(token, "STRING"))
+            {
+                if (TryParseCharOrVarcharSuffix(rest, SqlVarcharTypeParser.VarcharColumnSizeDefault, out _))
+                    return "STRING";
+            }
+            else if (EqualsIgnoreCase(token, "VARCHAR")
+                || EqualsIgnoreCase(token, "LONGVARCHAR")
+                || EqualsIgnoreCase(token, "LONGNVARCHAR")
+                || EqualsIgnoreCase(token, "NVARCHAR"))
+            {
+                if (TryParseCharOrVarcharSuffix(rest, SqlVarcharTypeParser.VarcharColumnSizeDefault, out _))
+                    return "VARCHAR";
+            }
+            else if (EqualsIgnoreCase(token, "CHAR") || EqualsIgnoreCase(token, "NCHAR"))
+            {
+                if (TryParseCharOrVarcharSuffix(rest, CharColumnSizeDefault, out _))
+                    return "CHAR";
+            }
+            else if (EqualsIgnoreCase(token, "INTERVAL"))
+            {
+                int pos = 0;
+                if (SkipWhitespace(rest, ref pos) > 0 && rest.Slice(pos).IndexOf('\n') < 0)
+                    return "INTERVAL";
+            }
+            else if (EqualsIgnoreCase(token, "ARRAY"))
+            {
+                if (StartsWithTypeDelimiter(rest))
+                    return "ARRAY";
+            }
+            else if (EqualsIgnoreCase(token, "MAP"))
+            {
+                if (StartsWithTypeDelimiter(rest))
+                    return "MAP";
+            }
+            else if (EqualsIgnoreCase(token, "STRUCT"))
+            {
+                if (StartsWithTypeDelimiter(rest))
+                    return "STRUCT";
+            }
+
+            return StripBaseTypeName(trimmed);
         }
 
         /// <summary>
@@ -280,26 +331,17 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
         private static int? GetParsedPrecision(string typeName)
         {
-            if (SqlTypeNameParser<SqlDecimalParserResult>.TryParse(typeName, out SqlTypeNameParserResult? result)
-                && result is SqlDecimalParserResult decimalResult)
-                return decimalResult.Precision;
-            return null;
+            return TryParseDecimal(typeName, out int precision, out _) ? precision : null;
         }
 
         private static int? GetParsedScale(string typeName)
         {
-            if (SqlTypeNameParser<SqlDecimalParserResult>.TryParse(typeName, out SqlTypeNameParserResult? result)
-                && result is SqlDecimalParserResult decimalResult)
-                return decimalResult.Scale;
-            return null;
+            return TryParseDecimal(typeName, out _, out int scale) ? scale : null;
         }
 
         private static int? GetParsedColumnSize(string typeName)
         {
-            if (SqlTypeNameParser<SqlCharVarcharParserResult>.TryParse(typeName, out SqlTypeNameParserResult? result)
-                && result is SqlCharVarcharParserResult charResult)
-                return charResult.ColumnSize;
-            return null;
+            return TryParseCharOrVarchar(typeName, out _, out int columnSize) ? columnSize : null;
         }
 
         private static int GetIntervalSize(string typeName)
@@ -310,6 +352,317 @@ namespace AdbcDrivers.Databricks.StatementExecution
             if (upper.Contains("DAY") || upper.Contains("HOUR") || upper.Contains("MINUTE") || upper.Contains("SECOND"))
                 return 8;
             return 4;
+        }
+
+        private static bool TryParseDecimal(string typeName, out int precision, out int scale)
+        {
+            precision = SqlDecimalTypeParser.DecimalPrecisionDefault;
+            scale = SqlDecimalTypeParser.DecimalScaleDefault;
+
+            ReadOnlySpan<char> trimmed = typeName.AsSpan().Trim();
+            int tokenEnd = 0;
+            while (tokenEnd < trimmed.Length && !char.IsWhiteSpace(trimmed[tokenEnd]) && trimmed[tokenEnd] != '(')
+            {
+                tokenEnd++;
+            }
+
+            ReadOnlySpan<char> token = trimmed.Slice(0, tokenEnd);
+            if (!EqualsIgnoreCase(token, "DECIMAL")
+                && !EqualsIgnoreCase(token, "DEC")
+                && !EqualsIgnoreCase(token, "NUMERIC"))
+            {
+                return false;
+            }
+
+            return TryParseDecimalSuffix(trimmed.Slice(tokenEnd), out precision, out scale);
+        }
+
+        private static bool TryParseCharOrVarchar(string typeName, out string baseTypeName, out int columnSize)
+        {
+            baseTypeName = string.Empty;
+            columnSize = 0;
+
+            ReadOnlySpan<char> trimmed = typeName.AsSpan().Trim();
+            int tokenEnd = 0;
+            while (tokenEnd < trimmed.Length && !char.IsWhiteSpace(trimmed[tokenEnd]) && trimmed[tokenEnd] != '(')
+            {
+                tokenEnd++;
+            }
+
+            ReadOnlySpan<char> token = trimmed.Slice(0, tokenEnd);
+            int defaultSize;
+            if (EqualsIgnoreCase(token, "CHAR") || EqualsIgnoreCase(token, "NCHAR"))
+            {
+                baseTypeName = "CHAR";
+                defaultSize = CharColumnSizeDefault;
+            }
+            else if (EqualsIgnoreCase(token, "STRING"))
+            {
+                baseTypeName = "STRING";
+                defaultSize = SqlVarcharTypeParser.VarcharColumnSizeDefault;
+            }
+            else if (EqualsIgnoreCase(token, "VARCHAR")
+                || EqualsIgnoreCase(token, "LONGVARCHAR")
+                || EqualsIgnoreCase(token, "LONGNVARCHAR")
+                || EqualsIgnoreCase(token, "NVARCHAR"))
+            {
+                baseTypeName = "VARCHAR";
+                defaultSize = SqlVarcharTypeParser.VarcharColumnSizeDefault;
+            }
+            else
+            {
+                return false;
+            }
+
+            return TryParseCharOrVarcharSuffix(trimmed.Slice(tokenEnd), defaultSize, out columnSize);
+        }
+
+        private static string NormalizeSimpleBaseTypeName(ReadOnlySpan<char> token)
+        {
+            // Fast path returning interned literals for all common Databricks SQL types without allocating.
+            switch (token.Length)
+            {
+                case 3:
+                    if (EqualsIgnoreCase(token, "INT")) return "INTEGER";
+                    if (EqualsIgnoreCase(token, "DEC")) return "DECIMAL";
+                    if (EqualsIgnoreCase(token, "MAP")) return "MAP";
+                    if (EqualsIgnoreCase(token, "BIT")) return "BIT";
+                    if (EqualsIgnoreCase(token, "REF")) return "REF";
+                    break;
+                case 4:
+                    if (EqualsIgnoreCase(token, "LONG")) return "BIGINT";
+                    if (EqualsIgnoreCase(token, "BYTE")) return "TINYINT";
+                    if (EqualsIgnoreCase(token, "DATE")) return "DATE";
+                    if (EqualsIgnoreCase(token, "CHAR")) return "CHAR";
+                    if (EqualsIgnoreCase(token, "VOID")) return "VOID";
+                    if (EqualsIgnoreCase(token, "NULL")) return "NULL";
+                    if (EqualsIgnoreCase(token, "REAL")) return "REAL";
+                    if (EqualsIgnoreCase(token, "TIME")) return "TIME";
+                    if (EqualsIgnoreCase(token, "BLOB")) return "BLOB";
+                    if (EqualsIgnoreCase(token, "CLOB")) return "CLOB";
+                    break;
+                case 5:
+                    if (EqualsIgnoreCase(token, "FLOAT")) return "FLOAT";
+                    if (EqualsIgnoreCase(token, "SHORT")) return "SMALLINT";
+                    if (EqualsIgnoreCase(token, "NCHAR")) return "CHAR";
+                    if (EqualsIgnoreCase(token, "ARRAY")) return "ARRAY";
+                    if (EqualsIgnoreCase(token, "OTHER")) return "OTHER";
+                    if (EqualsIgnoreCase(token, "ROWID")) return "ROWID";
+                    if (EqualsIgnoreCase(token, "NCLOB")) return "NCLOB";
+                    break;
+                case 6:
+                    if (EqualsIgnoreCase(token, "STRING")) return "STRING";
+                    if (EqualsIgnoreCase(token, "BIGINT")) return "BIGINT";
+                    if (EqualsIgnoreCase(token, "DOUBLE")) return "DOUBLE";
+                    if (EqualsIgnoreCase(token, "BINARY")) return "BINARY";
+                    if (EqualsIgnoreCase(token, "STRUCT")) return "STRUCT";
+                    if (EqualsIgnoreCase(token, "SQLXML")) return "SQLXML";
+                    break;
+                case 7:
+                    if (EqualsIgnoreCase(token, "BOOLEAN")) return "BOOLEAN";
+                    if (EqualsIgnoreCase(token, "INTEGER")) return "INTEGER";
+                    if (EqualsIgnoreCase(token, "DECIMAL")) return "DECIMAL";
+                    if (EqualsIgnoreCase(token, "NUMERIC")) return "DECIMAL";
+                    if (EqualsIgnoreCase(token, "VARCHAR")) return "VARCHAR";
+                    if (EqualsIgnoreCase(token, "TINYINT")) return "TINYINT";
+                    if (EqualsIgnoreCase(token, "VARIANT")) return "VARIANT";
+                    break;
+                case 8:
+                    if (EqualsIgnoreCase(token, "SMALLINT")) return "SMALLINT";
+                    if (EqualsIgnoreCase(token, "NVARCHAR")) return "VARCHAR";
+                    if (EqualsIgnoreCase(token, "INTERVAL")) return "INTERVAL";
+                    if (EqualsIgnoreCase(token, "GEOMETRY")) return "GEOMETRY";
+                    if (EqualsIgnoreCase(token, "DATALINK")) return "DATALINK";
+                    if (EqualsIgnoreCase(token, "DISTINCT")) return "DISTINCT";
+                    break;
+                case 9:
+                    if (EqualsIgnoreCase(token, "TIMESTAMP")) return "TIMESTAMP";
+                    if (EqualsIgnoreCase(token, "GEOGRAPHY")) return "GEOGRAPHY";
+                    break;
+                case 11:
+                    if (EqualsIgnoreCase(token, "LONGVARCHAR")) return "VARCHAR";
+                    break;
+                case 12:
+                    if (EqualsIgnoreCase(token, "LONGNVARCHAR")) return "VARCHAR";
+                    break;
+                case 13:
+                    if (EqualsIgnoreCase(token, "TIMESTAMP_NTZ") || EqualsIgnoreCase(token, "TIMESTAMP_LTZ"))
+                        return "TIMESTAMP";
+                    break;
+            }
+
+            return token.ToString().ToUpperInvariant();
+        }
+
+        private static string StripBaseTypeName(ReadOnlySpan<char> trimmed)
+        {
+            int cut = trimmed.IndexOf('<');
+            if (cut < 0)
+            {
+                cut = trimmed.IndexOf('(');
+            }
+
+            ReadOnlySpan<char> baseSpan = cut >= 0 ? trimmed.Slice(0, cut).TrimEnd() : trimmed;
+            return baseSpan.ToString().ToUpperInvariant();
+        }
+
+        private static bool TryParseDecimalSuffix(ReadOnlySpan<char> rest, out int precision, out int scale)
+        {
+            precision = SqlDecimalTypeParser.DecimalPrecisionDefault;
+            scale = SqlDecimalTypeParser.DecimalScaleDefault;
+
+            int pos = 0;
+            SkipWhitespace(rest, ref pos);
+            if (pos == rest.Length)
+                return true;
+
+            if (rest[pos] != '(')
+                return false;
+            pos++;
+
+            SkipWhitespace(rest, ref pos);
+            if (!TryReadAsciiDigits(rest, ref pos, 1, 2, out precision))
+                return false;
+
+            SkipWhitespace(rest, ref pos);
+            if (pos < rest.Length && rest[pos] == ',')
+            {
+                pos++;
+                SkipWhitespace(rest, ref pos);
+                if (!TryReadAsciiDigits(rest, ref pos, 1, 2, out scale))
+                    return false;
+                SkipWhitespace(rest, ref pos);
+            }
+
+            if (pos >= rest.Length || rest[pos] != ')')
+                return false;
+            pos++;
+
+            return pos == rest.Length;
+        }
+
+        private static bool TryParseCharOrVarcharSuffix(ReadOnlySpan<char> rest, int defaultSize, out int columnSize)
+        {
+            columnSize = defaultSize;
+
+            int pos = 0;
+            int wsBeforeParen = SkipWhitespace(rest, ref pos);
+            bool hadParen = false;
+            if (pos < rest.Length && rest[pos] == '(')
+            {
+                hadParen = true;
+                pos++;
+                SkipWhitespace(rest, ref pos);
+                int digitStart = pos;
+                while (pos < rest.Length && rest[pos] >= '0' && rest[pos] <= '9')
+                {
+                    pos++;
+                }
+
+                int digitCount = pos - digitStart;
+                if (digitCount < 1 || digitCount > 10)
+                    return false;
+
+                if (TryParseNonNegativeInt(rest.Slice(digitStart, digitCount), out int parsedSize))
+                {
+                    columnSize = parsedSize;
+                }
+
+                SkipWhitespace(rest, ref pos);
+                if (pos >= rest.Length || rest[pos] != ')')
+                    return false;
+                pos++;
+            }
+
+            if (pos == rest.Length)
+                return true;
+
+            // Optional (\s+COLLATE\s+[A-Za-z0-9_]+)
+            int wsBeforeCollate = hadParen ? SkipWhitespace(rest, ref pos) : wsBeforeParen;
+            if (wsBeforeCollate == 0)
+                return false;
+
+            if (rest.Length - pos < 7 || !EqualsIgnoreCase(rest.Slice(pos, 7), "COLLATE"))
+                return false;
+            pos += 7;
+
+            if (SkipWhitespace(rest, ref pos) == 0)
+                return false;
+
+            int collationStart = pos;
+            while (pos < rest.Length && IsAsciiWordChar(rest[pos]))
+            {
+                pos++;
+            }
+
+            return pos > collationStart && pos == rest.Length;
+        }
+
+        private static int SkipWhitespace(ReadOnlySpan<char> span, ref int pos)
+        {
+            int start = pos;
+            while (pos < span.Length && char.IsWhiteSpace(span[pos]))
+            {
+                pos++;
+            }
+
+            return pos - start;
+        }
+
+        private static bool TryReadAsciiDigits(ReadOnlySpan<char> span, ref int pos, int minDigits, int maxDigits, out int value)
+        {
+            value = 0;
+            int start = pos;
+            int result = 0;
+            while (pos < span.Length && span[pos] >= '0' && span[pos] <= '9')
+            {
+                result = result * 10 + (span[pos] - '0');
+                pos++;
+            }
+
+            int count = pos - start;
+            if (count < minDigits || count > maxDigits)
+                return false;
+
+            value = result;
+            return true;
+        }
+
+        private static bool TryParseNonNegativeInt(ReadOnlySpan<char> digits, out int value)
+        {
+            long acc = 0;
+            for (int i = 0; i < digits.Length; i++)
+            {
+                acc = acc * 10 + (digits[i] - '0');
+                if (acc > int.MaxValue)
+                {
+                    value = 0;
+                    return false;
+                }
+            }
+
+            value = (int)acc;
+            return true;
+        }
+
+        private static bool IsAsciiWordChar(char c)
+        {
+            return (c >= 'A' && c <= 'Z')
+                || (c >= 'a' && c <= 'z')
+                || (c >= '0' && c <= '9')
+                || c == '_';
+        }
+
+        private static bool StartsWithTypeDelimiter(ReadOnlySpan<char> rest)
+        {
+            int pos = 0;
+            SkipWhitespace(rest, ref pos);
+            return pos < rest.Length && (rest[pos] == '<' || rest[pos] == '(');
+        }
+
+        private static bool EqualsIgnoreCase(ReadOnlySpan<char> span, string literal)
+        {
+            return span.Equals(literal.AsSpan(), StringComparison.OrdinalIgnoreCase);
         }
     }
 }
