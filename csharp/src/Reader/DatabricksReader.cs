@@ -22,6 +22,7 @@
 */
 
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
@@ -159,8 +160,22 @@ namespace AdbcDrivers.Databricks.Reader
                 new("expected_rows", _currentBatchExpectedRows)
             ]);
 
-            // Slice uses reference counting - dispose original to release its reference
-            var trimmedBatch = batch.Slice(0, (int)_currentBatchExpectedRows);
+            if (batch is PooledBufferRecordBatch pooledBatch)
+            {
+                try
+                {
+                    return pooledBatch.SliceWithOwnership(0, (int)_currentBatchExpectedRows);
+                }
+                catch
+                {
+                    pooledBatch.Dispose();
+                    throw;
+                }
+            }
+
+            // Non-pooled batch (uncompressed or >4MB GC-owned spill): ArrowBuffers reference a
+            // GC-owned byte[] (_memoryOwner == null), so disposing the original wrapper is safe.
+            RecordBatch trimmedBatch = batch.Slice(0, (int)_currentBatchExpectedRows);
             batch.Dispose();
             return trimmedBatch;
         }
@@ -186,10 +201,10 @@ namespace AdbcDrivers.Databricks.Reader
 
                 try
                 {
-                    ReadOnlyMemory<byte> dataToUse = new ReadOnlyMemory<byte>(batch.Batch);
                     int originalSize = batch.Batch.Length;
 
-                    // If LZ4 compression is enabled, decompress the data
+                    // If LZ4 compression is enabled, decompress directly into a pooled buffer and
+                    // transfer ownership to the returned RecordBatch so no ToArray() copy is needed.
                     if (isLz4Compressed)
                     {
                         activity?.AddEvent("databricks_reader.decompress_start", [
@@ -198,24 +213,47 @@ namespace AdbcDrivers.Databricks.Reader
                             new("row_count", batch.RowCount)
                         ]);
 
-                        // Pass the connection's pooled stream manager + buffer pool for efficient LZ4 decompression
-                        var connection = (DatabricksConnection)_statement.Connection;
-                        dataToUse = Lz4Utilities.DecompressLz4(batch.Batch, connection.RecyclableMemoryStreamManager, connection.Lz4BufferPool);
+                        DatabricksConnection connection = (DatabricksConnection)_statement.Connection;
+                        using (Lz4Utilities.PooledLz4Buffer decompressed = Lz4Utilities.DecompressLz4ToPooledBuffer(
+                            batch.Batch,
+                            connection.RecyclableMemoryStreamManager,
+                            connection.Lz4BufferPool,
+                            connection.Lz4BufferPool))
+                        {
+                            activity?.AddEvent("databricks_reader.decompress_completed", [
+                                new("batch_index", this.index),
+                                new("decompressed_size_bytes", decompressed.Length),
+                                new("compression_ratio", (double)originalSize / decompressed.Length)
+                            ]);
 
-                        activity?.AddEvent("databricks_reader.decompress_completed", [
-                            new("batch_index", this.index),
-                            new("decompressed_size_bytes", dataToUse.Length),
-                            new("compression_ratio", (double)originalSize / dataToUse.Length)
-                        ]);
+                            activity?.AddEvent("databricks_reader.deserialize_batch", [
+                                new("batch_index", this.index),
+                                new("data_size_bytes", decompressed.Length),
+                                new("row_count", batch.RowCount)
+                            ]);
+
+                            RecordBatch? recordBatch = ArrowSerializationHelpers.DeserializeRecordBatch(this.schema, decompressed.Memory);
+                            if (recordBatch != null && decompressed.HasPooledBuffer)
+                            {
+                                recordBatch = new PooledBufferRecordBatch(recordBatch, decompressed.Buffer!, connection.Lz4BufferPool);
+                                decompressed.Detach();
+                            }
+
+                            this.reader = new SingleBatch(recordBatch);
+                        }
                     }
+                    else
+                    {
+                        ReadOnlyMemory<byte> dataToUse = new ReadOnlyMemory<byte>(batch.Batch);
 
-                    activity?.AddEvent("databricks_reader.deserialize_batch", [
-                        new("batch_index", this.index),
-                        new("data_size_bytes", dataToUse.Length),
-                        new("row_count", batch.RowCount)
-                    ]);
+                        activity?.AddEvent("databricks_reader.deserialize_batch", [
+                            new("batch_index", this.index),
+                            new("data_size_bytes", dataToUse.Length),
+                            new("row_count", batch.RowCount)
+                        ]);
 
-                    this.reader = new SingleBatch(ArrowSerializationHelpers.DeserializeRecordBatch(this.schema, dataToUse));
+                        this.reader = new SingleBatch(ArrowSerializationHelpers.DeserializeRecordBatch(this.schema, dataToUse));
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -241,6 +279,14 @@ namespace AdbcDrivers.Databricks.Reader
 
         protected override void Dispose(bool disposing)
         {
+            if (disposing)
+            {
+                if (this.reader is IDisposable disposableReader)
+                {
+                    disposableReader.Dispose();
+                }
+                this.reader = null;
+            }
             base.Dispose(disposing);
         }
 
@@ -266,17 +312,107 @@ namespace AdbcDrivers.Databricks.Reader
             }
         }
 
-        sealed class SingleBatch : IArrowReader
+        /// <summary>
+        /// A <see cref="RecordBatch"/> that owns the rented <see cref="ArrayPool{Byte}"/> backing buffer
+        /// referenced by its zero-copy deserialized Arrow arrays and returns it on <see cref="Dispose(bool)"/>.
+        /// No finalizer is used so that callers or stream wrappers that drop the batch without disposing
+        /// never trigger premature pool return while array slices remain reachable.
+        /// </summary>
+        private sealed class PooledBufferRecordBatch : RecordBatch
+        {
+            private byte[]? _buffer;
+            private readonly ArrayPool<byte> _pool;
+
+            public PooledBufferRecordBatch(RecordBatch source, byte[] buffer, ArrayPool<byte> pool)
+                : base(source.Schema, source.Arrays, source.Length)
+            {
+                _buffer = buffer;
+                _pool = pool;
+            }
+
+            private PooledBufferRecordBatch(Schema schema, IEnumerable<IArrowArray> arrays, int length, byte[] buffer, ArrayPool<byte> pool)
+                : base(schema, arrays, length)
+            {
+                _buffer = buffer;
+                _pool = pool;
+            }
+
+            public RecordBatch SliceWithOwnership(int offset, int length)
+            {
+                int clampedLength = Math.Min(Length - offset, length);
+                if (offset == 0 && clampedLength == Length)
+                {
+                    return this;
+                }
+
+                int columnCount = ColumnCount;
+                IArrowArray[] slicedArrays = columnCount == 0
+                    ? System.Array.Empty<IArrowArray>()
+                    : new IArrowArray[columnCount];
+
+                for (int i = 0; i < columnCount; i++)
+                {
+                    slicedArrays[i] = ArrowArrayFactory.Slice(Column(i), offset, clampedLength);
+                }
+
+                byte[]? buffer = Interlocked.Exchange(ref _buffer, null);
+                if (buffer == null)
+                {
+                    throw new ObjectDisposedException(nameof(PooledBufferRecordBatch));
+                }
+
+                try
+                {
+                    return new PooledBufferRecordBatch(Schema, slicedArrays, clampedLength, buffer, _pool);
+                }
+                catch
+                {
+                    _pool.Return(buffer, clearArray: false);
+                    throw;
+                }
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing)
+                {
+                    try
+                    {
+                        base.Dispose(disposing);
+                    }
+                    finally
+                    {
+                        byte[]? buffer = Interlocked.Exchange(ref _buffer, null);
+                        if (buffer != null)
+                        {
+                            _pool.Return(buffer, clearArray: false);
+                        }
+                    }
+                }
+                else
+                {
+                    base.Dispose(disposing);
+                }
+            }
+        }
+
+        sealed class SingleBatch : IArrowReader, IDisposable
         {
             private RecordBatch? _recordBatch;
 
-            public SingleBatch(RecordBatch recordBatch) => _recordBatch = recordBatch;
+            public SingleBatch(RecordBatch? recordBatch) => _recordBatch = recordBatch;
 
             public ValueTask<RecordBatch?> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default)
             {
                 RecordBatch? result = _recordBatch;
                 _recordBatch = null;
                 return new ValueTask<RecordBatch?>(result);
+            }
+
+            public void Dispose()
+            {
+                RecordBatch? unconsumed = Interlocked.Exchange(ref _recordBatch, null);
+                unconsumed?.Dispose();
             }
         }
     }

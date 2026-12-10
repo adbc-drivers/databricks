@@ -30,6 +30,10 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 - Fail CloudFetch downloads promptly when the connection is closed mid-stream, instead of
   retrying against the disposed HTTP client for the whole retry budget (#659)
 
+### Performance
+
+- Eliminate per-batch LOH `ToArray()` copies when decoding LZ4-compressed Thrift inline Arrow batches by decompressing directly into pooled buffers owned by the returned `RecordBatch`
+
 ## [1.1.11] - 2026-10-06
 
 ### Fixed
