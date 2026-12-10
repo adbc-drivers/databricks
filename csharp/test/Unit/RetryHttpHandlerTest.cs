@@ -172,6 +172,67 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             Assert.False(source.CanRead);
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task HttpClientHandlerReplaysContentWithoutDisposingItBetweenAttempts(bool streaming)
+        {
+            byte[] payload = Encoding.UTF8.GetBytes("SELECT '雪\0é' /*" + new string('x', 100000) + "*/");
+            TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            Task server = Task.Run(async () =>
+            {
+                for (int attempt = 0; attempt < 3; attempt++)
+                {
+                    using TcpClient accepted = await listener.AcceptTcpClientAsync();
+                    accepted.ReceiveTimeout = 10000;
+                    using NetworkStream stream = accepted.GetStream();
+                    List<byte> header = new List<byte>();
+                    while (header.Count < 65536)
+                    {
+                        int next = stream.ReadByte();
+                        Assert.NotEqual(-1, next);
+                        header.Add((byte)next);
+                        int count = header.Count;
+                        if (count >= 4 && header[count - 4] == 13 && header[count - 3] == 10 && header[count - 2] == 13 && header[count - 1] == 10) break;
+                    }
+                    string headers = Encoding.ASCII.GetString(header.ToArray());
+                    Assert.Contains("Content-Length: " + payload.Length, headers);
+                    byte[] captured = new byte[payload.Length];
+                    int received = 0;
+                    while (received < captured.Length)
+                    {
+                        int count = await stream.ReadAsync(captured, received, captured.Length - received);
+                        Assert.True(count > 0);
+                        received += count;
+                    }
+                    Assert.Equal(payload, captured);
+                    byte[] response = Encoding.ASCII.GetBytes("HTTP/1.1 " + (attempt < 2 ? "503 Service Unavailable" : "200 OK")
+                        + "\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    await stream.WriteAsync(response, 0, response.Length);
+                }
+            });
+            try
+            {
+                using HttpClient client = new HttpClient(new RetryHttpHandler(new HttpClientHandler { UseProxy = false }, new MockActivityTracer(), 10, 10))
+                {
+                    Timeout = TimeSpan.FromSeconds(10)
+                };
+                using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, "http://127.0.0.1:" + port)
+                {
+                    Content = streaming ? new StreamContent(new NonSeekableStream(payload)) : new ByteArrayContent(payload)
+                };
+                using HttpResponseMessage response = await client.SendAsync(request);
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            }
+            finally
+            {
+                listener.Stop();
+                await server;
+            }
+        }
+
         private sealed class CallbackHandler : HttpMessageHandler
         {
             private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _send;
