@@ -356,12 +356,27 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                             if (downloadResult == EndOfResultsGuard.Instance)
                             {
                                 activity?.AddEvent("cloudfetch.end_of_results_guard_received");
-                                // Wait for all active downloads to complete
+                                // Wait for all active downloads to complete, racing against cancellation so
+                                // StopAsync/Dispose never blocks on a download that ignores its token.
                                 if (downloadTasks.Count > 0)
                                 {
+                                    Task allDownloads = Task.WhenAll(downloadTasks.Keys);
+                                    var cancelTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                                    using (cancellationToken.Register(
+                                        static state => ((TaskCompletionSource<bool>)state!).TrySetResult(true),
+                                        cancelTcs))
+                                    {
+                                        Task finished = await Task.WhenAny(allDownloads, cancelTcs.Task).ConfigureAwait(false);
+                                        if (finished == cancelTcs.Task)
+                                        {
+                                            _ = allDownloads.ContinueWith(static t => { _ = t.Exception; }, TaskScheduler.Default);
+                                            cancellationToken.ThrowIfCancellationRequested();
+                                        }
+                                    }
+
                                     try
                                     {
-                                        await Task.WhenAll(downloadTasks.Keys).ConfigureAwait(false);
+                                        await allDownloads.ConfigureAwait(false);
                                     }
                                     catch (Exception ex)
                                     {
