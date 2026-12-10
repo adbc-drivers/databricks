@@ -17,6 +17,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Apache.Arrow;
@@ -193,10 +194,7 @@ namespace AdbcDrivers.Databricks
             CancellationToken cancellationToken = default)
         {
             if (cancellationToken.IsCancellationRequested)
-            {
-                return new ValueTask<RecordBatch?>(
-                    Task.FromException<RecordBatch?>(new OperationCanceledException(cancellationToken)));
-            }
+                return CreateCanceledValueTask(cancellationToken);
 
             if (_firstBatch != null)
             {
@@ -219,6 +217,15 @@ namespace AdbcDrivers.Databricks
                 return TransformBatchAsValueTask(next.Result);
 
             return AwaitAndTransformAsync(next);
+        }
+
+        private static ValueTask<RecordBatch?> CreateCanceledValueTask(CancellationToken cancellationToken)
+        {
+            // Match an async ValueTask method throwing OperationCanceledException:
+            // IsCanceled is true (not Faulted) and awaiting surfaces exact OperationCanceledException.
+            AsyncValueTaskMethodBuilder<RecordBatch?> builder = AsyncValueTaskMethodBuilder<RecordBatch?>.Create();
+            builder.SetException(new OperationCanceledException(cancellationToken));
+            return builder.Task;
         }
 
         private ValueTask<RecordBatch?> TransformBatchAsValueTask(RecordBatch? batch)

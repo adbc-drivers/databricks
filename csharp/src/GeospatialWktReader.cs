@@ -302,7 +302,11 @@ namespace AdbcDrivers.Databricks
                 }
                 return value;
 #else
-                bool hasTrailingZeroFraction = token[token.Length - 1] == (byte)'0' && token.IndexOf((byte)'.') >= 0;
+                int expIndex = token.IndexOfAny((byte)'e', (byte)'E');
+                ReadOnlySpan<byte> mantissa = expIndex >= 0 ? token.Slice(0, expIndex) : token;
+                bool hasTrailingZeroFraction = mantissa.Length > 0
+                    && mantissa[mantissa.Length - 1] == (byte)'0'
+                    && mantissa.IndexOf((byte)'.') >= 0;
                 if (!hasTrailingZeroFraction
                     && token.Length <= 30
                     && Utf8Parser.TryParse(token, out double parsed, out int consumed)

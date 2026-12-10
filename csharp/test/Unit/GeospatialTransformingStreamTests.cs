@@ -1863,7 +1863,8 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             using var cts = new CancellationTokenSource();
             cts.Cancel();
             ValueTask<RecordBatch?> canceledTask = stream.ReadNextRecordBatchAsync(cts.Token);
-            Assert.True(canceledTask.IsFaulted);
+            Assert.True(canceledTask.IsCanceled);
+            Assert.False(canceledTask.IsFaulted);
             OperationCanceledException canceledException = await Assert.ThrowsAsync<OperationCanceledException>(
                 async () => await canceledTask);
             Assert.Equal(typeof(OperationCanceledException), canceledException.GetType());

@@ -302,6 +302,8 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         [InlineData("4.9406564584124654e-324")]
         [InlineData("0.12345678901234566")]
         [InlineData("6.678620")]
+        [InlineData("6.678620e0")]
+        [InlineData("6.678620e1")]
         [InlineData("-43.0549732703040")]
         [InlineData("1.5000")]
         public void ParsesNegativeZeroAndSubnormalBitsIdenticallyToDoubleTryParse(string token)
