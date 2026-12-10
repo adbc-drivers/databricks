@@ -81,9 +81,9 @@ namespace AdbcDrivers.Databricks
         private const int EstimatedDurationBytesPerRow = 24;
 
         // Bound retained scratch builder capacity so large outlier batches are not pinned across the stream lifetime.
-        private const int MaxRetainedOffsetCapacity = 65_536;
-        private const int MaxRetainedByteCapacity = 512 * 1024;
-        private const int MaxRetainedBitmapCapacity = 8_192;
+        internal const int MaxRetainedOffsetCapacity = 65_536;
+        internal const int MaxRetainedByteCapacity = 512 * 1024;
+        internal const int MaxRetainedBitmapCapacity = 8_192;
 
         // 200-byte ASCII lookup table for pairs "00".."99".
         private static ReadOnlySpan<byte> TwoDigitTable =>
@@ -162,6 +162,10 @@ namespace AdbcDrivers.Databricks
         }
 
         public Schema Schema => _schema;
+
+        internal int RetainedOffsetCapacityForTesting => _offsetBuilder?.Capacity ?? 0;
+        internal int RetainedDataCapacityForTesting => _dataBuilder?.Capacity ?? 0;
+        internal int RetainedBitmapCapacityForTesting => _bitmapBuilder?.Capacity ?? 0;
 
         public ValueTask<RecordBatch?> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default)
         {
@@ -655,8 +659,7 @@ namespace AdbcDrivers.Databricks
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static int WriteDurationSign(Span<byte> dest, long rawValue, out ulong abs)
         {
-            // Derive (wholeSeconds, subNanos) directly in the source unit to avoid intermediate
-            // nanosecond overflow. Preserve the long.MinValue clamp to long.MaxValue.
+            // Clamp long.MinValue to long.MaxValue to avoid negation overflow.
             if (rawValue < 0)
             {
                 dest[0] = (byte)'-';

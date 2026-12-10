@@ -425,7 +425,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         }
 
         [Fact]
-        public async Task ReadNextBatch_DurationAllUnits_WithAndWithoutNulls_MatchesFormatDuration()
+        public async Task ReadNextBatch_DurationAllUnits_WithAndWithoutNulls_MatchesReference()
         {
             DurationType[] types = new[]
             {
@@ -790,6 +790,72 @@ namespace AdbcDrivers.Databricks.Tests.Unit
 
             r1.Dispose();
             r2.Dispose();
+        }
+
+        [Fact]
+        public async Task RetainedBuilders_EnforceCapacityCapsAndReleaseOnDispose()
+        {
+            Schema manifestSchema = ManifestSchema("dt", "INTERVAL DAY TO SECOND", StringType.Default);
+            Schema nativeSchema = new Schema.Builder()
+                .Field(new Field("dt", DurationType.Microsecond, nullable: true))
+                .Build();
+
+            // Batch 1: small batch with nulls — all three builders should be retained within their caps.
+            var smallBuilder = new DurationArray.Builder(DurationType.Microsecond);
+            smallBuilder.Append(1_000_000L);
+            smallBuilder.AppendNull();
+            smallBuilder.Append(2_000_000L);
+            RecordBatch smallBatch = new RecordBatch(nativeSchema, new IArrowArray[] { smallBuilder.Build() }, 3);
+
+            // Batch 2: oversized batch (> 65,536 rows with nulls) exceeds offset, data (512 KiB), and bitmap (8 KiB) caps.
+            const int bigRows = 70_000;
+            var bigBuilder = new DurationArray.Builder(DurationType.Microsecond);
+            for (int i = 0; i < bigRows; i++)
+            {
+                if ((i & 15) == 0)
+                    bigBuilder.AppendNull();
+                else
+                    bigBuilder.Append(i * 1_000_000L);
+            }
+            RecordBatch bigBatch = new RecordBatch(nativeSchema, new IArrowArray[] { bigBuilder.Build() }, bigRows);
+
+            // Batch 3: another small batch so Dispose() is verified to release retained builders.
+            var tailBuilder = new DurationArray.Builder(DurationType.Microsecond);
+            tailBuilder.Append(5_000_000L);
+            tailBuilder.AppendNull();
+            RecordBatch tailBatch = new RecordBatch(nativeSchema, new IArrowArray[] { tailBuilder.Build() }, 2);
+
+            using IArrowArrayStream inner = new StubArrowArrayStream(manifestSchema, new[] { smallBatch, bigBatch, tailBatch });
+            IntervalSerializingStream stream = new IntervalSerializingStream(inner);
+
+            using (RecordBatch? r1 = await stream.ReadNextRecordBatchAsync(CancellationToken.None))
+            {
+                Assert.NotNull(r1);
+                Assert.InRange(stream.RetainedOffsetCapacityForTesting, 1, IntervalSerializingStream.MaxRetainedOffsetCapacity);
+                Assert.InRange(stream.RetainedDataCapacityForTesting, 1, IntervalSerializingStream.MaxRetainedByteCapacity);
+                Assert.InRange(stream.RetainedBitmapCapacityForTesting, 1, IntervalSerializingStream.MaxRetainedBitmapCapacity);
+            }
+
+            using (RecordBatch? r2 = await stream.ReadNextRecordBatchAsync(CancellationToken.None))
+            {
+                Assert.NotNull(r2);
+                Assert.Equal(0, stream.RetainedOffsetCapacityForTesting);
+                Assert.Equal(0, stream.RetainedDataCapacityForTesting);
+                Assert.Equal(0, stream.RetainedBitmapCapacityForTesting);
+            }
+
+            using (RecordBatch? r3 = await stream.ReadNextRecordBatchAsync(CancellationToken.None))
+            {
+                Assert.NotNull(r3);
+                Assert.InRange(stream.RetainedOffsetCapacityForTesting, 1, IntervalSerializingStream.MaxRetainedOffsetCapacity);
+                Assert.InRange(stream.RetainedDataCapacityForTesting, 1, IntervalSerializingStream.MaxRetainedByteCapacity);
+                Assert.InRange(stream.RetainedBitmapCapacityForTesting, 1, IntervalSerializingStream.MaxRetainedBitmapCapacity);
+            }
+
+            stream.Dispose();
+            Assert.Equal(0, stream.RetainedOffsetCapacityForTesting);
+            Assert.Equal(0, stream.RetainedDataCapacityForTesting);
+            Assert.Equal(0, stream.RetainedBitmapCapacityForTesting);
         }
 
         // -----------------------------------------------------------------------
