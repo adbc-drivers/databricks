@@ -271,7 +271,6 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
 
                 if (remainingRows <= 0)
                 {
-                    batch.Dispose();
                     return null;
                 }
 
@@ -282,7 +281,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                     new("rows_read_before", _rowsRead)
                 ]);
 
-                RecordBatch globalTrimmedBatch = SliceWithOwnership(batch, (int)remainingRows);
+                RecordBatch globalTrimmedBatch = OwnedSlicedRecordBatch.Slice(batch, 0, (int)remainingRows);
                 _rowsRead += globalTrimmedBatch.Length;
                 return globalTrimmedBatch;
             }
@@ -308,7 +307,6 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
             if (chunkRemainingRows <= 0)
             {
                 // We've already read all expected rows for this chunk
-                batch.Dispose();
                 return null;
             }
 
@@ -319,23 +317,10 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                 new("chunk_rows_read_before", _currentChunkRowsRead)
             ]);
 
-            RecordBatch chunkTrimmedBatch = SliceWithOwnership(batch, (int)chunkRemainingRows);
+            RecordBatch chunkTrimmedBatch = OwnedSlicedRecordBatch.Slice(batch, 0, (int)chunkRemainingRows);
             _currentChunkRowsRead += chunkTrimmedBatch.Length;
 
             return chunkTrimmedBatch;
-        }
-
-        private static RecordBatch SliceWithOwnership(RecordBatch batch, int length)
-        {
-            try
-            {
-                return OwnedSlicedRecordBatch.Slice(batch, 0, length);
-            }
-            catch
-            {
-                batch.Dispose();
-                throw;
-            }
         }
 
         /// <summary>

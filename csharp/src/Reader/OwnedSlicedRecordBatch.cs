@@ -75,27 +75,13 @@ namespace AdbcDrivers.Databricks.Reader
             IArrowArray[] slicedArrays = columnCount == 0
                 ? System.Array.Empty<IArrowArray>()
                 : new IArrowArray[columnCount];
-            int slicedCount = 0;
 
-            try
+            for (int i = 0; i < columnCount; i++)
             {
-                for (int i = 0; i < columnCount; i++)
-                {
-                    slicedArrays[i] = ArrowArrayFactory.SliceShared(batch.Column(i), offset, clampedLength);
-                    slicedCount++;
-                }
-
-                return new OwnedSlicedRecordBatch(batch, slicedArrays, clampedLength);
+                slicedArrays[i] = ArrowArrayFactory.Slice(batch.Column(i), offset, clampedLength);
             }
-            catch
-            {
-                for (int i = 0; i < slicedCount; i++)
-                {
-                    slicedArrays[i].Dispose();
-                }
 
-                throw;
-            }
+            return new OwnedSlicedRecordBatch(batch, slicedArrays, clampedLength);
         }
 
         protected override void Dispose(bool disposing)

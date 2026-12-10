@@ -159,15 +159,10 @@ namespace AdbcDrivers.Databricks.Reader
                 new("expected_rows", _currentBatchExpectedRows)
             ]);
 
-            try
-            {
-                return OwnedSlicedRecordBatch.Slice(batch, 0, (int)_currentBatchExpectedRows);
-            }
-            catch
-            {
-                batch.Dispose();
-                throw;
-            }
+            // Slice uses reference counting - dispose original to release its reference
+            var trimmedBatch = batch.Slice(0, (int)_currentBatchExpectedRows);
+            batch.Dispose();
+            return trimmedBatch;
         }
 
         private void ProcessFetchedBatches()

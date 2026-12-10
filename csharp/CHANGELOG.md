@@ -27,7 +27,7 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 
 ### Fixed
 
-- Fix use-after-dispose when trimming Arrow record batches for row-count limits in CloudFetch and inline readers, preventing `NullReferenceException` when reading values from trimmed batches
+- Fix use-after-dispose when trimming Arrow record batches for row-count limits in `CloudFetchReader`, preventing `NullReferenceException` when reading values from trimmed batches (#831)
 - Fail CloudFetch downloads promptly when the connection is closed mid-stream, instead of
   retrying against the disposed HTTP client for the whole retry budget (#659)
 

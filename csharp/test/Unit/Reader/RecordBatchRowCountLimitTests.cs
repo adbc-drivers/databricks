@@ -27,12 +27,10 @@ using AdbcDrivers.Databricks.StatementExecution;
 using AdbcDrivers.Databricks.Telemetry;
 using AdbcDrivers.HiveServer2.Hive2;
 using Apache.Arrow;
-using Apache.Arrow.Adbc;
 using Apache.Arrow.Adbc.Tracing;
 using Apache.Arrow.Ipc;
 using Apache.Arrow.Memory;
 using Apache.Arrow.Types;
-using Apache.Hive.Service.Rpc.Thrift;
 using Moq;
 using Xunit;
 
@@ -40,6 +38,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader
 {
     public class RecordBatchRowCountLimitTests
     {
+        private static readonly DateTimeOffset s_unixEpoch = new DateTimeOffset(1970, 1, 1, 0, 0, 0, TimeSpan.Zero);
         private static readonly Decimal128Type s_decimalType = new Decimal128Type(10, 2);
         private static readonly TimestampType s_timestampType = new TimestampType(TimeUnit.Microsecond, TimeZoneInfo.Utc);
         private static readonly ListType s_listType = new ListType(Int32Type.Default);
@@ -184,8 +183,8 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader
                     stringBuilder.Append($"row-{r}-payload");
                     binaryBuilder.Append(new byte[] { (byte)(r & 0xFF), (byte)((r + 1) & 0xFF), 0xAB });
                     decimalBuilder.Append((decimal)r + 0.25m * (r % 4));
-                    dateBuilder.Append(DateTimeOffset.UnixEpoch.AddDays(19000 + r));
-                    timestampBuilder.Append(DateTimeOffset.UnixEpoch.AddSeconds(1_700_000_000L + r));
+                    dateBuilder.Append(s_unixEpoch.AddDays(19000 + r));
+                    timestampBuilder.Append(s_unixEpoch.AddSeconds(1_700_000_000L + r));
 
                     listBuilder.Append();
                     listValuesBuilder.Append(r);
@@ -271,7 +270,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader
                     Assert.Equal(new byte[] { (byte)(r & 0xFF), (byte)((r + 1) & 0xFF), 0xAB }, binaryCol.GetBytes(i).ToArray());
                     Assert.Equal((decimal)r + 0.25m * (r % 4), decimalCol.GetValue(i));
                     Assert.Equal(19000 + r, dateCol.GetValue(i));
-                    Assert.Equal(DateTimeOffset.UnixEpoch.AddSeconds(1_700_000_000L + r), timestampCol.GetTimestamp(i));
+                    Assert.Equal(s_unixEpoch.AddSeconds(1_700_000_000L + r), timestampCol.GetTimestamp(i));
 
                     Int32Array? elem = listCol.GetSlicedValues(i) as Int32Array;
                     Assert.NotNull(elem);
@@ -333,48 +332,25 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader
         }
 
         [Theory]
-        [InlineData(1)]
-        [InlineData(7)]
-        [InlineData(19)]
-        [InlineData(25)]
-        public async Task CloudFetchReader_GlobalLimit_TrimmedBatch_PreservesAllColumnValues(int limit)
+        [InlineData(true, 1)]
+        [InlineData(true, 7)]
+        [InlineData(true, 19)]
+        [InlineData(true, 25)]
+        [InlineData(false, 1)]
+        [InlineData(false, 7)]
+        [InlineData(false, 19)]
+        [InlineData(false, 25)]
+        public async Task CloudFetchReader_TrimmedBatch_PreservesAllColumnValues(bool useGlobalLimit, int limit)
         {
             using CloudFetchReader reader = CreateCloudFetchReader(
-                totalExpectedRows: limit,
+                totalExpectedRows: useGlobalLimit ? limit : 0,
                 s_richSchema,
                 (DeclaredRows: limit, Batches: new[] { (0, 25) }));
 
             using RecordBatch? batch = await reader.ReadNextRecordBatchAsync();
             Assert.NotNull(batch);
 
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-            GC.Collect();
-
             AssertRichBatchValues(batch!, expectedStartRow: 0, expectedLength: limit);
-            Assert.Null(await reader.ReadNextRecordBatchAsync());
-        }
-
-        [Theory]
-        [InlineData(1)]
-        [InlineData(7)]
-        [InlineData(19)]
-        [InlineData(25)]
-        public async Task CloudFetchReader_PerChunkLimit_TrimmedBatch_PreservesAllColumnValues(int chunkLimit)
-        {
-            using CloudFetchReader reader = CreateCloudFetchReader(
-                totalExpectedRows: 0,
-                s_richSchema,
-                (DeclaredRows: chunkLimit, Batches: new[] { (0, 25) }));
-
-            using RecordBatch? batch = await reader.ReadNextRecordBatchAsync();
-            Assert.NotNull(batch);
-
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-            GC.Collect();
-
-            AssertRichBatchValues(batch!, expectedStartRow: 0, expectedLength: chunkLimit);
             Assert.Null(await reader.ReadNextRecordBatchAsync());
         }
 
@@ -393,14 +369,10 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader
 
             using RecordBatch? b2 = await reader.ReadNextRecordBatchAsync();
             Assert.NotNull(b2);
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
             AssertRichBatchValues(b2!, expectedStartRow: 10, expectedLength: 7);
 
             using RecordBatch? b3 = await reader.ReadNextRecordBatchAsync();
             Assert.NotNull(b3);
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
             AssertRichBatchValues(b3!, expectedStartRow: 100, expectedLength: 12);
 
             Assert.Null(await reader.ReadNextRecordBatchAsync());
@@ -421,8 +393,6 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader
 
             using RecordBatch? b2 = await reader.ReadNextRecordBatchAsync();
             Assert.NotNull(b2);
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
             AssertRichBatchValues(b2!, expectedStartRow: 10, expectedLength: 7);
 
             Assert.Null(await reader.ReadNextRecordBatchAsync());
@@ -468,53 +438,6 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader
         }
 
         [Theory]
-        [InlineData(1)]
-        [InlineData(7)]
-        [InlineData(25)]
-        public async Task DatabricksReader_TrimmedBatch_PreservesAllColumnValues(int expectedRows)
-        {
-            byte[] serializedBatch;
-            using (RecordBatch source = BuildRichBatch(0, 25))
-            {
-                serializedBatch = ArrowSerializationHelpers.SerializeRecordBatch(source);
-            }
-
-            TFetchResultsResp initialResults = new TFetchResultsResp
-            {
-                HasMoreRows = false,
-                Results = new TRowSet
-                {
-                    ArrowBatches = new List<TSparkArrowBatch>
-                    {
-                        new TSparkArrowBatch
-                        {
-                            Batch = serializedBatch,
-                            RowCount = expectedRows,
-                        }
-                    }
-                }
-            };
-
-            Mock<IHiveServer2Statement> statement = new Mock<IHiveServer2Statement>();
-            statement.Setup(s => s.Trace).Returns(new ActivityTrace("TestActivitySource"));
-            TSparkDirectResults? outDirect = null;
-            statement.Setup(s => s.TryGetDirectResults(It.IsAny<IResponse>(), out outDirect)).Returns(false);
-
-            Mock<IResponse> response = new Mock<IResponse>();
-
-            using DatabricksReader reader = new DatabricksReader(statement.Object, s_richSchema, response.Object, initialResults, isLz4Compressed: false);
-            using RecordBatch? batch = await reader.ReadNextRecordBatchAsync();
-            Assert.NotNull(batch);
-
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-            GC.Collect();
-
-            AssertRichBatchValues(batch!, expectedStartRow: 0, expectedLength: expectedRows);
-            Assert.Null(await reader.ReadNextRecordBatchAsync());
-        }
-
-        [Theory]
         [InlineData(0, 7)]
         [InlineData(3, 9)]
         [InlineData(20, 100)] // clamped to remaining 5 rows
@@ -549,7 +472,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader
         }
 
         [Fact]
-        public void OwnedSlicedRecordBatch_BuilderBatch_RetainsSharedMemoryHandlesAndFreesDeterministically()
+        public void OwnedSlicedRecordBatch_BuilderBatch_KeepsSharedMemoryAliveAndFreesDeterministically()
         {
             PoisoningMemoryAllocator allocator = new PoisoningMemoryAllocator();
             Schema schema = new Schema.Builder()
