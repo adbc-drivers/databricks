@@ -16,6 +16,8 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using Apache.Arrow;
@@ -56,15 +58,23 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         // -----------------------------------------------------------------------
 
         [Theory]
-        [InlineData(0, "0-0")]          // zero
-        [InlineData(12, "1-0")]         // exactly 1 year
-        [InlineData(30, "2-6")]         // 2 years 6 months
-        [InlineData(1, "0-1")]          // 1 month only
-        [InlineData(25, "2-1")]         // 2 years 1 month
-        [InlineData(-30, "-2-6")]       // negative: matches JDBC and server
-        [InlineData(-22, "-1-10")]      // negative: 1 year 10 months
-        [InlineData(-10, "-0-10")]      // negative: 0 years 10 months
-        [InlineData(-1, "-0-1")]        // negative: 1 month
+        [InlineData(0, "0-0")]                  // zero
+        [InlineData(12, "1-0")]                 // exactly 1 year
+        [InlineData(30, "2-6")]                 // 2 years 6 months
+        [InlineData(1, "0-1")]                  // 1 month only
+        [InlineData(11, "0-11")]                // 11 months (2-digit month)
+        [InlineData(25, "2-1")]                 // 2 years 1 month
+        [InlineData(1199, "99-11")]             // 2-digit years boundary
+        [InlineData(1200, "100-0")]             // 3-digit years boundary
+        [InlineData(11999, "999-11")]           // 3-digit years max
+        [InlineData(12000, "1000-0")]           // 4-digit years slow path boundary
+        [InlineData(int.MaxValue, "178956970-7")]
+        [InlineData(int.MinValue, "-178956970-8")]
+        [InlineData(-30, "-2-6")]               // negative: matches JDBC and server
+        [InlineData(-22, "-1-10")]              // negative: 1 year 10 months
+        [InlineData(-10, "-0-10")]              // negative: 0 years 10 months
+        [InlineData(-1, "-0-1")]                // negative: 1 month
+        [InlineData(-12000, "-1000-0")]         // negative 4-digit years
         public void FormatYearMonth_ReturnsExpectedString(int totalMonths, string expected)
         {
             string actual = IntervalSerializingStream.FormatYearMonth(totalMonths);
@@ -319,8 +329,560 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         }
 
         // -----------------------------------------------------------------------
+        // All interval SQL qualifiers & case-insensitivity
+        // -----------------------------------------------------------------------
+
+        [Theory]
+        [InlineData("INTERVAL YEAR")]
+        [InlineData("INTERVAL MONTH")]
+        [InlineData("INTERVAL YEAR TO MONTH")]
+        [InlineData("interval year to month")]
+        public async Task ReadNextBatch_YearMonthQualifiers_AllDetectedAndConverted(string sqlName)
+        {
+            var ymBuilder = new YearMonthIntervalArray.Builder();
+            ymBuilder.Append(new YearMonthInterval(14));
+            YearMonthIntervalArray ymArray = ymBuilder.Build();
+
+            Schema manifestSchema = ManifestSchema("iv", sqlName, StringType.Default);
+            Schema nativeSchema = new Schema.Builder()
+                .Field(new Field("iv", new IntervalType(IntervalUnit.YearMonth), nullable: true))
+                .Build();
+            RecordBatch batch = new RecordBatch(nativeSchema, new IArrowArray[] { ymArray }, 1);
+
+            using IArrowArrayStream inner = new StubArrowArrayStream(manifestSchema, new[] { batch });
+            using IntervalSerializingStream stream = new IntervalSerializingStream(inner);
+
+            RecordBatch? result = await stream.ReadNextRecordBatchAsync(CancellationToken.None);
+            Assert.NotNull(result);
+            StringArray strings = Assert.IsType<StringArray>(result!.Column(0));
+            Assert.Equal("1-2", strings.GetString(0));
+        }
+
+        [Theory]
+        [InlineData("INTERVAL DAY")]
+        [InlineData("INTERVAL HOUR")]
+        [InlineData("INTERVAL MINUTE")]
+        [InlineData("INTERVAL SECOND")]
+        [InlineData("INTERVAL DAY TO HOUR")]
+        [InlineData("INTERVAL DAY TO MINUTE")]
+        [InlineData("INTERVAL DAY TO SECOND")]
+        [InlineData("INTERVAL HOUR TO MINUTE")]
+        [InlineData("INTERVAL HOUR TO SECOND")]
+        [InlineData("INTERVAL MINUTE TO SECOND")]
+        [InlineData("interval day to second")]
+        public async Task ReadNextBatch_DayTimeQualifiers_AllDetectedAndConverted(string sqlName)
+        {
+            var dBuilder = new DurationArray.Builder(DurationType.Microsecond);
+            dBuilder.Append(90_061_123_456L); // 1 day 1 h 1 m 1.123456 s
+            DurationArray dArray = dBuilder.Build();
+
+            Schema manifestSchema = ManifestSchema("iv", sqlName, StringType.Default);
+            Schema nativeSchema = new Schema.Builder()
+                .Field(new Field("iv", DurationType.Microsecond, nullable: true))
+                .Build();
+            RecordBatch batch = new RecordBatch(nativeSchema, new IArrowArray[] { dArray }, 1);
+
+            using IArrowArrayStream inner = new StubArrowArrayStream(manifestSchema, new[] { batch });
+            using IntervalSerializingStream stream = new IntervalSerializingStream(inner);
+
+            RecordBatch? result = await stream.ReadNextRecordBatchAsync(CancellationToken.None);
+            Assert.NotNull(result);
+            StringArray strings = Assert.IsType<StringArray>(result!.Column(0));
+            Assert.Equal("1 01:01:01.123456000", strings.GetString(0));
+        }
+
+        // -----------------------------------------------------------------------
+        // Extreme values, subsecond precision, all Duration units & long.MinValue
+        // -----------------------------------------------------------------------
+
+        [Theory]
+        [InlineData(TimeUnit.Second, 0L, "0 00:00:00.000000000")]
+        [InlineData(TimeUnit.Second, -1L, "-0 00:00:01.000000000")]
+        [InlineData(TimeUnit.Second, 86_399_999L, "999 23:59:59.000000000")]
+        [InlineData(TimeUnit.Second, 86_400_000L, "1000 00:00:00.000000000")]
+        [InlineData(TimeUnit.Second, long.MaxValue, "106751991167300 15:30:07.000000000")]
+        [InlineData(TimeUnit.Second, long.MinValue, "-106751991167300 15:30:07.000000000")]
+        [InlineData(TimeUnit.Millisecond, 1L, "0 00:00:00.001000000")]
+        [InlineData(TimeUnit.Millisecond, 50L, "0 00:00:00.050000000")]
+        [InlineData(TimeUnit.Millisecond, 999L, "0 00:00:00.999000000")]
+        [InlineData(TimeUnit.Millisecond, -123L, "-0 00:00:00.123000000")]
+        [InlineData(TimeUnit.Millisecond, long.MinValue, "-106751991167 07:12:55.807000000")]
+        [InlineData(TimeUnit.Microsecond, 1L, "0 00:00:00.000001000")]
+        [InlineData(TimeUnit.Microsecond, -1L, "-0 00:00:00.000001000")]
+        [InlineData(TimeUnit.Microsecond, 123_456L, "0 00:00:00.123456000")]
+        [InlineData(TimeUnit.Microsecond, 999_999L, "0 00:00:00.999999000")]
+        [InlineData(TimeUnit.Microsecond, long.MaxValue, "106751991 04:00:54.775807000")]
+        [InlineData(TimeUnit.Microsecond, long.MinValue, "-106751991 04:00:54.775807000")]
+        [InlineData(TimeUnit.Nanosecond, 1L, "0 00:00:00.000000001")]
+        [InlineData(TimeUnit.Nanosecond, -1L, "-0 00:00:00.000000001")]
+        [InlineData(TimeUnit.Nanosecond, 123_456_789L, "0 00:00:00.123456789")]
+        [InlineData(TimeUnit.Nanosecond, 999_999_999L, "0 00:00:00.999999999")]
+        [InlineData(TimeUnit.Nanosecond, long.MaxValue, "106751 23:47:16.854775807")]
+        [InlineData(TimeUnit.Nanosecond, long.MinValue, "-106751 23:47:16.854775807")]
+        public void FormatDuration_AllUnitsAndBoundaries_ReturnsExpectedString(TimeUnit unit, long rawValue, string expected)
+        {
+            Assert.Equal(expected, IntervalSerializingStream.FormatDuration(rawValue, unit));
+        }
+
+        [Fact]
+        public async Task ReadNextBatch_DurationAllUnits_WithAndWithoutNulls_MatchesFormatDuration()
+        {
+            DurationType[] types = new[]
+            {
+                DurationType.Second,
+                DurationType.Millisecond,
+                DurationType.Microsecond,
+                DurationType.Nanosecond
+            };
+            long[] sampleValues = new[]
+            {
+                0L, 1L, -1L, 59L, 3600L, 86_400L, 123_456_789L, -987_654_321L,
+                86_400_000_000L, 9_223_372_022_400_000_000L, -9_223_372_022_400_000_000L,
+                long.MaxValue, long.MinValue
+            };
+
+            foreach (DurationType dtype in types)
+            {
+                foreach (bool includeNulls in new[] { false, true })
+                {
+                    var builder = new DurationArray.Builder(dtype);
+                    var expected = new List<string?>();
+                    for (int i = 0; i < sampleValues.Length; i++)
+                    {
+                        if (includeNulls && i % 3 == 1)
+                        {
+                            builder.AppendNull();
+                            expected.Add(null);
+                        }
+                        else
+                        {
+                            builder.Append(sampleValues[i]);
+                            expected.Add(IntervalSerializingStream.FormatDuration(sampleValues[i], dtype.Unit));
+                        }
+                    }
+
+                    DurationArray arr = builder.Build();
+                    Schema manifestSchema = ManifestSchema("d", "INTERVAL DAY TO SECOND", StringType.Default);
+                    Schema nativeSchema = new Schema.Builder().Field(new Field("d", dtype, true)).Build();
+                    RecordBatch batch = new RecordBatch(nativeSchema, new IArrowArray[] { arr }, arr.Length);
+
+                    using IArrowArrayStream inner = new StubArrowArrayStream(manifestSchema, new[] { batch });
+                    using IntervalSerializingStream stream = new IntervalSerializingStream(inner);
+
+                    RecordBatch? result = await stream.ReadNextRecordBatchAsync(CancellationToken.None);
+                    Assert.NotNull(result);
+                    StringArray sa = Assert.IsType<StringArray>(result!.Column(0));
+                    Assert.Equal(expected.Count, sa.Length);
+                    if (!includeNulls)
+                    {
+                        Assert.Equal(0, sa.NullCount);
+                        Assert.True(sa.NullBitmapBuffer.IsEmpty);
+                    }
+                    for (int i = 0; i < expected.Count; i++)
+                    {
+                        if (expected[i] == null)
+                            Assert.True(sa.IsNull(i));
+                        else
+                            Assert.Equal(expected[i], sa.GetString(i));
+                    }
+                }
+            }
+        }
+
+        // -----------------------------------------------------------------------
+        // Sliced arrays (byte-aligned & unaligned offsets) + null bitmap trailing bits
+        // -----------------------------------------------------------------------
+
+        [Theory]
+        [InlineData(0, 7)]
+        [InlineData(1, 7)]
+        [InlineData(1, 8)]
+        [InlineData(3, 15)]
+        [InlineData(5, 3)]
+        [InlineData(7, 9)]
+        [InlineData(8, 16)]
+        [InlineData(13, 25)]
+        public async Task ReadNextBatch_SlicedYearMonthAndDuration_PreservesValuesAndNullBitmap(int sliceOffset, int sliceLength)
+        {
+            const int total = 64;
+            var ymBuilder = new YearMonthIntervalArray.Builder();
+            var durBuilder = new DurationArray.Builder(DurationType.Microsecond);
+            for (int i = 0; i < total; i++)
+            {
+                if (i % 4 == 1 || i % 7 == 0)
+                {
+                    ymBuilder.AppendNull();
+                    durBuilder.AppendNull();
+                }
+                else
+                {
+                    int ymVal = (i % 2 == 0 ? 1 : -1) * (i * 37 + 1);
+                    long durVal = (i % 2 == 0 ? 1L : -1L) * (i * 86_400_123_456L + 7);
+                    ymBuilder.Append(new YearMonthInterval(ymVal));
+                    durBuilder.Append(durVal);
+                }
+            }
+
+            YearMonthIntervalArray ymSlice = (YearMonthIntervalArray)ymBuilder.Build().Slice(sliceOffset, sliceLength);
+            DurationArray durSlice = (DurationArray)durBuilder.Build().Slice(sliceOffset, sliceLength);
+
+            Schema manifestSchema = new Schema.Builder()
+                .Field(new Field("ym", StringType.Default, true, new Dictionary<string, string> { ["Spark:DataType:SqlName"] = "INTERVAL YEAR TO MONTH" }))
+                .Field(new Field("dt", StringType.Default, true, new Dictionary<string, string> { ["Spark:DataType:SqlName"] = "INTERVAL DAY TO SECOND" }))
+                .Build();
+            Schema nativeSchema = new Schema.Builder()
+                .Field(new Field("ym", new IntervalType(IntervalUnit.YearMonth), true))
+                .Field(new Field("dt", DurationType.Microsecond, true))
+                .Build();
+            RecordBatch batch = new RecordBatch(nativeSchema, new IArrowArray[] { ymSlice, durSlice }, sliceLength);
+
+            using IArrowArrayStream inner = new StubArrowArrayStream(manifestSchema, new[] { batch });
+            using IntervalSerializingStream stream = new IntervalSerializingStream(inner);
+
+            RecordBatch? result = await stream.ReadNextRecordBatchAsync(CancellationToken.None);
+            Assert.NotNull(result);
+            StringArray ymOut = Assert.IsType<StringArray>(result!.Column(0));
+            StringArray durOut = Assert.IsType<StringArray>(result.Column(1));
+
+            Assert.Equal(sliceLength, ymOut.Length);
+            Assert.Equal(sliceLength, durOut.Length);
+            Assert.Equal(ymSlice.NullCount, ymOut.NullCount);
+            Assert.Equal(durSlice.NullCount, durOut.NullCount);
+
+            for (int i = 0; i < sliceLength; i++)
+            {
+                if (ymSlice.IsNull(i))
+                {
+                    Assert.True(ymOut.IsNull(i));
+                    Assert.True(durOut.IsNull(i));
+                }
+                else
+                {
+                    Assert.False(ymOut.IsNull(i));
+                    Assert.Equal(IntervalSerializingStream.FormatYearMonth(ymSlice.GetValue(i)!.Value.Months), ymOut.GetString(i));
+                    Assert.False(durOut.IsNull(i));
+                    Assert.Equal(IntervalSerializingStream.FormatDuration(durSlice.GetValue(i)!.Value, TimeUnit.Microsecond), durOut.GetString(i));
+                }
+            }
+
+            // Trailing unused bits in the last bitmap byte must be zero (matches StringArray.Builder).
+            int remBits = sliceLength & 7;
+            if (remBits != 0 && !ymOut.NullBitmapBuffer.IsEmpty)
+            {
+                byte lastByte = ymOut.NullBitmapBuffer.Span[BitUtility.ByteCount(sliceLength) - 1];
+                Assert.Equal(0, lastByte >> remBits);
+            }
+        }
+
+        // -----------------------------------------------------------------------
+        // Empty, all-null, unknown-null-count, and defensive fallback arrays
+        // -----------------------------------------------------------------------
+
+        [Fact]
+        public async Task ReadNextBatch_EmptyAllNullAndUnexpectedType_HandledCorrectly()
+        {
+            Schema manifestSchema = new Schema.Builder()
+                .Field(new Field("ym", StringType.Default, true, new Dictionary<string, string> { ["Spark:DataType:SqlName"] = "INTERVAL YEAR TO MONTH" }))
+                .Field(new Field("dt", StringType.Default, true, new Dictionary<string, string> { ["Spark:DataType:SqlName"] = "INTERVAL DAY TO SECOND" }))
+                .Field(new Field("fallback", StringType.Default, true, new Dictionary<string, string> { ["Spark:DataType:SqlName"] = "INTERVAL YEAR" }))
+                .Build();
+            Schema nativeSchema = new Schema.Builder()
+                .Field(new Field("ym", new IntervalType(IntervalUnit.YearMonth), true))
+                .Field(new Field("dt", DurationType.Microsecond, true))
+                .Field(new Field("fallback", Int32Type.Default, true))
+                .Build();
+
+            // Batch 1: empty (0 rows)
+            RecordBatch emptyBatch = new RecordBatch(
+                nativeSchema,
+                new IArrowArray[]
+                {
+                    new YearMonthIntervalArray.Builder().Build(),
+                    new DurationArray.Builder(DurationType.Microsecond).Build(),
+                    new Int32Array.Builder().Build()
+                },
+                0);
+
+            // Batch 2: all nulls + unexpected Int32Array fallback
+            var ymNull = new YearMonthIntervalArray.Builder();
+            var dtNull = new DurationArray.Builder(DurationType.Microsecond);
+            var intCol = new Int32Array.Builder();
+            for (int i = 0; i < 5; i++)
+            {
+                ymNull.AppendNull();
+                dtNull.AppendNull();
+                intCol.Append(i);
+            }
+            RecordBatch allNullBatch = new RecordBatch(
+                nativeSchema,
+                new IArrowArray[] { ymNull.Build(), dtNull.Build(), intCol.Build() },
+                5);
+
+            using IArrowArrayStream inner = new StubArrowArrayStream(manifestSchema, new[] { emptyBatch, allNullBatch });
+            using IntervalSerializingStream stream = new IntervalSerializingStream(inner);
+
+            RecordBatch? r1 = await stream.ReadNextRecordBatchAsync(CancellationToken.None);
+            Assert.NotNull(r1);
+            Assert.Equal(0, r1!.Length);
+            for (int c = 0; c < 3; c++)
+            {
+                StringArray sa = Assert.IsType<StringArray>(r1.Column(c));
+                Assert.Equal(0, sa.Length);
+                Assert.Equal(0, sa.NullCount);
+                Assert.True(sa.ValueBuffer.IsEmpty);
+                Assert.True(sa.NullBitmapBuffer.IsEmpty);
+            }
+
+            RecordBatch? r2 = await stream.ReadNextRecordBatchAsync(CancellationToken.None);
+            Assert.NotNull(r2);
+            Assert.Equal(5, r2!.Length);
+            for (int c = 0; c < 3; c++)
+            {
+                StringArray sa = Assert.IsType<StringArray>(r2.Column(c));
+                Assert.Equal(5, sa.Length);
+                Assert.Equal(5, sa.NullCount);
+                Assert.True(sa.ValueBuffer.IsEmpty);
+                for (int i = 0; i < 5; i++)
+                    Assert.True(sa.IsNull(i));
+            }
+        }
+
+        [Fact]
+        public async Task ReadNextBatch_UnknownNullCountWithAllValidBitmap_ProducesZeroNulls()
+        {
+            var valuesBuilder = new ArrowBuffer.Builder<int>(3);
+            valuesBuilder.Append(12);
+            valuesBuilder.Append(-1);
+            valuesBuilder.Append(0);
+            var bitmapBuilder = new ArrowBuffer.BitmapBuilder(3);
+            bitmapBuilder.Append(true);
+            bitmapBuilder.Append(true);
+            bitmapBuilder.Append(true);
+
+            ArrayData data = new ArrayData(
+                new IntervalType(IntervalUnit.YearMonth),
+                length: 3,
+                nullCount: -1,
+                offset: 0,
+                buffers: new[] { bitmapBuilder.Build(), valuesBuilder.Build() });
+            YearMonthIntervalArray ymArray = new YearMonthIntervalArray(data);
+
+            Schema manifestSchema = ManifestSchema("ym", "INTERVAL YEAR TO MONTH", StringType.Default);
+            Schema nativeSchema = new Schema.Builder()
+                .Field(new Field("ym", new IntervalType(IntervalUnit.YearMonth), true))
+                .Build();
+            RecordBatch batch = new RecordBatch(nativeSchema, new IArrowArray[] { ymArray }, 3);
+
+            using IArrowArrayStream inner = new StubArrowArrayStream(manifestSchema, new[] { batch });
+            using IntervalSerializingStream stream = new IntervalSerializingStream(inner);
+
+            RecordBatch? result = await stream.ReadNextRecordBatchAsync(CancellationToken.None);
+            Assert.NotNull(result);
+            StringArray sa = Assert.IsType<StringArray>(result!.Column(0));
+            Assert.Equal(0, sa.NullCount);
+            Assert.True(sa.NullBitmapBuffer.IsEmpty);
+            Assert.Equal("1-0", sa.GetString(0));
+            Assert.Equal("-0-1", sa.GetString(1));
+            Assert.Equal("0-0", sa.GetString(2));
+        }
+
+        // -----------------------------------------------------------------------
+        // Builder reuse independence, buffer growth, and Arrow IPC round-trip
+        // -----------------------------------------------------------------------
+
+        [Fact]
+        public async Task ReadNextBatch_MultipleBatchesAndBufferGrowth_OutputsAreIndependentAndIpcValid()
+        {
+            Schema manifestSchema = new Schema.Builder()
+                .Field(new Field("ym", StringType.Default, true, new Dictionary<string, string> { ["Spark:DataType:SqlName"] = "INTERVAL YEAR TO MONTH" }))
+                .Field(new Field("dt", StringType.Default, true, new Dictionary<string, string> { ["Spark:DataType:SqlName"] = "INTERVAL DAY TO SECOND" }))
+                .Build();
+            Schema nativeSchema = new Schema.Builder()
+                .Field(new Field("ym", new IntervalType(IntervalUnit.YearMonth), true))
+                .Field(new Field("dt", DurationType.Second, true))
+                .Build();
+
+            // Batch 1: 200 rows of maximum-width values (int.MinValue = 12B > 8B est; long.MinValue sec = 35B > 24B est)
+            // forces GrowDataBuffer on both columns.
+            var ym1 = new YearMonthIntervalArray.Builder();
+            var dt1 = new DurationArray.Builder(DurationType.Second);
+            for (int i = 0; i < 200; i++)
+            {
+                ym1.Append(new YearMonthInterval(int.MinValue));
+                dt1.Append(long.MinValue);
+            }
+            RecordBatch b1 = new RecordBatch(nativeSchema, new IArrowArray[] { ym1.Build(), dt1.Build() }, 200);
+
+            // Batch 2: 2 rows with distinct values + null (reuses cached builders; must not corrupt b1 output)
+            var ym2 = new YearMonthIntervalArray.Builder();
+            var dt2 = new DurationArray.Builder(DurationType.Second);
+            ym2.Append(new YearMonthInterval(30));
+            ym2.AppendNull();
+            dt2.Append(304_215L);
+            dt2.AppendNull();
+            RecordBatch b2 = new RecordBatch(nativeSchema, new IArrowArray[] { ym2.Build(), dt2.Build() }, 2);
+
+            // Batch 3: 600 rows of int.MinValue YM (600 * 8 = 4800 initial len < 6400+ retained capacity,
+            // 600 * 12 = 7200 > 6400 -> forces GrowDataBuffer on YearMonth when Capacity > Length).
+            var ym3 = new YearMonthIntervalArray.Builder();
+            var dt3 = new DurationArray.Builder(DurationType.Second);
+            for (int i = 0; i < 600; i++)
+            {
+                ym3.Append(new YearMonthInterval(int.MinValue));
+                dt3.Append(0L);
+            }
+            RecordBatch b3 = new RecordBatch(nativeSchema, new IArrowArray[] { ym3.Build(), dt3.Build() }, 600);
+
+            using IArrowArrayStream inner = new StubArrowArrayStream(manifestSchema, new[] { b1, b2, b3 });
+            using IntervalSerializingStream stream = new IntervalSerializingStream(inner);
+
+            RecordBatch? r1 = await stream.ReadNextRecordBatchAsync(CancellationToken.None);
+            RecordBatch? r2 = await stream.ReadNextRecordBatchAsync(CancellationToken.None);
+            RecordBatch? r3 = await stream.ReadNextRecordBatchAsync(CancellationToken.None);
+            Assert.Null(await stream.ReadNextRecordBatchAsync(CancellationToken.None));
+
+            Assert.NotNull(r1);
+            Assert.NotNull(r2);
+            Assert.NotNull(r3);
+
+            StringArray r3Ym = Assert.IsType<StringArray>(r3!.Column(0));
+            for (int i = 0; i < 600; i++)
+            {
+                Assert.Equal("-178956970-8", r3Ym.GetString(i));
+            }
+            r3.Dispose();
+
+            // Verify r1 was NOT overwritten by r2 reusing the internal builders.
+            StringArray r1Ym = Assert.IsType<StringArray>(r1!.Column(0));
+            StringArray r1Dt = Assert.IsType<StringArray>(r1.Column(1));
+            for (int i = 0; i < 200; i++)
+            {
+                Assert.Equal("-178956970-8", r1Ym.GetString(i));
+                Assert.Equal("-106751991167300 15:30:07.000000000", r1Dt.GetString(i));
+            }
+
+            StringArray r2Ym = Assert.IsType<StringArray>(r2!.Column(0));
+            StringArray r2Dt = Assert.IsType<StringArray>(r2.Column(1));
+            Assert.Equal("2-6", r2Ym.GetString(0));
+            Assert.True(r2Ym.IsNull(1));
+            Assert.Equal("3 12:30:15.000000000", r2Dt.GetString(0));
+            Assert.True(r2Dt.IsNull(1));
+
+            // Round-trip both batches through Arrow IPC stream to verify buffer alignment and integrity.
+            using MemoryStream ms = new MemoryStream();
+            using (ArrowStreamWriter writer = new ArrowStreamWriter(ms, stream.Schema, leaveOpen: true))
+            {
+                await writer.WriteRecordBatchAsync(r1);
+                await writer.WriteRecordBatchAsync(r2);
+                await writer.WriteEndAsync();
+            }
+            ms.Position = 0;
+            using ArrowStreamReader reader = new ArrowStreamReader(ms);
+            RecordBatch? ipc1 = await reader.ReadNextRecordBatchAsync();
+            RecordBatch? ipc2 = await reader.ReadNextRecordBatchAsync();
+            Assert.NotNull(ipc1);
+            Assert.NotNull(ipc2);
+            Assert.Equal("-178956970-8", ((StringArray)ipc1!.Column(0)).GetString(199));
+            Assert.Equal("3 12:30:15.000000000", ((StringArray)ipc2!.Column(1)).GetString(0));
+            Assert.True(((StringArray)ipc2.Column(1)).IsNull(1));
+
+            r1.Dispose();
+            r2.Dispose();
+        }
+
+        // -----------------------------------------------------------------------
+        // Non-interval passthrough, async slow path, and cancellation
+        // -----------------------------------------------------------------------
+
+        [Fact]
+        public async Task ReadNextBatch_NoIntervalColumns_ReturnsOriginalBatchSynchronously()
+        {
+            Schema schema = new Schema.Builder()
+                .Field(new Field("id", Int32Type.Default, false, new Dictionary<string, string> { ["Spark:DataType:SqlName"] = "INT" }))
+                .Build();
+            Int32Array ids = new Int32Array.Builder().Append(42).Build();
+            RecordBatch batch = new RecordBatch(schema, new IArrowArray[] { ids }, 1);
+
+            using IArrowArrayStream inner = new StubArrowArrayStream(schema, new[] { batch });
+            using IntervalSerializingStream stream = new IntervalSerializingStream(inner);
+
+            ValueTask<RecordBatch?> task = stream.ReadNextRecordBatchAsync(CancellationToken.None);
+            Assert.True(task.IsCompletedSuccessfully);
+            RecordBatch? result = await task;
+            Assert.Same(batch, result);
+        }
+
+        [Fact]
+        public async Task ReadNextBatch_AsyncInnerStreamAndCancellation_ConvertsAndPropagatesCancel()
+        {
+            Schema manifestSchema = ManifestSchema("ym", "INTERVAL YEAR TO MONTH", StringType.Default);
+            Schema nativeSchema = new Schema.Builder()
+                .Field(new Field("ym", new IntervalType(IntervalUnit.YearMonth), true))
+                .Build();
+            YearMonthIntervalArray ymArray = new YearMonthIntervalArray.Builder().Append(new YearMonthInterval(-15)).Build();
+            RecordBatch batch = new RecordBatch(nativeSchema, new IArrowArray[] { ymArray }, 1);
+
+            using AsyncYieldingStream inner = new AsyncYieldingStream(manifestSchema, new[] { batch });
+            using IntervalSerializingStream stream = new IntervalSerializingStream(inner);
+
+            RecordBatch? result = await stream.ReadNextRecordBatchAsync(CancellationToken.None);
+            Assert.NotNull(result);
+            Assert.Equal("-1-3", ((StringArray)result!.Column(0)).GetString(0));
+            Assert.Null(await stream.ReadNextRecordBatchAsync(CancellationToken.None));
+
+            using CancellationTokenSource cts = new CancellationTokenSource();
+            cts.Cancel();
+            await Assert.ThrowsAsync<OperationCanceledException>(
+                async () => await stream.ReadNextRecordBatchAsync(cts.Token));
+        }
+
+        [Fact]
+        public void Formatting_IsCultureIndependent()
+        {
+            CultureInfo original = CultureInfo.CurrentCulture;
+            string[] cultures = new[] { "", "ar-SA", "de-DE", "fr-FR", "sv-SE", "tr-TR" };
+            try
+            {
+                foreach (string name in cultures)
+                {
+                    CultureInfo.CurrentCulture = string.IsNullOrEmpty(name)
+                        ? CultureInfo.InvariantCulture
+                        : CultureInfo.GetCultureInfo(name);
+                    Assert.Equal("-178956970-8", IntervalSerializingStream.FormatYearMonth(int.MinValue));
+                    Assert.Equal("-3 12:30:15.000500000", IntervalSerializingStream.FormatDuration(-304_215_000_500L, TimeUnit.Microsecond));
+                }
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = original;
+            }
+        }
+
+        // -----------------------------------------------------------------------
         // Helper: trivial IArrowArrayStream backed by a fixed list of batches
         // -----------------------------------------------------------------------
+
+        private sealed class AsyncYieldingStream : IArrowArrayStream
+        {
+            private readonly Queue<RecordBatch> _batches;
+
+            public AsyncYieldingStream(Schema schema, IEnumerable<RecordBatch> batches)
+            {
+                Schema = schema;
+                _batches = new Queue<RecordBatch>(batches);
+            }
+
+            public Schema Schema { get; }
+
+            public async ValueTask<RecordBatch?> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default)
+            {
+                await Task.Yield();
+                cancellationToken.ThrowIfCancellationRequested();
+                return _batches.Count > 0 ? _batches.Dequeue() : null;
+            }
+
+            public void Dispose() { }
+        }
 
         private sealed class StubArrowArrayStream : IArrowArrayStream
         {
