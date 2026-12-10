@@ -53,14 +53,27 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         }
 
         [Fact]
-        public void SetCompleted_AfterDispose_DisposesTheStream()
+        public void SetCompleted_AfterDispose_DisposesTheStreamAndReleasesMemoryOnce()
         {
-            var result = NewDisposedResult();
-            var stream = new MemoryStream(new byte[] { 1, 2, 3 });
+            var memoryManager = new Mock<ICloudFetchMemoryBufferManager>();
+            var result = new DownloadResult(
+                chunkIndex: 0,
+                fileUrl: "https://example.com/chunk0.arrow",
+                startRowOffset: 0,
+                rowCount: 100,
+                byteCount: 1024,
+                expirationTime: DateTime.UtcNow.AddHours(1),
+                memoryManager: memoryManager.Object,
+                httpHeaders: null);
+            result.Dispose();
 
-            result.SetCompleted(stream, stream.Length);
+            var stream = new MemoryStream(new byte[] { 1, 2, 3 });
+            long length = stream.Length;
+            result.SetCompleted(stream, length);
+            result.SetCompleted(new MemoryStream(new byte[] { 4 }), 1);
 
             Assert.False(stream.CanRead);
+            memoryManager.Verify(m => m.ReleaseMemory(length), Times.Once);
         }
 
         [Fact]

@@ -324,7 +324,6 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                 var overallStopwatch = Stopwatch.StartNew();
 
                 var downloadTasks = new ConcurrentDictionary<Task, IDownloadResult>();
-                IDownloadResult? unenqueuedResult = null;
 
                 try
                 {
@@ -527,8 +526,14 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                             }
                             catch
                             {
-                                // Download was started but never entered _resultQueue; track it for cleanup in finally.
-                                unenqueuedResult = downloadResult;
+                                // Download was started but never entered _resultQueue, so Dispose() won't drain it.
+                                // Clean it up asynchronously once its download settles without blocking StopAsync/Dispose.
+                                _ = downloadTask.ContinueWith(
+                                    static (_, state) => ((IDownloadResult)state!).Dispose(),
+                                    downloadResult,
+                                    CancellationToken.None,
+                                    TaskContinuationOptions.ExecuteSynchronously,
+                                    TaskScheduler.Default);
                                 throw;
                             }
 
@@ -584,26 +589,6 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                         _isCompleted = true;
                         _resultQueue.Writer.TryComplete();
                     }
-
-                    // On cancellation (StopAsync/Dispose), wait for in-flight download tasks to
-                    // finish before returning so they cannot leak memory permits or race disposal
-                    // of the straggler detector and buffered results.
-                    if ((cancellationToken.IsCancellationRequested || unenqueuedResult != null) && downloadTasks.Count > 0)
-                    {
-                        try
-                        {
-                            await Task.WhenAll(downloadTasks.Keys).ConfigureAwait(false);
-                        }
-                        catch (Exception ex)
-                        {
-                            if (!cancellationToken.IsCancellationRequested)
-                            {
-                                activity?.AddException(ex, [new("error.context", "cloudfetch.wait_for_downloads_cleanup")]);
-                            }
-                        }
-                    }
-
-                    unenqueuedResult?.Dispose();
                 }
             });
         }

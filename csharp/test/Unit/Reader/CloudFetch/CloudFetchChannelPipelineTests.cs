@@ -26,6 +26,7 @@ using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 using AdbcDrivers.Databricks.Reader.CloudFetch;
+using AdbcDrivers.Databricks.Reader.CloudFetch.StragglerDownload;
 using AdbcDrivers.Databricks.StatementExecution;
 using AdbcDrivers.HiveServer2.Hive2;
 using Apache.Arrow.Adbc;
@@ -172,7 +173,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
         }
 
         [Fact]
-        public async Task Pipeline_EarlyCloseWithFullBoundedQueues_StopsPromptlyWithoutErrorsOrLeaks()
+        public async Task Pipeline_EarlyCloseWithFullBoundedQueues_StopsPromptlyWithoutDownloaderOrFetcherErrors()
         {
             const int chunkCount = 20;
             const int queueCapacity = 2;
@@ -182,22 +183,64 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
             var memoryManager = new CloudFetchMemoryBufferManager(16);
 
             var (manifest, initialLinks, mockClient) = CreateMockSeaChunks("stmt-early-close", chunkCount);
-            using var httpClient = new HttpClient(CreateMockHttpHandler(delayMs: 10).Object);
-            using var activityTrace = new ActivityTrace("TestActivitySource");
+
+            // Hold chunks >= 1 genuinely in flight at Dispose() so we exercise real in-flight cancellation.
+            var inFlightStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var mockHandler = new Mock<HttpMessageHandler>();
+            mockHandler.Protected()
+                .Setup<Task<HttpResponseMessage>>(
+                    "SendAsync",
+                    ItExpr.IsAny<HttpRequestMessage>(),
+                    ItExpr.IsAny<CancellationToken>())
+                .Returns<HttpRequestMessage, CancellationToken>(async (req, token) =>
+                {
+                    string path = req.RequestUri?.AbsolutePath ?? "/chunk/0";
+                    if (path.EndsWith("/0", StringComparison.Ordinal))
+                    {
+                        return new HttpResponseMessage(HttpStatusCode.OK)
+                        {
+                            Content = new ByteArrayContent(Encoding.UTF8.GetBytes("payload-chunk-0"))
+                        };
+                    }
+
+                    inFlightStarted.TrySetResult(true);
+                    await Task.Delay(Timeout.Infinite, token);
+                    return new HttpResponseMessage(HttpStatusCode.OK);
+                });
+
+            using var httpClient = new HttpClient(mockHandler.Object);
+            using var activityTrace = new ActivityTrace("EarlyCloseTestSource");
             var statement = CreateMockStatement(activityTrace);
 
-            var errorEvents = new ConcurrentBag<string>();
+            // Assert only on events controlled by this pipeline (not unchanged DownloadFileAsync spans).
+            var controlledErrorEvents = new ConcurrentBag<string>();
             using var listener = new ActivityListener
             {
-                ShouldListenTo = s => s.Name == "TestActivitySource",
+                ShouldListenTo = s => s.Name == "EarlyCloseTestSource",
                 Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
                 ActivityStopped = activity =>
                 {
                     foreach (ActivityEvent evt in activity.Events)
                     {
-                        if (evt.Name.Contains("error") || evt.Name == "exception")
+                        if (evt.Name == "cloudfetch.fetcher_unhandled_error" ||
+                            evt.Name == "cloudfetch.downloader_stop_error" ||
+                            evt.Name == "cloudfetch.fetcher_stop_error")
                         {
-                            errorEvents.Add(evt.Name);
+                            controlledErrorEvents.Add(evt.Name);
+                        }
+                        else if (evt.Name == "exception")
+                        {
+                            foreach (KeyValuePair<string, object?> tag in evt.Tags)
+                            {
+                                if (tag.Key == "error.context" &&
+                                    tag.Value is string ctx &&
+                                    (ctx == "cloudfetch.download_failed" ||
+                                     ctx == "cloudfetch.error_state_set" ||
+                                     ctx == "cloudfetch.download_loop"))
+                                {
+                                    controlledErrorEvents.Add(ctx);
+                                }
+                            }
                         }
                     }
                 }
@@ -232,24 +275,374 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
 
             await manager.StartAsync();
 
-            // Read only 1 chunk while producer/downloader fill the capacity-2 channels
+            // Read chunk 0 and wait until a subsequent download is genuinely in flight.
             IDownloadResult? first = await WithTimeout(manager.GetNextDownloadedFileAsync(CancellationToken.None));
             Assert.NotNull(first);
             await WithTimeout(first!.DownloadCompletedTask);
             first.Dispose();
-
-            // Give producer time to saturate bounded queues before disposing
-            await Task.Delay(50);
+            await WithTimeout(inFlightStarted.Task);
 
             var sw = Stopwatch.StartNew();
             await WithTimeout(Task.Run(() => manager.Dispose()));
             sw.Stop();
 
-            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"Dispose took too long: {sw.Elapsed}");
+            Assert.True(sw.Elapsed < TimeSpan.FromMilliseconds(500), $"Dispose took too long: {sw.Elapsed}");
+            await WaitUntilAsync(() => memoryManager.UsedMemory == 0, TimeSpan.FromSeconds(5));
             Assert.False(fetcher.HasError, $"Fetcher should treat early close as cancellation, not error: {fetcher.Error}");
             Assert.False(downloader.HasError, $"Downloader should treat early close as cancellation, not error: {downloader.Error}");
-            Assert.Empty(errorEvents);
+            Assert.Empty(controlledErrorEvents);
             Assert.Equal(0, memoryManager.UsedMemory);
+        }
+
+        [Fact]
+        public async Task Pipeline_DisposeWithTokenIgnoringStalledBodyStream_ReturnsPromptlyAndReleasesMemoryOnCompletion()
+        {
+            // Models net472 ConnectStream where ReadAsync ignores CancellationToken until socket timeout.
+            var downloadQueue = CreateBoundedChannel(4);
+            var resultQueue = CreateBoundedChannel(4);
+            var memoryManager = new CloudFetchMemoryBufferManager(16);
+
+            var stalledReadEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseStalledBody = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            var mockHandler = new Mock<HttpMessageHandler>();
+            mockHandler.Protected()
+                .Setup<Task<HttpResponseMessage>>(
+                    "SendAsync",
+                    ItExpr.IsAny<HttpRequestMessage>(),
+                    ItExpr.IsAny<CancellationToken>())
+                .Returns<HttpRequestMessage, CancellationToken>((req, _) =>
+                {
+                    string path = req.RequestUri?.AbsolutePath ?? "/chunk/0";
+                    if (path.EndsWith("/0", StringComparison.Ordinal))
+                    {
+                        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                        {
+                            Content = new ByteArrayContent(Encoding.UTF8.GetBytes("payload-chunk-0"))
+                        });
+                    }
+
+                    byte[] payload = Encoding.UTF8.GetBytes("payload-chunk-stalled");
+                    var stalledStream = new TokenIgnoringStalledStream(payload, stalledReadEntered, releaseStalledBody.Task);
+                    var content = new StreamContent(stalledStream);
+                    content.Headers.ContentLength = payload.Length;
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
+                });
+
+            var (manifest, initialLinks, mockClient) = CreateMockSeaChunks("stmt-stall", chunkCount: 4);
+            using var httpClient = new HttpClient(mockHandler.Object);
+            using var activityTrace = new ActivityTrace("StallTestSource");
+            var statement = CreateMockStatement(activityTrace);
+
+            var fetcher = new StatementExecutionResultFetcher(
+                mockClient.Object,
+                "stmt-stall",
+                manifest,
+                initialLinks,
+                memoryManager,
+                downloadQueue);
+
+            var downloader = new CloudFetchDownloader(
+                statement.Object,
+                downloadQueue,
+                resultQueue,
+                memoryManager,
+                httpClient,
+                fetcher,
+                maxParallelDownloads: 2,
+                isLz4Compressed: false);
+
+            var manager = new CloudFetchDownloadManager(
+                fetcher,
+                downloader,
+                memoryManager,
+                downloadQueue,
+                resultQueue,
+                new CloudFetchConfiguration());
+
+            await manager.StartAsync();
+
+            IDownloadResult? first = await WithTimeout(manager.GetNextDownloadedFileAsync(CancellationToken.None));
+            Assert.NotNull(first);
+            await WithTimeout(first!.DownloadCompletedTask);
+            first.Dispose();
+
+            // Wait until chunk 1's body stream is stalled inside ReadAsync ignoring cancellation.
+            await WithTimeout(stalledReadEntered.Task);
+
+            var sw = Stopwatch.StartNew();
+            manager.Dispose();
+            sw.Stop();
+
+            Assert.True(sw.Elapsed < TimeSpan.FromMilliseconds(500), $"Dispose blocked on stalled body stream: {sw.Elapsed}");
+            Assert.False(releaseStalledBody.Task.IsCompleted);
+
+            // Release the stalled stream and verify late completion disposes its stream and releases memory.
+            releaseStalledBody.SetResult(true);
+            await WaitUntilAsync(() => memoryManager.UsedMemory == 0, TimeSpan.FromSeconds(5));
+            Assert.Equal(0, memoryManager.UsedMemory);
+        }
+
+        [Fact]
+        public async Task Downloader_CancelWhileResultQueueFull_DisposesUnenqueuedResultWhenDownloadSettles()
+        {
+            // Capacity-1 resultQueue with maxParallelDownloads=2: chunk 0 fills resultQueue,
+            // chunk 1 starts downloading and suspends on resultQueue.Writer.WriteAsync.
+            // Disposing must return promptly and still dispose chunk 1 once its download settles.
+            var downloadQueue = CreateBoundedChannel(4);
+            var resultQueue = CreateBoundedChannel(1);
+            var memoryManager = new CloudFetchMemoryBufferManager(16);
+
+            var chunk1Entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseChunk1 = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            var mockHandler = new Mock<HttpMessageHandler>();
+            mockHandler.Protected()
+                .Setup<Task<HttpResponseMessage>>(
+                    "SendAsync",
+                    ItExpr.IsAny<HttpRequestMessage>(),
+                    ItExpr.IsAny<CancellationToken>())
+                .Returns<HttpRequestMessage, CancellationToken>(async (req, _) =>
+                {
+                    string path = req.RequestUri?.AbsolutePath ?? "/chunk/0";
+                    if (path.EndsWith("/1", StringComparison.Ordinal))
+                    {
+                        chunk1Entered.TrySetResult(true);
+                        await releaseChunk1.Task;
+                    }
+
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new ByteArrayContent(Encoding.UTF8.GetBytes("payload"))
+                    };
+                });
+
+            using var httpClient = new HttpClient(mockHandler.Object);
+            using var activityTrace = new ActivityTrace("UnenqueuedTestSource");
+            var statement = CreateMockStatement(activityTrace);
+
+            var mockFetcher = new Mock<ICloudFetchResultFetcher>();
+            mockFetcher.Setup(f => f.StartAsync(It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+            mockFetcher.Setup(f => f.StopAsync()).Returns(Task.CompletedTask);
+
+            var downloader = new CloudFetchDownloader(
+                statement.Object,
+                downloadQueue,
+                resultQueue,
+                memoryManager,
+                httpClient,
+                mockFetcher.Object,
+                maxParallelDownloads: 2,
+                isLz4Compressed: false);
+
+            var manager = new CloudFetchDownloadManager(
+                mockFetcher.Object,
+                downloader,
+                memoryManager,
+                downloadQueue,
+                resultQueue,
+                new CloudFetchConfiguration());
+
+            await manager.StartAsync();
+
+            var chunk0 = new DownloadResult(0, "http://mock.local/chunk/0", 0, 10, 64, DateTime.UtcNow.AddHours(1), memoryManager);
+            var chunk1 = new DownloadResult(1, "http://mock.local/chunk/1", 10, 10, 64, DateTime.UtcNow.AddHours(1), memoryManager);
+            await downloadQueue.Writer.WriteAsync(chunk0);
+            await downloadQueue.Writer.WriteAsync(chunk1);
+
+            // Wait until chunk 0 is in resultQueue (full) and chunk 1 has started downloading (suspended on WriteAsync).
+            await WithTimeout(chunk1Entered.Task);
+            await WaitUntilAsync(() => resultQueue.Reader.Count == 1, TimeSpan.FromSeconds(5));
+            await Task.Delay(30);
+
+            var sw = Stopwatch.StartNew();
+            manager.Dispose();
+            sw.Stop();
+
+            Assert.True(sw.Elapsed < TimeSpan.FromMilliseconds(500), $"Dispose blocked: {sw.Elapsed}");
+
+            // Let chunk 1 finish; the unenqueued continuation must dispose chunk 1 and release its memory.
+            releaseChunk1.SetResult(true);
+            await WaitUntilAsync(() => memoryManager.UsedMemory == 0, TimeSpan.FromSeconds(5));
+            Assert.Equal(0, memoryManager.UsedMemory);
+            Assert.Throws<ObjectDisposedException>(() => _ = chunk1.DataStream);
+        }
+
+        [Fact]
+        public async Task Downloader_LateFaultAfterStopAsync_DoesNotSetErrorOrEmitDownloadFailed()
+        {
+            var downloadQueue = CreateBoundedChannel(4);
+            var resultQueue = CreateBoundedChannel(4);
+            var memoryManager = new CloudFetchMemoryBufferManager(16);
+
+            var handlerEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseWithFault = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            var mockHandler = new Mock<HttpMessageHandler>();
+            mockHandler.Protected()
+                .Setup<Task<HttpResponseMessage>>(
+                    "SendAsync",
+                    ItExpr.IsAny<HttpRequestMessage>(),
+                    ItExpr.IsAny<CancellationToken>())
+                .Returns<HttpRequestMessage, CancellationToken>(async (_, _) =>
+                {
+                    handlerEntered.TrySetResult(true);
+                    await releaseWithFault.Task;
+                    throw new IOException("late socket error after shutdown");
+                });
+
+            using var httpClient = new HttpClient(mockHandler.Object);
+            using var activityTrace = new ActivityTrace("LateFaultTestSource");
+            var statement = CreateMockStatement(activityTrace);
+
+            var downloadActivityStopped = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var downloadFailedEvents = new ConcurrentBag<string>();
+            using var listener = new ActivityListener
+            {
+                ShouldListenTo = s => s.Name == "LateFaultTestSource",
+                Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+                ActivityStopped = activity =>
+                {
+                    foreach (ActivityEvent evt in activity.Events)
+                    {
+                        if (evt.Name == "exception")
+                        {
+                            foreach (KeyValuePair<string, object?> tag in evt.Tags)
+                            {
+                                if (tag.Key == "error.context" &&
+                                    tag.Value is string ctx &&
+                                    (ctx == "cloudfetch.download_failed" || ctx == "cloudfetch.error_state_set"))
+                                {
+                                    downloadFailedEvents.Add(ctx);
+                                }
+                            }
+                        }
+                    }
+
+                    if (activity.OperationName == "DownloadFile")
+                    {
+                        downloadActivityStopped.TrySetResult(true);
+                    }
+                }
+            };
+            ActivitySource.AddActivityListener(listener);
+
+            var mockResult = new Mock<IDownloadResult>();
+            mockResult.Setup(r => r.ChunkIndex).Returns(0);
+            mockResult.Setup(r => r.FileUrl).Returns("http://mock.local/chunk/0");
+            mockResult.Setup(r => r.StartRowOffset).Returns(0);
+            mockResult.Setup(r => r.Size).Returns(64);
+            mockResult.Setup(r => r.ExpirationTime).Returns(DateTime.UtcNow.AddHours(1));
+            mockResult.Setup(r => r.IsExpiredOrExpiringSoon(It.IsAny<int>())).Returns(false);
+
+            var downloader = new CloudFetchDownloader(
+                statement.Object,
+                downloadQueue,
+                resultQueue,
+                memoryManager,
+                httpClient,
+                new Mock<ICloudFetchResultFetcher>().Object,
+                maxParallelDownloads: 1,
+                isLz4Compressed: false,
+                maxRetries: 1,
+                retryTimeoutSeconds: 5,
+                retryDelayMs: 1);
+
+            await downloader.StartAsync(CancellationToken.None);
+            await downloadQueue.Writer.WriteAsync(mockResult.Object);
+            await WithTimeout(handlerEntered.Task);
+
+            // StopAsync cancels the downloader token and returns immediately while SendAsync is still gated.
+            await WithTimeout(downloader.StopAsync());
+
+            // Now let the abandoned download fault after shutdown cancellation.
+            releaseWithFault.SetResult(true);
+            await WithTimeout(downloadActivityStopped.Task);
+            // Allow the ContinueWith callback on DownloadFileAsync to finish running.
+            await Task.Delay(50);
+
+            Assert.False(downloader.HasError);
+            Assert.Null(downloader.Error);
+            mockResult.Verify(r => r.SetFailed(It.IsAny<Exception>()), Times.Never);
+            Assert.Empty(downloadFailedEvents);
+        }
+
+        [Fact]
+        public async Task ThriftFetcher_CancelledWhileProcessInitialResultsWaitingOnFullChannel_DoesNotSetError()
+        {
+            // Capacity-1 downloadQueue with 4 initial direct-result links: link 0 fills the channel,
+            // link 1 suspends ProcessInitialResultsAsync on WriteAsync; StopAsync cancels cleanly.
+            var downloadQueue = CreateBoundedChannel(1);
+            var memoryManager = new CloudFetchMemoryBufferManager(16);
+
+            var initialLinks = new List<TSparkArrowResultLink>();
+            for (int i = 0; i < 4; i++)
+            {
+                initialLinks.Add(new TSparkArrowResultLink
+                {
+                    FileLink = $"http://mock.local/chunk/{i}",
+                    StartRowOffset = i * 100L,
+                    RowCount = 100,
+                    BytesNum = 64,
+                    ExpiryTime = DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeMilliseconds()
+                });
+            }
+
+            var initialResults = new TFetchResultsResp
+            {
+                Status = new TStatus { StatusCode = TStatusCode.SUCCESS_STATUS },
+                Results = new TRowSet { ResultLinks = initialLinks },
+                HasMoreRows = false
+            };
+
+            using var activityTrace = new ActivityTrace("ThriftInitialCancelSource");
+            var mockStatement = CreateMockStatement(activityTrace);
+            var mockResponse = new Mock<IResponse>();
+
+            var fetcher = new ThriftResultFetcher(
+                mockStatement.Object,
+                mockResponse.Object,
+                initialResults,
+                batchSize: 100,
+                memoryManager,
+                downloadQueue);
+
+            await fetcher.StartAsync(CancellationToken.None);
+
+            // Wait until link 0 has filled the capacity-1 channel and ProcessInitialResultsAsync is suspended on link 1.
+            await WaitUntilAsync(() => downloadQueue.Reader.Count == 1, TimeSpan.FromSeconds(5));
+            await Task.Delay(30);
+            Assert.False(fetcher.IsCompleted);
+
+            await WithTimeout(fetcher.StopAsync());
+
+            Assert.True(fetcher.IsCompleted);
+            Assert.False(fetcher.HasError, $"Cancellation during ProcessInitialResultsAsync should not set error: {fetcher.Error}");
+            Assert.Null(fetcher.Error);
+        }
+
+        [Fact]
+        public async Task SequentialDownloadPermit_DisposeAfterDetectorDisposed_DoesNotThrow()
+        {
+            var config = new CloudFetchStragglerMitigationConfig(
+                enabled: true,
+                multiplier: 1.5,
+                quantile: 0.6,
+                padding: TimeSpan.FromSeconds(1),
+                maxStragglersBeforeFallback: 0,
+                synchronousFallbackEnabled: true);
+
+            using var activityTrace = new ActivityTrace("PermitDisposeSource");
+            var statement = CreateMockStatement(activityTrace);
+            var detector = new StragglerDownloadDetector(config, statement.Object);
+
+            SequentialDownloadPermit permit = await detector.AcquireSequentialPermitIfNeeded(CancellationToken.None, activity: null);
+            Assert.NotSame(SequentialDownloadPermit.NoOp, permit);
+
+            detector.Dispose();
+
+            // Must not throw ObjectDisposedException when an in-flight download finishes after detector disposal.
+            permit.Dispose();
         }
 
         [Fact]
@@ -589,6 +982,20 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
 
                 await WithTimeout(Task.WhenAll(tasks));
 
+                await WaitUntilAsync(
+                    () =>
+                    {
+                        for (int r = 0; r < readerCount; r++)
+                        {
+                            if (memoryManagers[r].UsedMemory != 0)
+                            {
+                                return false;
+                            }
+                        }
+                        return true;
+                    },
+                    TimeSpan.FromSeconds(5));
+
                 for (int r = 0; r < readerCount; r++)
                 {
                     Assert.Equal(0, memoryManagers[r].UsedMemory);
@@ -735,6 +1142,61 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
                 throw new TimeoutException($"Operation timed out after {TestTimeout.TotalSeconds}s.");
             }
             return await task;
+        }
+        private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
+        {
+            var sw = Stopwatch.StartNew();
+            while (!condition() && sw.Elapsed < timeout)
+            {
+                await Task.Delay(10);
+            }
+        }
+
+        private sealed class TokenIgnoringStalledStream : Stream
+        {
+            private readonly byte[] _data;
+            private readonly TaskCompletionSource<bool> _readEntered;
+            private readonly Task _releaseGate;
+            private int _position;
+
+            public TokenIgnoringStalledStream(byte[] data, TaskCompletionSource<bool> readEntered, Task releaseGate)
+            {
+                _data = data;
+                _readEntered = readEntered;
+                _releaseGate = releaseGate;
+            }
+
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => false;
+            public override long Length => _data.Length;
+            public override long Position
+            {
+                get => _position;
+                set => throw new NotSupportedException();
+            }
+
+            public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            {
+                // Intentionally ignore cancellationToken to model net472 ConnectStream.
+                _readEntered.TrySetResult(true);
+                await _releaseGate.ConfigureAwait(false);
+                int toCopy = Math.Min(count, _data.Length - _position);
+                if (toCopy <= 0)
+                {
+                    return 0;
+                }
+
+                Buffer.BlockCopy(_data, _position, buffer, offset, toCopy);
+                _position += toCopy;
+                return toCopy;
+            }
+
+            public override void Flush() { }
+            public override int Read(byte[] buffer, int offset, int count) => ReadAsync(buffer, offset, count, CancellationToken.None).GetAwaiter().GetResult();
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         }
     }
 }

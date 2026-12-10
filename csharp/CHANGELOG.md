@@ -33,6 +33,8 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 
 - Fail CloudFetch downloads promptly when the connection is closed mid-stream, instead of
   retrying against the disposed HTTP client for the whole retry budget (#659)
+- Surface CloudFetch download errors that close the result queue while the reader is waiting,
+  instead of ending the result set early; stop reporting downloads cancelled by close as failures.
 
 ### Performance
 

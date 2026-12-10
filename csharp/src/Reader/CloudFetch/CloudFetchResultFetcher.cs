@@ -257,11 +257,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                         new("error_type", ex.GetType().Name)
                     ]);
                 }
-                finally
-                {
-                    _downloadQueue.Writer.TryComplete();
-                    _isCompleted = true;
-                }
+                _isCompleted = true;
             }
         }
     }
