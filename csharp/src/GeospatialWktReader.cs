@@ -15,7 +15,6 @@
 */
 
 using System;
-using System.Buffers;
 using System.Buffers.Text;
 using System.Globalization;
 using System.Runtime.CompilerServices;
@@ -32,48 +31,6 @@ namespace AdbcDrivers.Databricks
     internal static class GeospatialWktReader
     {
         private const int MaxDepth = 128;
-
-        internal static byte[] Read(string wkt)
-        {
-            if (wkt == null)
-                throw new ArgumentNullException(nameof(wkt));
-
-            int maxBytes = Encoding.UTF8.GetMaxByteCount(wkt.Length);
-            byte[]? rented = null;
-#if NET8_0_OR_GREATER
-            Span<byte> utf8Buffer = maxBytes <= 512
-                ? stackalloc byte[maxBytes]
-                : (rented = ArrayPool<byte>.Shared.Rent(maxBytes));
-
-            GeospatialWkb.PooledByteWriter output = new GeospatialWkb.PooledByteWriter(64);
-            try
-            {
-                int byteCount = Encoding.UTF8.GetBytes(wkt.AsSpan(), utf8Buffer);
-                Read(utf8Buffer.Slice(0, byteCount), ref output, embedEwkb: false, srid: 0);
-                return output.ToArray();
-            }
-            finally
-            {
-                output.Dispose();
-                if (rented != null)
-                    ArrayPool<byte>.Shared.Return(rented);
-            }
-#else
-            rented = ArrayPool<byte>.Shared.Rent(maxBytes);
-            GeospatialWkb.PooledByteWriter output = new GeospatialWkb.PooledByteWriter(64);
-            try
-            {
-                int byteCount = Encoding.UTF8.GetBytes(wkt, 0, wkt.Length, rented, 0);
-                Read(new ReadOnlySpan<byte>(rented, 0, byteCount), ref output, embedEwkb: false, srid: 0);
-                return output.ToArray();
-            }
-            finally
-            {
-                output.Dispose();
-                ArrayPool<byte>.Shared.Return(rented);
-            }
-#endif
-        }
 
         internal static void Read(
             ReadOnlySpan<byte> utf8Wkt,
@@ -316,8 +273,12 @@ namespace AdbcDrivers.Databricks
 
                 if (!startsNumeric)
                 {
-                    if (EqualsAsciiIgnoreCase(token, "NaN"u8))
+                    if (EqualsAsciiIgnoreCase(token, "NaN"u8)
+                        || EqualsAsciiIgnoreCase(token, "+NaN"u8)
+                        || EqualsAsciiIgnoreCase(token, "-NaN"u8))
+                    {
                         return double.NaN;
+                    }
                     if (EqualsAsciiIgnoreCase(token, "Inf"u8)
                         || EqualsAsciiIgnoreCase(token, "+Inf"u8)
                         || EqualsAsciiIgnoreCase(token, "Infinity"u8)
@@ -441,7 +402,8 @@ namespace AdbcDrivers.Databricks
 
             internal FormatException Error(string message)
             {
-                return new FormatException($"Invalid WKT at character {_offset}: {message}");
+                int charOffset = GetCharCount(_input.Slice(0, _offset));
+                return new FormatException($"Invalid WKT at character {charOffset}: {message}");
             }
 
             private static uint MatchGeometryType(ReadOnlySpan<byte> word)
@@ -495,7 +457,7 @@ namespace AdbcDrivers.Databricks
         {
             byteLength = 0;
             byte b0 = utf8[index];
-            if ((b0 & 0xE0) == 0xC0 && index + 1 < utf8.Length)
+            if (b0 >= 0xC2 && b0 <= 0xDF && index + 1 < utf8.Length)
             {
                 byte b1 = utf8[index + 1];
                 if ((b1 & 0xC0) == 0x80)
@@ -508,11 +470,14 @@ namespace AdbcDrivers.Databricks
                     }
                 }
             }
-            else if ((b0 & 0xF0) == 0xE0 && index + 2 < utf8.Length)
+            else if (b0 >= 0xE0 && b0 <= 0xEF && index + 2 < utf8.Length)
             {
                 byte b1 = utf8[index + 1];
                 byte b2 = utf8[index + 2];
-                if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80)
+                if ((b1 & 0xC0) == 0x80
+                    && (b2 & 0xC0) == 0x80
+                    && !(b0 == 0xE0 && b1 < 0xA0)
+                    && !(b0 == 0xED && b1 >= 0xA0))
                 {
                     char ch = (char)(((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F));
                     if (char.IsWhiteSpace(ch))
@@ -523,6 +488,15 @@ namespace AdbcDrivers.Databricks
                 }
             }
             return false;
+        }
+
+        private static int GetCharCount(ReadOnlySpan<byte> utf8Prefix)
+        {
+#if NET8_0_OR_GREATER
+            return Encoding.UTF8.GetCharCount(utf8Prefix);
+#else
+            return Encoding.UTF8.GetCharCount(utf8Prefix.ToArray());
+#endif
         }
 
         internal static string DecodeUtf8(ReadOnlySpan<byte> bytes)

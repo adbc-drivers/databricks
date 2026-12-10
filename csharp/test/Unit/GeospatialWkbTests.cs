@@ -15,6 +15,7 @@
 */
 
 using System;
+using System.Globalization;
 using Xunit;
 
 namespace AdbcDrivers.Databricks.Tests.Unit
@@ -34,9 +35,9 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             foreach (string dimension in new[] { "", " Z", " M", " ZM" })
             {
                 string expected = shape + dimension + " EMPTY";
-                byte[] wkb = GeospatialWkb.ToWkb(expected, 0, out _);
-                Assert.Equal(expected, GeospatialWkb.ToWkt(wkb));
-                Assert.Equal(expected, GeospatialWkb.ToWkt(GeospatialWkb.ToEwkb(wkb, 4326)));
+                byte[] wkb = GeospatialWkbTestHelper.ToWkb(expected, 0, out _);
+                Assert.Equal(expected, GeospatialWkbTestHelper.ToWkt(wkb));
+                Assert.Equal(expected, GeospatialWkbTestHelper.ToWkt(GeospatialWkbTestHelper.ToEwkb(wkb, 4326)));
             }
         }
 
@@ -56,10 +57,10 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         [InlineData("GEOMETRYCOLLECTION ZM (POINT ZM EMPTY,GEOMETRYCOLLECTION ZM (MULTIPOINT ZM (EMPTY,EMPTY)))")]
         public void EmptyMembersRetainEncodedDimensions(string expected)
         {
-            byte[] wkb = GeospatialWkb.ToWkb(expected, 0, out _);
-            Assert.Equal(expected, GeospatialWkb.ToWkt(wkb));
-            Assert.Equal(expected, GeospatialWkb.ToWkt(GeospatialWkb.ToEwkb(wkb, 4326)));
-            Assert.Equal(wkb, GeospatialWkb.ToWkb(GeospatialWkb.ToWkt(wkb), 0, out _));
+            byte[] wkb = GeospatialWkbTestHelper.ToWkb(expected, 0, out _);
+            Assert.Equal(expected, GeospatialWkbTestHelper.ToWkt(wkb));
+            Assert.Equal(expected, GeospatialWkbTestHelper.ToWkt(GeospatialWkbTestHelper.ToEwkb(wkb, 4326)));
+            Assert.Equal(wkb, GeospatialWkbTestHelper.ToWkb(GeospatialWkbTestHelper.ToWkt(wkb), 0, out _));
         }
 
         [Theory]
@@ -73,9 +74,9 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         [InlineData("POINT ZM (0.12345678901234566 -0.0000000000000001 12345678901234566 -0.12345678901234566)")]
         public void DimensionalCoordinatesAndEmptyMembersRoundTrip(string expected)
         {
-            byte[] wkb = GeospatialWkb.ToWkb(expected, 0, out _);
-            Assert.Equal(expected, GeospatialWkb.ToWkt(wkb));
-            Assert.Equal(wkb, GeospatialWkb.ToWkb(GeospatialWkb.ToWkt(wkb), 0, out _));
+            byte[] wkb = GeospatialWkbTestHelper.ToWkb(expected, 0, out _);
+            Assert.Equal(expected, GeospatialWkbTestHelper.ToWkt(wkb));
+            Assert.Equal(wkb, GeospatialWkbTestHelper.ToWkb(GeospatialWkbTestHelper.ToWkt(wkb), 0, out _));
         }
 
         [Theory]
@@ -93,8 +94,8 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             var wkb = new byte[hex.Length / 2];
             for (int i = 0; i < wkb.Length; i++)
                 wkb[i] = Convert.ToByte(hex.Substring(i * 2, 2), 16);
-            Assert.Equal(expected, GeospatialWkb.ToWkt(wkb));
-            Assert.Equal(expected, GeospatialWkb.ToWkt(GeospatialWkb.ToEwkb(wkb, 4326)));
+            Assert.Equal(expected, GeospatialWkbTestHelper.ToWkt(wkb));
+            Assert.Equal(expected, GeospatialWkbTestHelper.ToWkt(GeospatialWkbTestHelper.ToEwkb(wkb, 4326)));
         }
 
         [Theory]
@@ -107,12 +108,11 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             var wkb = new byte[hex.Length / 2];
             for (int i = 0; i < wkb.Length; i++)
                 wkb[i] = Convert.ToByte(hex.Substring(i * 2, 2), 16);
-            Assert.Equal(expected, GeospatialWkb.ToWkt(wkb));
+            Assert.Equal(expected, GeospatialWkbTestHelper.ToWkt(wkb));
         }
 
         [Theory]
         [InlineData(0.0, "POINT(0 0)")]
-        [InlineData(-0.0, "POINT(-0 0)")]
         [InlineData(1e-16, "POINT(0.0000000000000001 0)")]
         [InlineData(-1.23e-5, "POINT(-0.0000123 0)")]
         [InlineData(1e20, "POINT(100000000000000000000 0)")]
@@ -129,7 +129,22 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 System.Array.Reverse(xBytes);
             xBytes.CopyTo(wkb, 5);
 
-            Assert.Equal(expected, GeospatialWkb.ToWkt(wkb));
+            Assert.Equal(expected, GeospatialWkbTestHelper.ToWkt(wkb));
+        }
+
+        [Fact]
+        public void WriteWktFormatsNegativeZeroMatchingFrameworkFormatter()
+        {
+            byte[] wkb = new byte[21];
+            wkb[0] = 1;
+            wkb[1] = 1;
+            byte[] xBytes = BitConverter.GetBytes(-0.0);
+            if (!BitConverter.IsLittleEndian)
+                System.Array.Reverse(xBytes);
+            xBytes.CopyTo(wkb, 5);
+
+            string expected = $"POINT({(-0.0).ToString("R", CultureInfo.InvariantCulture)} 0)";
+            Assert.Equal(expected, GeospatialWkbTestHelper.ToWkt(wkb));
         }
     }
 }

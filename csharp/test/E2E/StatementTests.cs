@@ -828,17 +828,17 @@ namespace AdbcDrivers.Databricks.Tests
             RecordBatch? batch = await reader.ReadNextRecordBatchAsync();
             Assert.NotNull(batch);
             BinaryArray values = Assert.IsType<BinaryArray>(batch!.Column(0));
-            byte[] expectedWkb = GeospatialWkb.ToWkb(
+            byte[] expectedWkb = GeospatialWkbTestHelper.ToWkb(
                 "POINT(30 10)",
                 4326,
                 out int srid);
             Assert.Equal(4326, srid);
             if (expectEmbeddedSrid)
             {
-                expectedWkb = GeospatialWkb.ToEwkb(expectedWkb, srid);
+                expectedWkb = GeospatialWkbTestHelper.ToEwkb(expectedWkb, srid);
             }
             Assert.Equal(expectedWkb, values.GetBytes(0).ToArray());
-            string wkt = GeospatialWkb.ToWkt(values.GetBytes(0));
+            string wkt = GeospatialWkbTestHelper.ToWkt(values.GetBytes(0));
             Assert.Equal("POINT(30 10)", wkt);
             Assert.Null(await reader.ReadNextRecordBatchAsync());
         }
@@ -894,7 +894,7 @@ namespace AdbcDrivers.Databricks.Tests
                     BinaryArray geo = Assert.IsType<BinaryArray>(outer.Fields[i]);
                     Assert.Equal(
                         "POINT(30 10)",
-                        GeospatialWkb.ToWkt(geo.GetBytes(0)));
+                        GeospatialWkbTestHelper.ToWkt(geo.GetBytes(0)));
                 }
             }
             else

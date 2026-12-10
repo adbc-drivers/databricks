@@ -32,8 +32,7 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 
 ### Performance
 
-- Convert geospatial WKT/EWKT and WKB values directly on UTF-8/byte spans with pooled buffers
-  and fast-path non-geospatial passthrough in `GeospatialTransformingStream`
+- Speed up `GEOMETRY`/`GEOGRAPHY` result conversion 2–5× when geospatial support is enabled or reading native geospatial results
 
 ## [1.1.11] - 2026-10-06
 

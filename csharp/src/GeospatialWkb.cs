@@ -20,7 +20,6 @@ using System.Buffers.Binary;
 using System.Buffers.Text;
 using System.Globalization;
 using System.Runtime.CompilerServices;
-using System.Text;
 
 namespace AdbcDrivers.Databricks
 {
@@ -120,22 +119,6 @@ namespace AdbcDrivers.Databricks
                 BinaryPrimitives.WriteUInt32LittleEndian(new Span<byte>(_buffer!, position, sizeof(uint)), value);
             }
 
-            internal byte[] ToArray()
-            {
-                if (_length == 0)
-                    return System.Array.Empty<byte>();
-                byte[] result = new byte[_length];
-                Buffer.BlockCopy(_buffer!, 0, result, 0, _length);
-                return result;
-            }
-
-            internal string ToUtf8String()
-            {
-                if (_length == 0)
-                    return string.Empty;
-                return Encoding.UTF8.GetString(_buffer!, 0, _length);
-            }
-
             public void Dispose()
             {
                 byte[]? buffer = _buffer;
@@ -175,20 +158,6 @@ namespace AdbcDrivers.Databricks
             }
         }
 
-        internal static string ToWkt(ReadOnlySpan<byte> wkb)
-        {
-            PooledByteWriter writer = new PooledByteWriter(Math.Max(64, wkb.Length * 2));
-            try
-            {
-                WriteWktUtf8(wkb, ref writer);
-                return writer.ToUtf8String();
-            }
-            finally
-            {
-                writer.Dispose();
-            }
-        }
-
         internal static void WriteEwktUtf8(ReadOnlySpan<byte> wkb, int srid, ref PooledByteWriter output)
         {
             if (srid != 0)
@@ -210,52 +179,10 @@ namespace AdbcDrivers.Databricks
         }
 
         /// <summary>
-        /// Parses server-rendered WKT / EWKT and emits the same strict, little-endian
-        /// OGC/ISO WKB representation used by Reyden. The SRID is returned separately
-        /// because the Arrow representation stores it in a sibling field, not in WKB.
+        /// Parses server-rendered UTF-8 WKT / EWKT and writes strict, little-endian OGC/ISO WKB
+        /// (or EWKB when <paramref name="embedEwkb"/> is true) into <paramref name="output"/>.
+        /// The SRID is returned separately so fixed-SRID validation can run consistently.
         /// </summary>
-        internal static byte[] ToWkb(string ewkt, int defaultSrid, out int srid)
-        {
-            if (string.IsNullOrEmpty(ewkt))
-                throw new FormatException("Empty WKT / EWKT value");
-
-            int maxBytes = Encoding.UTF8.GetMaxByteCount(ewkt.Length);
-            byte[]? rented = null;
-#if NET8_0_OR_GREATER
-            Span<byte> utf8Buffer = maxBytes <= 512
-                ? stackalloc byte[maxBytes]
-                : (rented = ArrayPool<byte>.Shared.Rent(maxBytes));
-
-            PooledByteWriter output = new PooledByteWriter(64);
-            try
-            {
-                int byteCount = Encoding.UTF8.GetBytes(ewkt.AsSpan(), utf8Buffer);
-                WriteWkbFromEwkt(utf8Buffer.Slice(0, byteCount), defaultSrid, embedEwkb: false, out srid, ref output);
-                return output.ToArray();
-            }
-            finally
-            {
-                output.Dispose();
-                if (rented != null)
-                    ArrayPool<byte>.Shared.Return(rented);
-            }
-#else
-            rented = ArrayPool<byte>.Shared.Rent(maxBytes);
-            PooledByteWriter output = new PooledByteWriter(64);
-            try
-            {
-                int byteCount = Encoding.UTF8.GetBytes(ewkt, 0, ewkt.Length, rented, 0);
-                WriteWkbFromEwkt(new ReadOnlySpan<byte>(rented, 0, byteCount), defaultSrid, embedEwkb: false, out srid, ref output);
-                return output.ToArray();
-            }
-            finally
-            {
-                output.Dispose();
-                ArrayPool<byte>.Shared.Return(rented);
-            }
-#endif
-        }
-
         internal static void WriteWkbFromEwkt(
             ReadOnlySpan<byte> utf8Ewkt,
             int defaultSrid,
@@ -323,13 +250,6 @@ namespace AdbcDrivers.Databricks
         /// Converts ISO/OGC WKB dimensional type offsets to EWKB flags at every
         /// geometry header and embeds the row's sibling SRID in the outer header.
         /// </summary>
-        internal static byte[] ToEwkb(ReadOnlySpan<byte> wkb, int srid)
-        {
-            byte[] output = new byte[checked(wkb.Length + sizeof(uint))];
-            WriteEwkb(wkb, srid, output);
-            return output;
-        }
-
         internal static void WriteEwkb(ReadOnlySpan<byte> wkb, int srid, Span<byte> output)
         {
             new WkbToEwkbRewriter(wkb, output).Rewrite(srid);

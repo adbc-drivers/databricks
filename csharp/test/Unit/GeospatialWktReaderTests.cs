@@ -63,7 +63,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             "0000001040")]
         public void ReadsKnownIsoWkb(string wkt, string expectedHex)
         {
-            byte[] actual = GeospatialWkb.ToWkb(wkt, 4326, out int srid);
+            byte[] actual = GeospatialWkbTestHelper.ToWkb(wkt, 4326, out int srid);
             Assert.Equal(4326, srid);
             Assert.Equal(FromHex(expectedHex), actual);
         }
@@ -76,19 +76,19 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 "010700000002000000" +
                 "01e9030000000000000000f03f00000000000000400000000000000840" +
                 "01d1070000000000000000104000000000000014400000000000001840");
-            byte[] actual = GeospatialWkb.ToWkb(wkt, 0, out _);
+            byte[] actual = GeospatialWkbTestHelper.ToWkb(wkt, 0, out _);
             Assert.Equal(expected, actual);
-            Assert.Equal(wkt, GeospatialWkb.ToWkt(actual));
+            Assert.Equal(wkt, GeospatialWkbTestHelper.ToWkt(actual));
         }
 
         [Fact]
         public void UnmarkedCollectionMemberInheritsExplicitDimension()
         {
-            byte[] actual = GeospatialWkb.ToWkb("GEOMETRYCOLLECTION M (POINT(1 2 3))", 0, out _);
+            byte[] actual = GeospatialWkbTestHelper.ToWkb("GEOMETRYCOLLECTION M (POINT(1 2 3))", 0, out _);
             Assert.Equal(
                 FromHex("01d70700000100000001d1070000000000000000f03f00000000000000400000000000000840"),
                 actual);
-            Assert.Equal("GEOMETRYCOLLECTION M (POINT M (1 2 3))", GeospatialWkb.ToWkt(actual));
+            Assert.Equal("GEOMETRYCOLLECTION M (POINT M (1 2 3))", GeospatialWkbTestHelper.ToWkt(actual));
         }
 
         // Fixed ISO WKB checks every nested header and ordinate. An explicit child
@@ -123,7 +123,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             "01b90b00000000000000001040000000000000144000000000000018400000000000001c40")]
         public void NestedCollectionsInheritAndOverrideDimensions(string wkt, string expectedHex)
         {
-            Assert.Equal(FromHex(expectedHex), GeospatialWkb.ToWkb(wkt, 0, out _));
+            Assert.Equal(FromHex(expectedHex), GeospatialWkbTestHelper.ToWkb(wkt, 0, out _));
         }
 
         [Theory]
@@ -134,7 +134,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         [InlineData("  srid = +4326 ; point (1 2)  ", 0, 4326)]
         public void ReadsEwktSridSeparately(string wkt, int defaultSrid, int expectedSrid)
         {
-            byte[] actual = GeospatialWkb.ToWkb(wkt, defaultSrid, out int srid);
+            byte[] actual = GeospatialWkbTestHelper.ToWkb(wkt, defaultSrid, out int srid);
             Assert.Equal(expectedSrid, srid);
             Assert.Equal(FromHex("0101000000000000000000f03f0000000000000040"), actual);
         }
@@ -146,7 +146,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         [InlineData("POINT ZM (Inf -Inf NaN NaN)")]
         public void ReadsRingsCollectionsAndNonFiniteOrdinates(string wkt)
         {
-            Assert.Equal(wkt, GeospatialWkb.ToWkt(GeospatialWkb.ToWkb(wkt, 0, out _)));
+            Assert.Equal(wkt, GeospatialWkbTestHelper.ToWkt(GeospatialWkbTestHelper.ToWkb(wkt, 0, out _)));
         }
 
         [Theory]
@@ -158,9 +158,9 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             try
             {
                 CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(culture);
-                byte[] wkb = GeospatialWkb.ToWkb("srid=4326;point (1.25e-3 -2.5E+2)", 0, out int srid);
+                byte[] wkb = GeospatialWkbTestHelper.ToWkb("srid=4326;point (1.25e-3 -2.5E+2)", 0, out int srid);
                 Assert.Equal(4326, srid);
-                Assert.Equal("POINT(0.00125 -250)", GeospatialWkb.ToWkt(wkb));
+                Assert.Equal("POINT(0.00125 -250)", GeospatialWkbTestHelper.ToWkt(wkb));
             }
             finally
             {
@@ -185,9 +185,9 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             if (!BitConverter.IsLittleEndian)
                 System.Array.Reverse(ordinate);
             ordinate.CopyTo(expected, 5);
-            string text = GeospatialWkb.ToWkt(expected);
+            string text = GeospatialWkbTestHelper.ToWkt(expected);
             Assert.DoesNotContain("E", text);
-            Assert.Equal(expected, GeospatialWkb.ToWkb(text, 0, out _));
+            Assert.Equal(expected, GeospatialWkbTestHelper.ToWkb(text, 0, out _));
         }
 
         [Theory]
@@ -223,7 +223,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         [InlineData("SRID=4326;")]
         public void MalformedWktIsRejected(string wkt)
         {
-            Assert.Throws<FormatException>(() => GeospatialWkb.ToWkb(wkt, 0, out _));
+            Assert.Throws<FormatException>(() => GeospatialWkbTestHelper.ToWkb(wkt, 0, out _));
         }
 
         [Fact]
@@ -234,7 +234,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 input.Append("GEOMETRYCOLLECTION(");
             input.Append("POINT(1 2)").Append(')', 129);
             FormatException error = Assert.Throws<FormatException>(() =>
-                GeospatialWkb.ToWkb(input.ToString(), 0, out _));
+                GeospatialWkbTestHelper.ToWkb(input.ToString(), 0, out _));
             Assert.Contains("nesting", error.Message);
         }
 
@@ -249,9 +249,9 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         [InlineData("SRID=4326;GEOMETRYCOLLECTION ZM (POINT ZM (1 2 3 4),LINESTRING ZM EMPTY,GEOMETRYCOLLECTION Z (POINT Z (5 6 7)))", 4326)]
         public void DirectEwkbEmissionMatchesTwoStepToEwkb(string ewkt, int expectedSrid)
         {
-            byte[] isoWkb = GeospatialWkb.ToWkb(ewkt, 0, out int sridFromIso);
+            byte[] isoWkb = GeospatialWkbTestHelper.ToWkb(ewkt, 0, out int sridFromIso);
             Assert.Equal(expectedSrid, sridFromIso);
-            byte[] expectedEwkb = GeospatialWkb.ToEwkb(isoWkb, expectedSrid);
+            byte[] expectedEwkb = GeospatialWkbTestHelper.ToEwkb(isoWkb, expectedSrid);
 
             byte[] utf8 = Encoding.UTF8.GetBytes(ewkt);
             GeospatialWkb.PooledByteWriter writer = new GeospatialWkb.PooledByteWriter(16);
@@ -259,7 +259,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             {
                 GeospatialWkb.WriteWkbFromEwkt(utf8, 0, embedEwkb: true, out int sridFromDirect, ref writer);
                 Assert.Equal(expectedSrid, sridFromDirect);
-                Assert.Equal(expectedEwkb, writer.ToArray());
+                Assert.Equal(expectedEwkb, writer.WrittenSpan.ToArray());
             }
             finally
             {
@@ -273,16 +273,73 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         [InlineData("SRID=-0;POINT(1 2)", 4326, 0, "POINT(1 2)")]
         [InlineData("SRID=+0;POINT(1 2)", 4326, 0, "POINT(1 2)")]
         [InlineData("POINT ZM (nAn +iNf -iNf +Infinity)", 0, 0, "POINT ZM (NaN Inf -Inf Inf)")]
+        [InlineData("POINT ZM (1 2 +NaN -nan)", 0, 0, "POINT ZM (1 2 NaN NaN)")]
+        [InlineData("POINT ZM (1 2 -NaN +nan)", 0, 0, "POINT ZM (1 2 NaN NaN)")]
+        [InlineData("POINT(+NaN -NaN)", 0, 0, "POINT EMPTY")]
+#if NET
         [InlineData("POINT(0 -0)", 0, 0, "POINT(0 -0)")]
+#else
+        [InlineData("POINT(0 -0)", 0, 0, "POINT(0 0)")]
+#endif
         public void EwktPrefixAndNumericEdgeCasesParseIdentically(
             string ewkt,
             int defaultSrid,
             int expectedSrid,
             string expectedWkt)
         {
-            byte[] wkb = GeospatialWkb.ToWkb(ewkt, defaultSrid, out int srid);
+            byte[] wkb = GeospatialWkbTestHelper.ToWkb(ewkt, defaultSrid, out int srid);
             Assert.Equal(expectedSrid, srid);
-            Assert.Equal(expectedWkt, GeospatialWkb.ToWkt(wkb));
+            Assert.Equal(expectedWkt, GeospatialWkbTestHelper.ToWkt(wkb));
+        }
+
+        [Theory]
+        [InlineData("-0")]
+        [InlineData("+0")]
+        [InlineData("-0.0")]
+        [InlineData("1e-320")]
+        [InlineData("-1e-320")]
+        [InlineData("2.2250738585072014e-308")]
+        [InlineData("4.9406564584124654e-324")]
+        [InlineData("0.12345678901234566")]
+        public void ParsesNegativeZeroAndSubnormalBitsIdenticallyToDoubleTryParse(string token)
+        {
+            Assert.True(double.TryParse(token, NumberStyles.Float, CultureInfo.InvariantCulture, out double expected));
+            byte[] wkb = GeospatialWkbTestHelper.ToWkb($"POINT({token} 0)", 0, out _);
+            byte[] ordinateBytes = new byte[sizeof(double)];
+            Buffer.BlockCopy(wkb, 5, ordinateBytes, 0, sizeof(double));
+            if (!BitConverter.IsLittleEndian)
+                System.Array.Reverse(ordinateBytes);
+            long actualBits = BitConverter.ToInt64(ordinateBytes, 0);
+            Assert.Equal(BitConverter.DoubleToInt64Bits(expected), actualBits);
+        }
+
+        [Fact]
+        public void NonAsciiErrorReportsCharacterOffset()
+        {
+            FormatException error = Assert.Throws<FormatException>(() =>
+                GeospatialWkbTestHelper.ToWkb("POINT(∞ 2)", 0, out _));
+            Assert.Contains("character 7", error.Message);
+        }
+
+        [Fact]
+        public void OverlongUtf8SpaceIsRejected()
+        {
+            byte[] overlongSpaceWkt = new byte[]
+            {
+                (byte)'P', (byte)'O', (byte)'I', (byte)'N', (byte)'T',
+                0xC0, 0xA0,
+                (byte)'(', (byte)'1', (byte)' ', (byte)'2', (byte)')',
+            };
+            GeospatialWkb.PooledByteWriter writer = new GeospatialWkb.PooledByteWriter(32);
+            try
+            {
+                Assert.Throws<FormatException>(() =>
+                    GeospatialWkb.WriteWkbFromEwkt(overlongSpaceWkt, 0, embedEwkb: false, out _, ref writer));
+            }
+            finally
+            {
+                writer.Dispose();
+            }
         }
 
         [Theory]
@@ -294,11 +351,11 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         [InlineData("POINT(+ 2)")]
         [InlineData("POINT(- 2)")]
         [InlineData("POINT(1_0 2)")]
-        [InlineData("POINT(kInf 2)")]
+        [InlineData("POINT(xInf 2)")]
         [InlineData("POINT(\u0001Inf 2)")]
         public void AdditionalMalformedEwktAndNumericTokensAreRejected(string wkt)
         {
-            Assert.Throws<FormatException>(() => GeospatialWkb.ToWkb(wkt, 0, out _));
+            Assert.Throws<FormatException>(() => GeospatialWkbTestHelper.ToWkb(wkt, 0, out _));
         }
 
         [Fact]
@@ -313,10 +370,10 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             sb.Append(')');
             string expected = sb.ToString();
 
-            byte[] wkb = GeospatialWkb.ToWkb(expected, 4326, out int srid);
+            byte[] wkb = GeospatialWkbTestHelper.ToWkb(expected, 4326, out int srid);
             Assert.Equal(4326, srid);
             Assert.Equal(5 + 4 + 600 * 16, wkb.Length);
-            Assert.Equal(expected, GeospatialWkb.ToWkt(wkb));
+            Assert.Equal(expected, GeospatialWkbTestHelper.ToWkt(wkb));
         }
 
         private static byte[] FromHex(string hex)
