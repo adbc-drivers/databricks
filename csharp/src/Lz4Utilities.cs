@@ -141,16 +141,35 @@ namespace AdbcDrivers.Databricks
         {
             try
             {
+                using (var inputStream = new MemoryStream(compressedData))
+                {
+                    return await DecompressLz4Async(inputStream, bufferSize, memoryStreamManager, bufferPool, cancellationToken).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex) when (!(ex is AdbcException))
+            {
+                throw new AdbcException($"Failed to decompress LZ4 data: {ex.Message}", ex);
+            }
+        }
+
+        internal static async Task<RecyclableMemoryStream> DecompressLz4Async(
+            Stream inputStream,
+            int bufferSize,
+            RecyclableMemoryStreamManager memoryStreamManager,
+            ArrayPool<byte> bufferPool,
+            CancellationToken cancellationToken = default)
+        {
+            try
+            {
                 // Use RecyclableMemoryStream for pooled memory allocation
                 var outputStream = memoryStreamManager.GetStream();
                 try
                 {
-                    using (var inputStream = new MemoryStream(compressedData))
                     using (var decompressor = new CustomLZ4DecoderStream(
                         inputStream,
                         descriptor => descriptor.CreateDecoder(),
                         bufferPool,
-                        leaveOpen: false,
+                        leaveOpen: true,
                         interactive: false))
                     {
                         await decompressor.CopyToAsync(outputStream, bufferSize, cancellationToken).ConfigureAwait(false);
