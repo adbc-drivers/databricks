@@ -319,6 +319,35 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         }
 
         [Fact]
+        public void RandomCoordinatesParseBitIdenticallyToDoubleTryParse()
+        {
+            Random rng = new Random(42);
+            string[] formats = { "R", "G17", "F6", "F8", "E8", "E15" };
+            byte[] ordinateBytes = new byte[sizeof(double)];
+
+            for (int i = 0; i < 300; i++)
+            {
+                double sample = (rng.NextDouble() * 360.0 - 180.0) * Math.Pow(10.0, rng.Next(-12, 13));
+                foreach (string fmt in formats)
+                {
+                    string token = sample.ToString(fmt, CultureInfo.InvariantCulture);
+                    if (!double.TryParse(token, NumberStyles.Float, CultureInfo.InvariantCulture, out double expected)
+                        || double.IsInfinity(expected))
+                    {
+                        continue;
+                    }
+
+                    byte[] wkb = GeospatialWkbTestHelper.ToWkb($"POINT({token} 0)", 0, out _);
+                    Buffer.BlockCopy(wkb, 5, ordinateBytes, 0, sizeof(double));
+                    if (!BitConverter.IsLittleEndian)
+                        System.Array.Reverse(ordinateBytes);
+                    long actualBits = BitConverter.ToInt64(ordinateBytes, 0);
+                    Assert.Equal(BitConverter.DoubleToInt64Bits(expected), actualBits);
+                }
+            }
+        }
+
+        [Fact]
         public void NonAsciiErrorReportsCharacterOffset()
         {
             FormatException error = Assert.Throws<FormatException>(() =>

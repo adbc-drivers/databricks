@@ -1894,6 +1894,26 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             Assert.Same(expected, actual);
         }
 
+        [Fact]
+        public async Task SynchronousInnerCancellation_ReturnsCanceledValueTask()
+        {
+            Schema schema = SchemaFor("GEOMETRY(4326)", StringType.Default);
+            using var cts = new CancellationTokenSource();
+            OperationCanceledException expected = new OperationCanceledException(cts.Token);
+            using IArrowArrayStream source = new SyncThrowingArrowStream(schema, expected);
+            using var stream = new GeospatialTransformingStream(
+                source,
+                enableGeospatialSupport: true,
+                enableComplexDatatypeSupport: true);
+
+            ValueTask<RecordBatch?> task = stream.ReadNextRecordBatchAsync();
+            Assert.True(task.IsCanceled);
+            Assert.False(task.IsFaulted);
+            OperationCanceledException actual = await Assert.ThrowsAsync<OperationCanceledException>(
+                async () => await task);
+            Assert.Same(expected, actual);
+        }
+
         [Theory]
         [InlineData("GEOMETRY(4326)", "SRID=3857;INVALID")]
         [InlineData("GEOMETRY(ANY)", "SRID=-2;INVALID")]

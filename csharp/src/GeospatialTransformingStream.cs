@@ -194,7 +194,7 @@ namespace AdbcDrivers.Databricks
             CancellationToken cancellationToken = default)
         {
             if (cancellationToken.IsCancellationRequested)
-                return CreateCanceledValueTask(cancellationToken);
+                return CreateExceptionValueTask(new OperationCanceledException(cancellationToken));
 
             if (_firstBatch != null)
             {
@@ -210,7 +210,7 @@ namespace AdbcDrivers.Databricks
             }
             catch (Exception ex)
             {
-                return new ValueTask<RecordBatch?>(Task.FromException<RecordBatch?>(ex));
+                return CreateExceptionValueTask(ex);
             }
 
             if (next.IsCompletedSuccessfully)
@@ -219,12 +219,12 @@ namespace AdbcDrivers.Databricks
             return AwaitAndTransformAsync(next);
         }
 
-        private static ValueTask<RecordBatch?> CreateCanceledValueTask(CancellationToken cancellationToken)
+        private static ValueTask<RecordBatch?> CreateExceptionValueTask(Exception exception)
         {
-            // Match an async ValueTask method throwing OperationCanceledException:
-            // IsCanceled is true (not Faulted) and awaiting surfaces exact OperationCanceledException.
+            // Match an async ValueTask method: OperationCanceledException yields IsCanceled=true
+            // while preserving exact exception type; other exceptions yield IsFaulted=true.
             AsyncValueTaskMethodBuilder<RecordBatch?> builder = AsyncValueTaskMethodBuilder<RecordBatch?>.Create();
-            builder.SetException(new OperationCanceledException(cancellationToken));
+            builder.SetException(exception);
             return builder.Task;
         }
 
@@ -236,7 +236,7 @@ namespace AdbcDrivers.Databricks
             }
             catch (Exception ex)
             {
-                return new ValueTask<RecordBatch?>(Task.FromException<RecordBatch?>(ex));
+                return CreateExceptionValueTask(ex);
             }
         }
 
