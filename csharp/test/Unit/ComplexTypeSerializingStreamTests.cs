@@ -286,22 +286,24 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         }
 
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task NestedArrays_KeepTheSerializerDepthLimit(bool nullLeaf)
+        [InlineData("ARRAY", false)]
+        [InlineData("ARRAY", true)]
+        [InlineData("STRUCT", false)]
+        [InlineData("STRUCT", true)]
+        [InlineData("MAP", false)]
+        [InlineData("MAP", true)]
+        public async Task NestedComplexValues_KeepTheSerializerDepthLimit(string sqlType, bool nullLeaf)
         {
             Int32Array.Builder values = new Int32Array.Builder();
             if (nullLeaf) values.AppendNull();
             else values.Append(1);
             IArrowArray array = values.Build();
             for (int depth = 0; depth < 63; depth++)
-                array = new ListArray(new ListType(array.Data.DataType), 1,
-                    new ArrowBuffer.Builder<int>().Append(0).Append(1).Build(), array, ArrowBuffer.Empty);
-            await AssertMatchesReference(array, "ARRAY<nested>");
-            using ListArray tooDeep = new ListArray(new ListType(array.Data.DataType), 1,
-                new ArrowBuffer.Builder<int>().Append(0).Append(1).Build(), array, ArrowBuffer.Empty);
+                array = NestValue(array, sqlType);
+            await AssertMatchesReference(array, sqlType + "<nested>");
+            using IArrowArray tooDeep = NestValue(array, sqlType);
             Assert.Throws<JsonException>(() => JsonSerializer.Serialize(ReferenceValue(tooDeep, 0)));
-            await Assert.ThrowsAsync<JsonException>(() => Serialize("ARRAY<nested>", tooDeep));
+            await Assert.ThrowsAsync<JsonException>(() => Serialize(sqlType + "<nested>", tooDeep));
         }
 
         [Fact]
@@ -353,6 +355,31 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 }
             }
             Assert.Null(await stream.ReadNextRecordBatchAsync());
+        }
+
+        private static IArrowArray NestValue(IArrowArray value, string sqlType)
+        {
+            if (sqlType == "STRUCT")
+                return new StructArray(new StructType(new[] { new Field("value", value.Data.DataType, true) }),
+                    1, new[] { value }, ArrowBuffer.Empty);
+
+            ArrowBuffer offsets = new ArrowBuffer.Builder<int>().Append(0).Append(1).Build();
+            if (sqlType == "MAP")
+            {
+                StructType entryType = new StructType(new[]
+                {
+                    new Field("key", StringType.Default, false),
+                    new Field("value", value.Data.DataType, true),
+                });
+                StructArray entries = new StructArray(entryType, 1, new IArrowArray[]
+                {
+                    new StringArray.Builder().Append("key").Build(), value,
+                }, ArrowBuffer.Empty);
+                return new MapArray(new MapType(StringType.Default, value.Data.DataType), 1,
+                    offsets, entries, ArrowBuffer.Empty);
+            }
+
+            return new ListArray(new ListType(value.Data.DataType), 1, offsets, value, ArrowBuffer.Empty);
         }
 
         private static object? ReferenceValue(IArrowArray array, int index)
