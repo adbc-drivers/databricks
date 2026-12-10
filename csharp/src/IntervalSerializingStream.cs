@@ -178,7 +178,19 @@ namespace AdbcDrivers.Databricks
             if (nextBatch.IsCompletedSuccessfully)
             {
                 RecordBatch? batch = nextBatch.Result;
-                return new ValueTask<RecordBatch?>(batch == null ? null : ConvertColumns(batch));
+                if (batch == null)
+                {
+                    return new ValueTask<RecordBatch?>((RecordBatch?)null);
+                }
+
+                try
+                {
+                    return new ValueTask<RecordBatch?>(ConvertColumns(batch));
+                }
+                catch (Exception ex)
+                {
+                    return new ValueTask<RecordBatch?>(Task.FromException<RecordBatch?>(ex));
+                }
             }
 
             return ReadNextRecordBatchSlowAsync(nextBatch);

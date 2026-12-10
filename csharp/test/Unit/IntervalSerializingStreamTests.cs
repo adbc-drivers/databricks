@@ -905,6 +905,26 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         }
 
         [Fact]
+        public async Task ReadNextBatch_SyncConversionException_ReturnsFaultedValueTask()
+        {
+            Schema manifestSchema = ManifestSchema("ym", "INTERVAL YEAR TO MONTH", StringType.Default);
+            Schema nativeSchema = new Schema.Builder()
+                .Field(new Field("ym", new IntervalType(IntervalUnit.YearMonth), true))
+                .Build();
+            // Trigger an exception inside ConvertColumns on the synchronous completion path
+            // (null array entry throws NullReferenceException when serialized).
+            RecordBatch badBatch = new RecordBatch(nativeSchema, new IArrowArray[] { null! }, 1);
+
+            using IArrowArrayStream inner = new StubArrowArrayStream(manifestSchema, new[] { badBatch });
+            using IntervalSerializingStream stream = new IntervalSerializingStream(inner);
+
+            // Must return a faulted ValueTask rather than throwing synchronously before await.
+            ValueTask<RecordBatch?> task = stream.ReadNextRecordBatchAsync(CancellationToken.None);
+            Assert.True(task.IsFaulted);
+            await Assert.ThrowsAsync<NullReferenceException>(async () => await task);
+        }
+
+        [Fact]
         public void Formatting_IsCultureIndependent()
         {
             CultureInfo original = CultureInfo.CurrentCulture;
