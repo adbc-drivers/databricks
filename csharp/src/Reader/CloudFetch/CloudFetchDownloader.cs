@@ -712,6 +712,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                             {
                                 if (compressedData != null)
                                 {
+                                    downloaded = false;
                                     compressedData.SetLength(0);
                                     compressedData.Position = 0;
 #if NET8_0_OR_GREATER

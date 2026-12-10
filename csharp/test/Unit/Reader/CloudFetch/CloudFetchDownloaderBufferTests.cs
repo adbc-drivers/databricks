@@ -88,6 +88,23 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
         }
 
         [Fact]
+        public async Task Download_RetryAfterDisposeFailureRejectsPartialResponse()
+        {
+            byte[] body = Compress(Payload(300_000));
+            byte[] partial = Compress(Payload(9_000));
+            using var fixture = new DownloadFixture(attempt => attempt == 1
+                ? new BodyStream(body, throwOnDispose: true)
+                : new BodyStream(partial, failAfter: partial.Length));
+            using DownloadResult result = fixture.CreateResult();
+
+            InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() => fixture.DownloadAsync(result));
+
+            Assert.Contains("Failed to download file", error.Message);
+            Assert.Equal(2, fixture.RequestCount);
+            Assert.Equal(0, fixture.Manager.SmallPoolInUseSize);
+        }
+
+        [Fact]
         public async Task Download_InvalidCompressedDataDoesNotRetryOrLeakBuffers()
         {
             using var fixture = new DownloadFixture(_ => new BodyStream(Payload(200_000)));
@@ -251,13 +268,15 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
             private readonly int _failAfter;
             private readonly int _cancelAfter;
             private readonly CancellationTokenSource? _cancellation;
+            private bool _throwOnDispose;
 
-            public BodyStream(byte[] data, int failAfter = int.MaxValue, int cancelAfter = int.MaxValue, CancellationTokenSource? cancellation = null)
+            public BodyStream(byte[] data, int failAfter = int.MaxValue, int cancelAfter = int.MaxValue, CancellationTokenSource? cancellation = null, bool throwOnDispose = false)
             {
                 _source = new MemoryStream(data);
                 _failAfter = failAfter;
                 _cancelAfter = cancelAfter;
                 _cancellation = cancellation;
+                _throwOnDispose = throwOnDispose;
             }
 
             public override bool CanRead => true;
@@ -285,6 +304,11 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
             {
                 if (disposing) _source.Dispose();
                 base.Dispose(disposing);
+                if (disposing && _throwOnDispose)
+                {
+                    _throwOnDispose = false;
+                    throw new IOException("Body disposal failed");
+                }
             }
         }
     }
