@@ -67,6 +67,8 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         {
             // This parameter already existed, verify it's still there
             Assert.Equal("adbc.databricks.enable_direct_results", DatabricksParameters.EnableDirectResults);
+            Assert.Equal("adbc.databricks.direct_result.max_bytes", DatabricksParameters.DirectResultMaxBytes);
+            Assert.Equal("adbc.databricks.direct_result.scale_for_cloudfetch", DatabricksParameters.ScaleDirectResultMaxBytesForCloudFetch);
         }
 
         [Fact]

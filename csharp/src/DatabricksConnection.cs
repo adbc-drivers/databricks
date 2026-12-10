@@ -33,6 +33,7 @@ using System.Threading.Tasks;
 using AdbcDrivers.Databricks.Auth;
 using AdbcDrivers.Databricks.Http;
 using AdbcDrivers.Databricks.Reader;
+using AdbcDrivers.Databricks.Reader.CloudFetch;
 using AdbcDrivers.Databricks.Telemetry;
 using AdbcDrivers.Databricks.Telemetry.TagDefinitions;
 using Apache.Arrow;
@@ -81,16 +82,19 @@ namespace AdbcDrivers.Databricks
         private bool _enableGeospatialSupport;
 
         // DirectQuery configuration
-        private const long DefaultDirectResultMaxBytes = 10 * 1024 * 1024; // 10MB for direct query results size limit
+        internal const long DefaultDirectResultMaxBytes = 10 * 1024 * 1024; // 10MB for direct query results size limit
         private const long DefaultDirectResultMaxRows = 500 * 1000; // upper limit for 10MB result assume smallest 20 Byte column
         private long _directResultMaxBytes = DefaultDirectResultMaxBytes;
         private long _directResultMaxRows = DefaultDirectResultMaxRows;
+        private bool _hasExplicitDirectResultMaxBytes = false;
+        private bool _scaleDirectResultMaxBytesForCloudFetch = false;
         // CloudFetch configuration
         private const long DefaultMaxBytesPerFile = 20 * 1024 * 1024; // 20MB
         private const int DefaultQueryTimeSeconds = DatabricksConstants.DefaultQueryTimeoutSeconds; // 3 hours (shared with SEA path)
         private bool _useCloudFetch = true;
         private bool _canDecompressLz4 = true;
         private long _maxBytesPerFile = DefaultMaxBytesPerFile;
+        private int _cloudFetchParallelDownloads = CloudFetchConfiguration.DefaultParallelDownloads;
         private const long DefaultMaxBytesPerFetchRequest = 400 * 1024 * 1024; // 400MB
         private long _maxBytesPerFetchRequest = DefaultMaxBytesPerFetchRequest;
         private const bool DefaultRetryOnUnavailable = true;
@@ -206,10 +210,33 @@ namespace AdbcDrivers.Databricks
             _scopeCurrentCatalog = PropertyHelper.GetBooleanPropertyWithValidation(Properties, DatabricksParameters.ScopeCurrentCatalog, _scopeCurrentCatalog);
             _applySSPWithQueries = PropertyHelper.GetBooleanPropertyWithValidation(Properties, DatabricksParameters.ApplySSPWithQueries, _applySSPWithQueries);
             _enableDirectResults = PropertyHelper.GetBooleanPropertyWithValidation(Properties, DatabricksParameters.EnableDirectResults, _enableDirectResults);
+            _scaleDirectResultMaxBytesForCloudFetch = PropertyHelper.GetBooleanPropertyWithValidation(Properties, DatabricksParameters.ScaleDirectResultMaxBytesForCloudFetch, _scaleDirectResultMaxBytesForCloudFetch);
+
+            if (Properties.TryGetValue(DatabricksParameters.DirectResultMaxBytes, out string? directResultMaxBytesStr))
+            {
+                try
+                {
+                    long directResultMaxBytesValue = ParseBytesWithUnits(directResultMaxBytesStr);
+                    if (directResultMaxBytesValue <= 0)
+                    {
+                        throw new ArgumentOutOfRangeException(
+                            nameof(Properties),
+                            directResultMaxBytesValue,
+                            $"Parameter '{DatabricksParameters.DirectResultMaxBytes}' value must be a positive integer.");
+                    }
+                    _directResultMaxBytes = directResultMaxBytesValue;
+                    _hasExplicitDirectResultMaxBytes = true;
+                }
+                catch (FormatException)
+                {
+                    throw new ArgumentException($"Parameter '{DatabricksParameters.DirectResultMaxBytes}' value '{directResultMaxBytesStr}' could not be parsed. Valid formats: number with optional unit suffix (B, KB, MB, GB). Examples: '10MB', '80MB', '10485760'.");
+                }
+            }
 
             // Parse CloudFetch options from connection properties
             _useCloudFetch = PropertyHelper.GetBooleanPropertyWithValidation(Properties, DatabricksParameters.UseCloudFetch, _useCloudFetch);
             _canDecompressLz4 = PropertyHelper.GetBooleanPropertyWithValidation(Properties, DatabricksParameters.CanDecompressLz4, _canDecompressLz4);
+            _cloudFetchParallelDownloads = PropertyHelper.GetPositiveIntPropertyWithValidation(Properties, DatabricksParameters.CloudFetchParallelDownloads, _cloudFetchParallelDownloads);
             _useDescTableExtended = PropertyHelper.GetBooleanPropertyWithValidation(Properties, DatabricksParameters.UseDescTableExtended, _useDescTableExtended);
             _enableFastMetadataQuery = PropertyHelper.GetBooleanPropertyWithValidation(Properties, DatabricksParameters.EnableFastMetadataQuery, _enableFastMetadataQuery);
             _runAsyncInThrift = PropertyHelper.GetBooleanPropertyWithValidation(Properties, DatabricksParameters.EnableRunAsyncInThriftOp, _runAsyncInThrift);
@@ -313,12 +340,38 @@ namespace AdbcDrivers.Databricks
         /// <inheritdoc/>
         protected internal override bool TrySetGetDirectResults(IRequest request)
         {
+            return TrySetGetDirectResults(request, _maxBytesPerFetchRequest);
+        }
+
+        /// <summary>
+        /// Sets <see cref="IRequest.GetDirectResults"/> when direct results are enabled, scaling
+        /// <c>MaxBytes</c> for CloudFetch <see cref="TExecuteStatementReq"/> requests when
+        /// <see cref="ScaleDirectResultMaxBytesForCloudFetch"/> is enabled and no explicit
+        /// <see cref="DatabricksParameters.DirectResultMaxBytes"/> override was configured.
+        /// </summary>
+        internal bool TrySetGetDirectResults(IRequest request, long maxBytesPerFetchRequest)
+        {
             if (EnableDirectResults)
             {
+                long maxBytes = _directResultMaxBytes;
+                if (_scaleDirectResultMaxBytesForCloudFetch
+                    && !_hasExplicitDirectResultMaxBytes
+                    && request is TExecuteStatementReq execReq
+                    && execReq.CanDownloadResult)
+                {
+                    long effectiveMaxBytesPerFile = execReq.__isset.maxBytesPerFile && execReq.MaxBytesPerFile > 0
+                        ? execReq.MaxBytesPerFile
+                        : _maxBytesPerFile;
+                    maxBytes = ComputeCloudFetchDirectResultMaxBytes(
+                        _cloudFetchParallelDownloads,
+                        effectiveMaxBytesPerFile,
+                        maxBytesPerFetchRequest);
+                }
+
                 request.GetDirectResults = new()
                 {
                     MaxRows = _directResultMaxRows,
-                    MaxBytes = _directResultMaxBytes
+                    MaxBytes = maxBytes
                 };
                 return true;
             }
@@ -326,9 +379,50 @@ namespace AdbcDrivers.Databricks
         }
 
         /// <summary>
+        /// Computes <c>GetDirectResults.MaxBytes</c> for CloudFetch queries as
+        /// <c>clamp((parallelDownloads + 1) * maxBytesPerFile, 10MB, maxBytesPerFetchRequest)</c>.
+        /// Sizes the initial direct-result link batch to saturate all parallel download slots on the
+        /// first wave without signing unnecessary extra links synchronously inside ExecuteStatement.
+        /// Never returns 0 (the server treats MaxBytes=0 as an empty direct result set with
+        /// HasMoreRows=true, breaking CloudFetch detection).
+        /// </summary>
+        internal static long ComputeCloudFetchDirectResultMaxBytes(
+            int parallelDownloads,
+            long maxBytesPerFile,
+            long maxBytesPerFetchRequest)
+        {
+            long lowerBound = DefaultDirectResultMaxBytes;
+            long upperBound = maxBytesPerFetchRequest > 0
+                ? Math.Max(lowerBound, maxBytesPerFetchRequest)
+                : long.MaxValue;
+
+            if (parallelDownloads <= 0 || maxBytesPerFile <= 0)
+            {
+                return lowerBound;
+            }
+
+            long multiplier = (long)parallelDownloads + 1L;
+            long desired = multiplier > long.MaxValue / maxBytesPerFile
+                ? long.MaxValue
+                : multiplier * maxBytesPerFile;
+
+            if (desired < lowerBound)
+            {
+                return lowerBound;
+            }
+
+            return desired > upperBound ? upperBound : desired;
+        }
+
+        /// <summary>
         /// Gets the maximum bytes per fetch block for directResult
         /// </summary>
         internal long DirectResultMaxBytes => _directResultMaxBytes;
+
+        /// <summary>
+        /// Gets whether CloudFetch direct-result MaxBytes scaling is enabled.
+        /// </summary>
+        internal bool ScaleDirectResultMaxBytesForCloudFetch => _scaleDirectResultMaxBytesForCloudFetch;
 
         /// <summary>
         /// Gets the maximum rows per fetch block for directResult

@@ -30,6 +30,12 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 - Fail CloudFetch downloads promptly when the connection is closed mid-stream, instead of
   retrying against the disposed HTTP client for the whole retry budget (#659)
 
+### Performance
+
+- Add opt-in Thrift CloudFetch direct-result sizing (`adbc.databricks.direct_result.scale_for_cloudfetch`,
+  default off) and explicit `adbc.databricks.direct_result.max_bytes` override to avoid 1-link initial
+  CloudFetch download stalls.
+
 ## [1.1.11] - 2026-10-06
 
 ### Fixed

@@ -114,6 +114,38 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         }
 
         [Theory]
+        [InlineData("true", true)]
+        [InlineData("false", true)]
+        [InlineData("TRUE", true)]
+        [InlineData("null", false)]
+        [InlineData("", false)]
+        [InlineData("yes", false)]
+        [InlineData("1", false)]
+        public void ScaleDirectResultMaxBytesForCloudFetch_IsValidatedAsBoolean(string value, bool expected)
+        {
+            Assert.Equal(expected, FeatureFlagValueValidator.IsAcceptable(DatabricksParameters.ScaleDirectResultMaxBytesForCloudFetch, value));
+        }
+
+        [Theory]
+        [InlineData("10485760", true)]
+        [InlineData("80MB", true)]
+        [InlineData("1024KB", true)]
+        [InlineData("1GB", true)]
+        [InlineData("100B", true)]
+        [InlineData("0", false)]
+        [InlineData("-1", false)]
+        [InlineData("-10MB", false)]
+        [InlineData("null", false)]
+        [InlineData("", false)]
+        [InlineData("notanumber", false)]
+        [InlineData("999999999999GB", false)]
+        public void DirectResultMaxBytes_IsValidatedAsPositiveByteSize(string value, bool expected)
+        {
+            Assert.Equal(expected, FeatureFlagValueValidator.IsAcceptable(DatabricksParameters.DirectResultMaxBytes, value));
+            Assert.Equal(expected, FeatureFlagValueValidator.IsAcceptable(DatabricksParameters.DirectResultMaxBytes.ToUpperInvariant(), value));
+        }
+
+        [Theory]
         [InlineData("null")]
         [InlineData("garbage")]
         [InlineData("")]

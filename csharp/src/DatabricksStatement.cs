@@ -546,7 +546,7 @@ namespace AdbcDrivers.Databricks
             statement.MaxBytesPerFile = maxBytesPerFile;
             statement.RunAsync = RunAsyncOverride ?? runAsyncInThrift;
 
-            Connection.TrySetGetDirectResults(statement);
+            ((DatabricksConnection)Connection).TrySetGetDirectResults(statement, maxBytesPerFetchRequest);
 
             // Set configuration overlay if any parameters were provided
             if (confOverlay != null && confOverlay.Count > 0)

@@ -105,6 +105,27 @@ namespace AdbcDrivers.Databricks
         public const string EnableDirectResults = "adbc.databricks.enable_direct_results";
 
         /// <summary>
+        /// Maximum bytes requested in Thrift <c>GetDirectResults</c>.
+        /// Supports optional unit suffixes (B, KB, MB, GB) and must be positive (0 is rejected because
+        /// the server returns an empty direct result set with <c>HasMoreRows=true</c>).
+        /// Default value is 10MB if not specified. When explicitly set, takes precedence over
+        /// <see cref="ScaleDirectResultMaxBytesForCloudFetch"/>.
+        /// </summary>
+        [FeatureFlagType(FeatureFlagValueKind.PositiveByteSize)]
+        public const string DirectResultMaxBytes = "adbc.databricks.direct_result.max_bytes";
+
+        /// <summary>
+        /// Opt-in flag (default false) to scale Thrift <c>GetDirectResults.MaxBytes</c> for CloudFetch
+        /// <c>ExecuteStatement</c> requests (<c>CanDownloadResult == true</c>) to
+        /// <c>clamp((ParallelDownloads + 1) * MaxBytesPerFile, 10MB, MaxBytesPerFetchRequest)</c>.
+        /// Eliminates 1-link initial download starvation without bloating metadata or non-CloudFetch
+        /// requests (which stay at 10MB) and without incurring unnecessary synchronous URL-signing cost.
+        /// Ignored when <see cref="DirectResultMaxBytes"/> is explicitly configured.
+        /// </summary>
+        [FeatureFlagType(FeatureFlagValueKind.Boolean)]
+        public const string ScaleDirectResultMaxBytesForCloudFetch = "adbc.databricks.direct_result.scale_for_cloudfetch";
+
+        /// <summary>
         /// Whether to apply service side properties (SSP) with queries. If false, SSP will be applied
         /// by setting the Thrift configuration when the session is opened.
         /// Default value is false if not specified.

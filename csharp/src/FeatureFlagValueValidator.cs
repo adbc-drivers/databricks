@@ -33,6 +33,7 @@ namespace AdbcDrivers.Databricks
         PositiveInt,
         Long,
         PositiveLong,
+        PositiveByteSize,
     }
 
     /// <summary>
@@ -79,7 +80,7 @@ namespace AdbcDrivers.Databricks
 
         private static IReadOnlyDictionary<string, FeatureFlagValueKind> BuildRegistry()
         {
-            var map = new Dictionary<string, FeatureFlagValueKind>();
+            var map = new Dictionary<string, FeatureFlagValueKind>(StringComparer.OrdinalIgnoreCase);
 
             // Auto-register every DatabricksParameters constant annotated with [FeatureFlagType].
             foreach (var field in typeof(DatabricksParameters).GetFields(BindingFlags.Public | BindingFlags.Static))
@@ -137,6 +138,19 @@ namespace AdbcDrivers.Databricks
                     return long.TryParse(value, out _);
                 case FeatureFlagValueKind.PositiveLong:
                     return long.TryParse(value, out long l) && l > 0;
+                case FeatureFlagValueKind.PositiveByteSize:
+                    if (string.IsNullOrWhiteSpace(value))
+                    {
+                        return false;
+                    }
+                    try
+                    {
+                        return DatabricksConnection.ParseBytesWithUnits(value!) > 0;
+                    }
+                    catch (FormatException)
+                    {
+                        return false;
+                    }
                 default:
                     return true;
             }
