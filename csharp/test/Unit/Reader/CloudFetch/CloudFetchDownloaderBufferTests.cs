@@ -20,7 +20,6 @@ using System.Collections.Concurrent;
 using System.IO;
 using System.Net;
 using System.Net.Http;
-using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using AdbcDrivers.Databricks.Reader.CloudFetch;
@@ -88,7 +87,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
         }
 
         [Fact]
-        public async Task Download_RetryAfterDisposeFailureRejectsPartialResponse()
+        public async Task Download_RetryAfterPostReadDisposeFailureDiscardsPriorBody()
         {
             byte[] body = Compress(Payload(300_000));
             byte[] partial = Compress(Payload(9_000));
@@ -115,6 +114,33 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
             Assert.Contains("Error decompressing data", error.Message);
             Assert.Equal(1, fixture.RequestCount);
             Assert.Equal(0, fixture.Manager.SmallPoolInUseSize);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task Download_RetryReleasesStagingBeforeBackoff(bool failOnDispose)
+        {
+            byte[] body = Compress(Payload(300_000));
+            using var cancellation = new CancellationTokenSource();
+            using var fixture = new DownloadFixture(_ => new BodyStream(body,
+                failAfter: failOnDispose ? int.MaxValue : 150_000, throwOnDispose: failOnDispose), retryDelayMs: 30_000);
+            using DownloadResult result = fixture.CreateResult();
+            var released = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            fixture.Manager.StreamDisposed += (_, _) => released.TrySetResult(true);
+
+            Task download = fixture.DownloadAsync(result, cancellation.Token);
+            try
+            {
+                Assert.Same(released.Task, await Task.WhenAny(released.Task, Task.Delay(TimeSpan.FromSeconds(3))));
+                Assert.True(SpinWait.SpinUntil(() => fixture.Manager.SmallPoolInUseSize == 0, TimeSpan.FromSeconds(1)));
+                Assert.Equal(1, fixture.RequestCount);
+            }
+            finally
+            {
+                cancellation.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => download);
+            }
         }
 
         [Fact]
@@ -207,7 +233,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
             private readonly Mock<ICloudFetchMemoryBufferManager> _memory = new();
             private int _requestCount;
 
-            public DownloadFixture(Func<int, Stream> response, long? contentLength = null, bool compressed = true)
+            public DownloadFixture(Func<int, Stream> response, long? contentLength = null, bool compressed = true, int retryDelayMs = 1)
             {
                 _response = response;
                 _contentLength = contentLength;
@@ -220,7 +246,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
                         IsLz4Compressed = compressed,
                         ParallelDownloads = 3,
                         MaxRetries = 2,
-                        RetryDelayMs = 1,
+                        RetryDelayMs = retryDelayMs,
                         MemoryStreamManager = Manager,
                         Lz4BufferPool = ArrayPool<byte>.Create(4 * 1024 * 1024, 10)
                     });
@@ -234,8 +260,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
 
             public async Task DownloadAsync(DownloadResult result, CancellationToken cancellationToken = default)
             {
-                MethodInfo method = typeof(CloudFetchDownloader).GetMethod("DownloadFileAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
-                Task task = (Task)method.Invoke(_downloader, new object[] { result, cancellationToken })!;
+                Task task = _downloader.DownloadFileAsync(result, cancellationToken);
                 Assert.Same(task, await Task.WhenAny(task, Task.Delay(TimeSpan.FromSeconds(10))));
                 await task;
             }

@@ -77,6 +77,35 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 Lz4Utilities.DecompressLz4Async(input, _memoryManager, _bufferPool));
         }
 
+        [Fact]
+        public async Task DecompressLz4Async_NullInputIsRejectedBeforeAllocatingOutput()
+        {
+            bool outputCreated = false;
+            _memoryManager.StreamCreated += (_, _) => outputCreated = true;
+
+            ArgumentNullException error = await Assert.ThrowsAsync<ArgumentNullException>(() =>
+                Lz4Utilities.DecompressLz4Async(null!, _memoryManager, _bufferPool));
+
+            Assert.Equal("inputStream", error.ParamName);
+            Assert.False(outputCreated);
+        }
+
+        [Fact]
+        public async Task DecompressLz4Async_NonSeekableInputIsRejectedBeforeAllocatingOutput()
+        {
+            var input = new Mock<Stream>();
+            input.Setup(stream => stream.CanSeek).Returns(false);
+            bool outputCreated = false;
+            _memoryManager.StreamCreated += (_, _) => outputCreated = true;
+
+            ArgumentException error = await Assert.ThrowsAsync<ArgumentException>(() =>
+                Lz4Utilities.DecompressLz4Async(input.Object, _memoryManager, _bufferPool));
+
+            Assert.Equal("inputStream", error.ParamName);
+            Assert.False(outputCreated);
+            input.Verify(stream => stream.Close(), Times.Never);
+        }
+
         // ES-2356918: a CloudFetch file can be many concatenated LZ4 frames. K4os returns 0 from a read
         // that starts on a frame's end mark: after a read that filled the buffer exactly as a frame ended,
         // or at an empty frame. That 0 used to end the stream and drop every later frame.

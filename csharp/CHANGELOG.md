@@ -24,7 +24,7 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 
 - Reduce CPU use and allocations when returning complex values as JSON strings.
 - Reduce repeated string decoding when sorting native SEA table metadata (#826).
-- Reuse compressed CloudFetch response buffers to reduce allocations during large reads.
+- Reuse pooled buffers for compressed CloudFetch downloads to cut allocations and peak memory (#824).
 
 ## [1.2.0] - 2026-12-15
 
