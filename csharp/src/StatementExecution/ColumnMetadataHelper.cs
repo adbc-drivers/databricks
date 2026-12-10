@@ -86,28 +86,17 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
         internal static string GetBaseTypeName(string typeName)
         {
-            ReadOnlySpan<char> trimmed = typeName.AsSpan().Trim();
+            SplitLeadingToken(typeName, out ReadOnlySpan<char> trimmed, out ReadOnlySpan<char> token, out ReadOnlySpan<char> rest);
             if (trimmed.IsEmpty)
                 return string.Empty;
-
-            int tokenEnd = 0;
-            while (tokenEnd < trimmed.Length
-                && !char.IsWhiteSpace(trimmed[tokenEnd])
-                && trimmed[tokenEnd] != '('
-                && trimmed[tokenEnd] != '<')
-            {
-                tokenEnd++;
-            }
-
-            ReadOnlySpan<char> token = trimmed.Slice(0, tokenEnd);
-            ReadOnlySpan<char> rest = trimmed.Slice(tokenEnd);
 
             if (rest.IsEmpty)
             {
                 return NormalizeSimpleBaseTypeName(token);
             }
 
-            // Parameterized / qualified types matching SqlTypeNameParser rules without regex compilation.
+            // Parameterized / qualified types matching SqlTypeNameParser rules for ASCII type text
+            // without regex compilation.
             if (EqualsIgnoreCase(token, "DECIMAL") || EqualsIgnoreCase(token, "DEC") || EqualsIgnoreCase(token, "NUMERIC"))
             {
                 if (TryParseDecimalSuffix(rest, out _, out _))
@@ -136,21 +125,6 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 int pos = 0;
                 if (SkipWhitespace(rest, ref pos) > 0 && rest.Slice(pos).IndexOf('\n') < 0)
                     return "INTERVAL";
-            }
-            else if (EqualsIgnoreCase(token, "ARRAY"))
-            {
-                if (StartsWithTypeDelimiter(rest))
-                    return "ARRAY";
-            }
-            else if (EqualsIgnoreCase(token, "MAP"))
-            {
-                if (StartsWithTypeDelimiter(rest))
-                    return "MAP";
-            }
-            else if (EqualsIgnoreCase(token, "STRUCT"))
-            {
-                if (StartsWithTypeDelimiter(rest))
-                    return "STRUCT";
             }
 
             return StripBaseTypeName(trimmed);
@@ -341,7 +315,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
         private static int? GetParsedColumnSize(string typeName)
         {
-            return TryParseCharOrVarchar(typeName, out _, out int columnSize) ? columnSize : null;
+            return TryParseCharOrVarchar(typeName, out int columnSize) ? columnSize : null;
         }
 
         private static int GetIntervalSize(string typeName)
@@ -354,19 +328,32 @@ namespace AdbcDrivers.Databricks.StatementExecution
             return 4;
         }
 
+        private static void SplitLeadingToken(
+            string typeName,
+            out ReadOnlySpan<char> trimmed,
+            out ReadOnlySpan<char> token,
+            out ReadOnlySpan<char> rest)
+        {
+            trimmed = typeName.AsSpan().Trim();
+            int tokenEnd = 0;
+            while (tokenEnd < trimmed.Length
+                && !char.IsWhiteSpace(trimmed[tokenEnd])
+                && trimmed[tokenEnd] != '('
+                && trimmed[tokenEnd] != '<')
+            {
+                tokenEnd++;
+            }
+
+            token = trimmed.Slice(0, tokenEnd);
+            rest = trimmed.Slice(tokenEnd);
+        }
+
         private static bool TryParseDecimal(string typeName, out int precision, out int scale)
         {
             precision = SqlDecimalTypeParser.DecimalPrecisionDefault;
             scale = SqlDecimalTypeParser.DecimalScaleDefault;
 
-            ReadOnlySpan<char> trimmed = typeName.AsSpan().Trim();
-            int tokenEnd = 0;
-            while (tokenEnd < trimmed.Length && !char.IsWhiteSpace(trimmed[tokenEnd]) && trimmed[tokenEnd] != '(')
-            {
-                tokenEnd++;
-            }
-
-            ReadOnlySpan<char> token = trimmed.Slice(0, tokenEnd);
+            SplitLeadingToken(typeName, out _, out ReadOnlySpan<char> token, out ReadOnlySpan<char> rest);
             if (!EqualsIgnoreCase(token, "DECIMAL")
                 && !EqualsIgnoreCase(token, "DEC")
                 && !EqualsIgnoreCase(token, "NUMERIC"))
@@ -374,39 +361,25 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 return false;
             }
 
-            return TryParseDecimalSuffix(trimmed.Slice(tokenEnd), out precision, out scale);
+            return TryParseDecimalSuffix(rest, out precision, out scale);
         }
 
-        private static bool TryParseCharOrVarchar(string typeName, out string baseTypeName, out int columnSize)
+        private static bool TryParseCharOrVarchar(string typeName, out int columnSize)
         {
-            baseTypeName = string.Empty;
             columnSize = 0;
 
-            ReadOnlySpan<char> trimmed = typeName.AsSpan().Trim();
-            int tokenEnd = 0;
-            while (tokenEnd < trimmed.Length && !char.IsWhiteSpace(trimmed[tokenEnd]) && trimmed[tokenEnd] != '(')
-            {
-                tokenEnd++;
-            }
-
-            ReadOnlySpan<char> token = trimmed.Slice(0, tokenEnd);
+            SplitLeadingToken(typeName, out _, out ReadOnlySpan<char> token, out ReadOnlySpan<char> rest);
             int defaultSize;
             if (EqualsIgnoreCase(token, "CHAR") || EqualsIgnoreCase(token, "NCHAR"))
             {
-                baseTypeName = "CHAR";
                 defaultSize = CharColumnSizeDefault;
             }
-            else if (EqualsIgnoreCase(token, "STRING"))
-            {
-                baseTypeName = "STRING";
-                defaultSize = SqlVarcharTypeParser.VarcharColumnSizeDefault;
-            }
-            else if (EqualsIgnoreCase(token, "VARCHAR")
+            else if (EqualsIgnoreCase(token, "STRING")
+                || EqualsIgnoreCase(token, "VARCHAR")
                 || EqualsIgnoreCase(token, "LONGVARCHAR")
                 || EqualsIgnoreCase(token, "LONGNVARCHAR")
                 || EqualsIgnoreCase(token, "NVARCHAR"))
             {
-                baseTypeName = "VARCHAR";
                 defaultSize = SqlVarcharTypeParser.VarcharColumnSizeDefault;
             }
             else
@@ -414,7 +387,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 return false;
             }
 
-            return TryParseCharOrVarcharSuffix(trimmed.Slice(tokenEnd), defaultSize, out columnSize);
+            return TryParseCharOrVarcharSuffix(rest, defaultSize, out columnSize);
         }
 
         private static string NormalizeSimpleBaseTypeName(ReadOnlySpan<char> token)
@@ -521,7 +494,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
             pos++;
 
             SkipWhitespace(rest, ref pos);
-            if (!TryReadAsciiDigits(rest, ref pos, 1, 2, out precision))
+            if (!TryReadAsciiDigits(rest, ref pos, 1, 2, out precision, out bool hasPrecision) || !hasPrecision)
                 return false;
 
             SkipWhitespace(rest, ref pos);
@@ -529,7 +502,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
             {
                 pos++;
                 SkipWhitespace(rest, ref pos);
-                if (!TryReadAsciiDigits(rest, ref pos, 1, 2, out scale))
+                if (!TryReadAsciiDigits(rest, ref pos, 1, 2, out scale, out bool hasScale) || !hasScale)
                     return false;
                 SkipWhitespace(rest, ref pos);
             }
@@ -553,17 +526,10 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 hadParen = true;
                 pos++;
                 SkipWhitespace(rest, ref pos);
-                int digitStart = pos;
-                while (pos < rest.Length && rest[pos] >= '0' && rest[pos] <= '9')
-                {
-                    pos++;
-                }
-
-                int digitCount = pos - digitStart;
-                if (digitCount < 1 || digitCount > 10)
+                if (!TryReadAsciiDigits(rest, ref pos, 1, 10, out int parsedSize, out bool hasSize))
                     return false;
 
-                if (TryParseNonNegativeInt(rest.Slice(digitStart, digitCount), out int parsedSize))
+                if (hasSize)
                 {
                     columnSize = parsedSize;
                 }
@@ -609,14 +575,37 @@ namespace AdbcDrivers.Databricks.StatementExecution
             return pos - start;
         }
 
-        private static bool TryReadAsciiDigits(ReadOnlySpan<char> span, ref int pos, int minDigits, int maxDigits, out int value)
+        /// <summary>
+        /// Reads consecutive ASCII digits (<c>'0'</c>..<c>'9'</c>) starting at <paramref name="pos"/>.
+        /// Only ASCII digits are accepted (matching server-emitted SQL type text; non-ASCII Unicode
+        /// decimal digits are intentionally rejected). Returns <c>true</c> when the digit count is
+        /// within [<paramref name="minDigits"/>, <paramref name="maxDigits"/>]; sets
+        /// <paramref name="hasValue"/> to <c>false</c> if the value overflows <see cref="int.MaxValue"/>.
+        /// </summary>
+        internal static bool TryReadAsciiDigits(
+            ReadOnlySpan<char> span,
+            ref int pos,
+            int minDigits,
+            int maxDigits,
+            out int value,
+            out bool hasValue)
         {
             value = 0;
+            hasValue = false;
+
             int start = pos;
-            int result = 0;
+            long acc = 0;
+            bool overflow = false;
             while (pos < span.Length && span[pos] >= '0' && span[pos] <= '9')
             {
-                result = result * 10 + (span[pos] - '0');
+                if (!overflow)
+                {
+                    acc = acc * 10 + (span[pos] - '0');
+                    if (acc > int.MaxValue)
+                    {
+                        overflow = true;
+                    }
+                }
                 pos++;
             }
 
@@ -624,24 +613,11 @@ namespace AdbcDrivers.Databricks.StatementExecution
             if (count < minDigits || count > maxDigits)
                 return false;
 
-            value = result;
-            return true;
-        }
-
-        private static bool TryParseNonNegativeInt(ReadOnlySpan<char> digits, out int value)
-        {
-            long acc = 0;
-            for (int i = 0; i < digits.Length; i++)
+            if (!overflow)
             {
-                acc = acc * 10 + (digits[i] - '0');
-                if (acc > int.MaxValue)
-                {
-                    value = 0;
-                    return false;
-                }
+                value = (int)acc;
+                hasValue = true;
             }
-
-            value = (int)acc;
             return true;
         }
 
@@ -651,13 +627,6 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 || (c >= 'a' && c <= 'z')
                 || (c >= '0' && c <= '9')
                 || c == '_';
-        }
-
-        private static bool StartsWithTypeDelimiter(ReadOnlySpan<char> rest)
-        {
-            int pos = 0;
-            SkipWhitespace(rest, ref pos);
-            return pos < rest.Length && (rest[pos] == '<' || rest[pos] == '(');
         }
 
         private static bool EqualsIgnoreCase(ReadOnlySpan<char> span, string literal)

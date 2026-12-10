@@ -144,7 +144,10 @@ namespace AdbcDrivers.Databricks
 
         private static bool TryParseArrowDecimalPrecisionScale(string typeText, out int precision, out int scale)
         {
+            // Accepts ASCII digits only (matching server-emitted SQL type text).
+            // Precision/scale values that overflow Int32 return false and fall back to Decimal128(38, 18).
             const string Prefix = "DECIMAL(";
+            ReadOnlySpan<char> span = typeText.AsSpan();
             int searchFrom = 0;
             while (searchFrom < typeText.Length)
             {
@@ -153,7 +156,8 @@ namespace AdbcDrivers.Databricks
                     break;
 
                 int pos = idx + Prefix.Length;
-                if (TryReadUnsignedInt(typeText, ref pos, out int p)
+                if (ColumnMetadataHelper.TryReadAsciiDigits(span, ref pos, 1, int.MaxValue, out int p, out bool hasP)
+                    && hasP
                     && pos < typeText.Length
                     && typeText[pos] == ',')
                 {
@@ -162,7 +166,8 @@ namespace AdbcDrivers.Databricks
                     {
                         pos++;
                     }
-                    if (TryReadUnsignedInt(typeText, ref pos, out int s)
+                    if (ColumnMetadataHelper.TryReadAsciiDigits(span, ref pos, 1, int.MaxValue, out int s, out bool hasS)
+                        && hasS
                         && pos < typeText.Length
                         && typeText[pos] == ')')
                     {
@@ -178,31 +183,6 @@ namespace AdbcDrivers.Databricks
             precision = 0;
             scale = 0;
             return false;
-        }
-
-        private static bool TryReadUnsignedInt(string text, ref int pos, out int value)
-        {
-            int start = pos;
-            long acc = 0;
-            while (pos < text.Length && text[pos] >= '0' && text[pos] <= '9')
-            {
-                acc = acc * 10 + (text[pos] - '0');
-                if (acc > int.MaxValue)
-                {
-                    value = 0;
-                    return false;
-                }
-                pos++;
-            }
-
-            if (pos == start)
-            {
-                value = 0;
-                return false;
-            }
-
-            value = (int)acc;
-            return true;
         }
 
         private static IArrowType ParseSqlType(string s)

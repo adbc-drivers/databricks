@@ -32,7 +32,7 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 
 ### Performance
 
-- Parse SEA manifest SQL type names directly without runtime regex compilation in `ColumnMetadataHelper` and `ArrowTypeParser`
+- Reduce SEA connection-open and first-statement latency, and the per-statement cost of new parameterized column types, by parsing SQL type names without regex compilation (#839)
 
 ## [1.1.11] - 2026-10-06
 
