@@ -142,10 +142,6 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
         [InlineData(@"%\_123%", "foox123bar", false)]
         [InlineData("%123%", "foo123bar", true)]
         [InlineData("%123%", "foo12bar", false)]
-        [InlineData("%k%", "xx\u212Ayy", true)]
-        [InlineData("%K%", "xx\u212Ayy", true)]
-        [InlineData("%\u212A%", "xxKyy", true)]
-        [InlineData("%\u212A%", "xxkyy", true)]
         [InlineData("%a\nb%", "xxa\nbyy", true)]
         [InlineData("%a\nb%", "x\nxa\nbyy", false)]
         [InlineData("%a\nb%", "xxa\nb\nyy", false)]
@@ -225,6 +221,10 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
                     ("k%", "\u212A_prod"),
                     ("%k", "prod_\u212A"),
                     ("%k%", "prod_\u212A_cat"),
+                    ("%k%", "xx\u212Ayy"),
+                    ("%K%", "xx\u212Ayy"),
+                    ("%\u212A%", "xxKyy"),
+                    ("%\u212A%", "xxkyy"),
                     ("a%k%b", "a_\u212A_b"),
                     ("abk%", "AB\u212A_prod"),
                     ("%abk%", "xxAB\u212Ayy"),
@@ -320,6 +320,43 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
             }
 
             Assert.True(checkedPairs >= 3000, $"Expected >= 3000 fuzzed pairs, checked {checkedPairs}");
+
+            // Multi-star arm: 3-5 '%' wildcards on short inputs (<= 7 chars) so ReferenceRegexMatch stays fast
+            // while exercising MatchGeneral's multi-star backtracking paths thoroughly.
+            char[] multiStarAlphabet = { 'a', 'A', 'b', 'B', '_', '\\', '\n', '\r' };
+            int multiStarPairs = 0;
+            for (int p = 0; p < 150; p++)
+            {
+                int starCount = 3 + (p % 3); // 3, 4, or 5 '%'
+                StringBuilder sb = new StringBuilder();
+                for (int s = 0; s < starCount; s++)
+                {
+                    if (rng.Next(2) == 0)
+                    {
+                        sb.Append(multiStarAlphabet[rng.Next(multiStarAlphabet.Length)]);
+                    }
+                    sb.Append('%');
+                }
+                if (rng.Next(2) == 0)
+                {
+                    sb.Append(multiStarAlphabet[rng.Next(multiStarAlphabet.Length)]);
+                }
+
+                string pattern = sb.ToString();
+                CatalogFilter filter = CatalogFilter.Pattern(pattern);
+                for (int t = 0; t < 20; t++)
+                {
+                    string input = RandomString(multiStarAlphabet, 7);
+                    bool expected = ReferenceRegexMatch(pattern, input);
+                    bool actual = MetadataRowReader.MatchesCatalog(filter, input);
+                    Assert.True(
+                        expected == actual,
+                        $"Multi-star fuzz mismatch: pattern={Escape(pattern)} input={Escape(input)} expected={expected} actual={actual}");
+                    multiStarPairs++;
+                }
+            }
+
+            Assert.Equal(3000, multiStarPairs);
         }
 
         [Fact]
