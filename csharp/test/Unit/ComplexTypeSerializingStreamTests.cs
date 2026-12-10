@@ -533,7 +533,15 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             StringArray.Builder keys = (StringArray.Builder)builder.KeyBuilder;
             Int32Array.Builder values = (Int32Array.Builder)builder.ValueBuilder;
 
-            // Row 0: >1024 distinct string keys (fills cache to capacity 1024 and exercises fallback)
+            // Row 0: already non-decreasing cached keys with adjacent duplicates (including culture-equal soft hyphen)
+            builder.Append();
+            keys.Append("a"); values.Append(1);
+            keys.Append("a­"); values.Append(2);
+            keys.Append("b"); values.Append(3);
+            keys.Append("b"); values.Append(4);
+            keys.Append("c"); values.Append(5);
+
+            // Row 1: >1024 distinct string keys (fills cache to capacity 1024 and exercises fallback)
             builder.Append();
             for (int i = 1150; i >= 0; i--)
             {
@@ -541,7 +549,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 values.Append(i);
             }
 
-            // Row 1: keys > 64 bytes (bypasses cache) + empty string + embedded NUL + duplicate
+            // Row 2: keys > 64 bytes (bypasses cache) + empty string + embedded NUL + duplicate
             builder.Append();
             string longKeyA = new string('a', 70) + "1";
             string longKeyB = new string('b', 70) + "2";
@@ -552,15 +560,15 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             keys.Append("ab"); values.Append(5);
             keys.Append(longKeyA); values.Append(6);
 
-            // Row 2: single-entry null key after cache is full
+            // Row 3: single-entry null key after cache is full
             builder.Append();
             keys.AppendNull(); values.Append(7);
 
-            // Row 3: single-entry >64 byte key
+            // Row 4: single-entry >64 byte key
             builder.Append();
             keys.Append(longKeyB); values.Append(8);
 
-            // Row 4: >16 cached keys in unsorted order (exercises Span/Array.Sort on cached entries)
+            // Row 5: >16 cached keys in unsorted order (exercises Span/Array.Sort on cached entries)
             builder.Append();
             for (int i = 24; i >= 0; i--)
             {
