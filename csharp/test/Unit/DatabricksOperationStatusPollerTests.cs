@@ -67,6 +67,87 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         }
 
         [Fact]
+        public async Task FirstAndSubsequentHeartbeatsWaitForInterval()
+        {
+            TaskCompletionSource<double> firstPoll = new TaskCompletionSource<double>(TaskCreationOptions.RunContinuationsAsynchronously);
+            TaskCompletionSource<double> secondPoll = new TaskCompletionSource<double>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Stopwatch stopwatch = new Stopwatch();
+            int observedPolls = 0;
+            _mockClient.Setup(client => client.GetOperationStatus(It.IsAny<TGetOperationStatusReq>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new TGetOperationStatusResp { OperationState = TOperationState.RUNNING_STATE })
+                .Callback(() =>
+                {
+                    double elapsed = stopwatch.Elapsed.TotalMilliseconds;
+                    if (Interlocked.Increment(ref observedPolls) == 1)
+                    {
+                        firstPoll.TrySetResult(elapsed);
+                    }
+                    else
+                    {
+                        secondPoll.TrySetResult(elapsed);
+                    }
+                });
+
+            using DatabricksOperationStatusPoller poller = new DatabricksOperationStatusPoller(
+                _mockStatement.Object, _mockResponse.Object, _heartbeatIntervalSeconds);
+            stopwatch.Start();
+            poller.Start();
+            await WaitForSignal(secondPoll.Task);
+            poller.Dispose();
+
+            Assert.True(await firstPoll.Task >= 900, "The first heartbeat must wait for the configured interval.");
+            Assert.True(await secondPoll.Task - await firstPoll.Task >= 900, "Subsequent heartbeats must also wait for the configured interval.");
+        }
+
+        [Theory]
+        [InlineData("cancel")]
+        [InlineData("stop")]
+        [InlineData("dispose")]
+        public async Task ShutdownBeforeFirstHeartbeatDoesNotPoll(string shutdown)
+        {
+            TelemetrySessionContext sessionContext = new TelemetrySessionContext { SessionId = "test-session" };
+            StatementTelemetryContext telemetryContext = new StatementTelemetryContext(sessionContext);
+            using CancellationTokenSource cancellation = new CancellationTokenSource();
+            using ActivityTrace trace = new ActivityTrace(nameof(ShutdownBeforeFirstHeartbeatDoesNotPoll));
+            Mock<IActivityTracer> tracer = new Mock<IActivityTracer>();
+            tracer.Setup(item => item.Trace).Returns(trace);
+            int activities = 0;
+            using ActivityListener listener = new ActivityListener
+            {
+                ShouldListenTo = source => ReferenceEquals(source, trace.ActivitySource),
+                Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+                ActivityStopped = _ => Interlocked.Increment(ref activities)
+            };
+            ActivitySource.AddActivityListener(listener);
+            _mockClient.Setup(client => client.GetOperationStatus(It.IsAny<TGetOperationStatusReq>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new TGetOperationStatusResp { OperationState = TOperationState.RUNNING_STATE });
+
+            using DatabricksOperationStatusPoller poller = new DatabricksOperationStatusPoller(
+                _mockStatement.Object, _mockResponse.Object, heartbeatIntervalSeconds: 60,
+                activityTracer: tracer.Object, telemetryContext: telemetryContext);
+            poller.Start(cancellation.Token);
+            await Task.Delay(100);
+            switch (shutdown)
+            {
+                case "cancel":
+                    cancellation.Cancel();
+                    break;
+                case "stop":
+                    poller.Stop();
+                    break;
+                case "dispose":
+                    poller.Dispose();
+                    break;
+            }
+            poller.Dispose();
+
+            _mockClient.Verify(client => client.GetOperationStatus(It.IsAny<TGetOperationStatusReq>(), It.IsAny<CancellationToken>()), Times.Never);
+            Assert.Null(telemetryContext.PollCount);
+            Assert.Null(telemetryContext.PollLatencyMs);
+            Assert.Equal(0, Volatile.Read(ref activities));
+        }
+
+        [Fact]
         public async Task StartPollsOperationStatusAtInterval()
         {
             // Arrange

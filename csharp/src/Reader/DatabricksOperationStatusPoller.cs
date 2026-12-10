@@ -104,6 +104,16 @@ namespace AdbcDrivers.Databricks.Reader
 
             while (!cancellationToken.IsCancellationRequested && !shouldStop)
             {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(_heartbeatIntervalSeconds), cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    // Normal shutdown — don't let this propagate as an error through TraceActivityAsync
+                    break;
+                }
+
                 if (_activityTracer != null)
                 {
                     await _activityTracer.Trace.TraceActivityAsync(
@@ -113,19 +123,6 @@ namespace AdbcDrivers.Databricks.Reader
                 else
                 {
                     await PollOnceAsync(cancellationToken, null).ConfigureAwait(false);
-                }
-
-                if (shouldStop) break;
-
-                // Wait before next poll.
-                try
-                {
-                    await Task.Delay(TimeSpan.FromSeconds(_heartbeatIntervalSeconds), cancellationToken).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    // Normal shutdown — don't let this propagate as an error through TraceActivityAsync
-                    break;
                 }
             }
 
