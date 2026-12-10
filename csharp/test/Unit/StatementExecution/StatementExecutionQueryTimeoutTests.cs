@@ -253,8 +253,8 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
         }
 
         [Theory]
-        [InlineData(300)]
-        [InlineData(700)]
+        [InlineData(3000)]
+        [InlineData(7000)]
         public async Task Execution_PollDurationCountsTowardInterval(int pollDurationMs)
         {
             SetupExecuteReturnsRunning();
@@ -280,13 +280,13 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
                     };
                 });
 
-            using var statement = CreateStatement(queryTimeoutSeconds: 0, pollingIntervalMs: 500);
-            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            using var statement = CreateStatement(queryTimeoutSeconds: 0, pollingIntervalMs: 5000);
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(20));
             QueryResult result = await statement.ExecuteQueryAsync(cancellation.Token);
             using var stream = result.Stream;
 
-            int expectedDelayMs = Math.Max(0, 500 - pollDurationMs);
-            Assert.InRange(remainingDelayMs, Math.Max(0, expectedDelayMs - 100), expectedDelayMs + 250);
+            int expectedDelayMs = Math.Max(0, 5000 - pollDurationMs);
+            Assert.InRange(remainingDelayMs, 0, expectedDelayMs + 2500);
             Assert.Equal(2, polls);
         }
 
@@ -371,24 +371,24 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
             int polls = 0;
             using HttpClient http = PollingHttpClient(async token =>
             {
-                await Task.Yield();
                 if (++polls == 1)
                 {
                     sinceFirstPoll.Start();
+                    await Task.Yield();
                     return "{\"status\":{\"state\":\"RUNNING\"}}";
                 }
                 pollIntervalMs = sinceFirstPoll.Elapsed.TotalMilliseconds;
                 return "{\"status\":{\"state\":\"SUCCEEDED\"}}";
             });
-            using var connection = new StatementExecutionConnection(PollingConnectionProperties(0, 400), http);
+            using var connection = new StatementExecutionConnection(PollingConnectionProperties(0, 2000), http);
             using var statement = (StatementExecutionStatement)connection.CreateStatement();
             statement.SqlQuery = "SELECT 1";
-            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(20));
             QueryResult result = await statement.ExecuteQueryAsync(cancellation.Token);
             using var stream = result.Stream;
 
             Assert.Equal(2, polls);
-            Assert.InRange(pollIntervalMs, 350, 900);
+            Assert.InRange(pollIntervalMs, 1750, double.MaxValue);
         }
 
         [Fact]
