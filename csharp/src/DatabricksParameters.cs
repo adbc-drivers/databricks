@@ -569,6 +569,14 @@ namespace AdbcDrivers.Databricks
         /// </summary>
         [FeatureFlagType(FeatureFlagValueKind.Boolean)]
         public const string ScopeCurrentCatalog = "adbc.databricks.scope_current_catalog";
+
+        /// <summary>
+        /// Whether to trigger a one-time, non-blocking background warm-up of process-wide execution
+        /// and result-decoding metadata during connection open, overlapping with the session-open
+        /// network round trip. Default value is true; set to "false" to disable.
+        /// </summary>
+        [FeatureFlagType(FeatureFlagValueKind.Boolean)]
+        public const string ColdStartWarmup = "adbc.databricks.cold_start_warmup";
     }
 
     /// <summary>

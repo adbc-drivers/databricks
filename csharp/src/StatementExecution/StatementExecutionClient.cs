@@ -116,6 +116,27 @@ namespace AdbcDrivers.Databricks.StatementExecution
         };
 
         /// <summary>
+        /// Warms the Statement Execution API JSON serializer metadata cache using in-memory sample
+        /// payloads so first-statement execution avoids cold metadata construction on the critical path.
+        /// </summary>
+        internal static ExecuteStatementResponse? WarmUpJsonSerialization(byte[] sampleResponseJson)
+        {
+            ExecuteStatementRequest sampleRequest = new ExecuteStatementRequest
+            {
+                Statement = "SELECT 1",
+                WarehouseId = "w",
+                SessionId = "s",
+                SessionVersion = new SessionVersion { VersionId = 1 },
+                Disposition = "INLINE_OR_EXTERNAL_LINKS",
+                Format = "ARROW_STREAM",
+                ResultCompression = "LZ4_FRAME",
+                OnWaitTimeout = "CONTINUE",
+            };
+            _ = JsonSerializer.Serialize(sampleRequest, s_jsonOptions);
+            return JsonSerializer.Deserialize<ExecuteStatementResponse>(sampleResponseJson, s_jsonOptions);
+        }
+
+        /// <summary>
         /// Initializes a new instance of the <see cref="StatementExecutionClient"/> class.
         /// </summary>
         /// <param name="httpClient">The HTTP client to use for requests.</param>

@@ -98,6 +98,8 @@ namespace AdbcDrivers.Databricks
                 // Merge with environment config (DATABRICKS_CONFIG_FILE) and feature flags from server
                 mergedProperties = MergeWithEnvironmentConfigAndFeatureFlags(mergedProperties);
 
+                bool enableColdStartWarmup = ColdStartWarmup.IsWarmupEnabled(mergedProperties);
+
                 // Select the protocol and route to the right connection, applying the Reyden /
                 // Lakehouse-RT fallback (pre-check + Thrift-rejection interception). Extracted into a
                 // seam so the routing glue is unit-testable without a live warehouse (see
@@ -114,6 +116,10 @@ namespace AdbcDrivers.Databricks
                         new StatementExecutionConnection(props, this.RecyclableMemoryStreamManager, this.Lz4BufferPool),
                         seaConnection =>
                         {
+                            if (enableColdStartWarmup)
+                            {
+                                ColdStartWarmup.TriggerStatementExecutionWarmup();
+                            }
                             seaConnection.OpenAsync().Wait();
                             // When apply_ssp_with_queries=true, run post-open SET statements for each
                             // adbc.databricks.ssp_*. No-op when false (SSPs already in CreateSession.session_confs).
@@ -127,6 +133,10 @@ namespace AdbcDrivers.Databricks
                         new DatabricksConnection(props, this.RecyclableMemoryStreamManager, this.Lz4BufferPool),
                         thriftConnection =>
                         {
+                            if (enableColdStartWarmup)
+                            {
+                                ColdStartWarmup.TriggerSharedWarmup();
+                            }
                             thriftConnection.OpenAsync().Wait();
                             thriftConnection.ApplyServerSidePropertiesAsync().Wait();
                         });
