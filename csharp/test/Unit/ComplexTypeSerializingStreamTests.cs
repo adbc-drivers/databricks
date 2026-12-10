@@ -152,8 +152,6 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             Assert.Equal("{\"key1\":\"val \\\"quote\\\"\"}", await Serialize("MAP<STRING,STRING>", mb.Build()));
         }
 
-        // ----- helpers -----------------------------------------------------
-
         [Fact]
         public async Task NestedValues_MatchObjectSerializationIncludingNullsAndSlices()
         {
@@ -287,16 +285,22 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             await Assert.ThrowsAsync<ArgumentException>(() => Serialize("ARRAY<DOUBLE>", builder.Build()));
         }
 
-        [Fact]
-        public async Task NestedArrays_KeepTheSerializerDepthLimit()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task NestedArrays_KeepTheSerializerDepthLimit(bool nullLeaf)
         {
-            IArrowArray array = new Int32Array.Builder().Append(1).Build();
+            Int32Array.Builder values = new Int32Array.Builder();
+            if (nullLeaf) values.AppendNull();
+            else values.Append(1);
+            IArrowArray array = values.Build();
             for (int depth = 0; depth < 63; depth++)
                 array = new ListArray(new ListType(array.Data.DataType), 1,
                     new ArrowBuffer.Builder<int>().Append(0).Append(1).Build(), array, ArrowBuffer.Empty);
             await AssertMatchesReference(array, "ARRAY<nested>");
             using ListArray tooDeep = new ListArray(new ListType(array.Data.DataType), 1,
                 new ArrowBuffer.Builder<int>().Append(0).Append(1).Build(), array, ArrowBuffer.Empty);
+            Assert.Throws<JsonException>(() => JsonSerializer.Serialize(ReferenceValue(tooDeep, 0)));
             await Assert.ThrowsAsync<JsonException>(() => Serialize("ARRAY<nested>", tooDeep));
         }
 
@@ -327,6 +331,8 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             Assert.Null(await stream.ReadNextRecordBatchAsync());
         }
 
+        // ----- helpers -----------------------------------------------------
+
         private static async Task AssertMatchesReference(IArrowArray array, string sqlName)
         {
             JsonSerializerOptions options = new JsonSerializerOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
@@ -339,8 +345,12 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             Assert.IsType<StringType>(stream.Schema.GetFieldByIndex(0).DataType);
             for (int row = 0; row < array.Length; row++)
             {
-                string? expected = array.IsNull(row) ? null : JsonSerializer.Serialize(ReferenceValue(array, row), options);
-                Assert.Equal(expected, actual.GetString(row));
+                Assert.Equal(array.IsNull(row), actual.IsNull(row));
+                if (!array.IsNull(row))
+                {
+                    byte[] expected = JsonSerializer.SerializeToUtf8Bytes(ReferenceValue(array, row), options);
+                    Assert.Equal(expected, actual.GetBytes(row).ToArray());
+                }
             }
             Assert.Null(await stream.ReadNextRecordBatchAsync());
         }

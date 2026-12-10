@@ -72,6 +72,8 @@ namespace AdbcDrivers.Databricks
     /// </summary>
     internal sealed class ComplexTypeSerializingStream : IArrowArrayStream
     {
+        private const int MaxDepth = 64;
+
         // Use the relaxed encoder so complex-type values are serialized as data, not HTML:
         // a double quote becomes \" (not ") and non-ASCII / < > & are emitted verbatim
         // rather than \uXXXX-escaped. The output is still valid JSON; "unsafe" only refers to
@@ -145,7 +147,7 @@ namespace AdbcDrivers.Databricks
             using Utf8JsonWriter writer = new Utf8JsonWriter(buffer, new JsonWriterOptions
             {
                 Encoder = JsonOptions.Encoder,
-                MaxDepth = 64,
+                MaxDepth = MaxDepth,
             });
             for (int i = 0; i < array.Length; i++)
             {
@@ -189,13 +191,11 @@ namespace AdbcDrivers.Databricks
             };
             return (writer, index) =>
             {
+                ValidateDepth(writer);
                 if (array.IsNull(index))
                     writer.WriteNullValue();
                 else
-                {
-                    ValidateDepth(writer);
                     writeValue(writer, index);
-                }
             };
         }
 
@@ -272,8 +272,8 @@ namespace AdbcDrivers.Databricks
 
         private static void ValidateDepth(Utf8JsonWriter writer)
         {
-            if (writer.CurrentDepth >= 64)
-                throw new JsonException("The object depth exceeds the maximum allowed depth of 64.");
+            if (writer.CurrentDepth >= MaxDepth)
+                throw new JsonException($"The object depth exceeds the maximum allowed depth of {MaxDepth}.");
         }
 
         /// <summary>
