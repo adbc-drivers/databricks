@@ -639,7 +639,14 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch.StragglerDownload
         {
             if (Interlocked.CompareExchange(ref _disposed, 1, 0) == 0)
             {
-                _semaphore?.Release();
+                try
+                {
+                    _semaphore?.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Detector may already have been disposed while an in-flight download was unwinding.
+                }
             }
         }
 

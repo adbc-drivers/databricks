@@ -39,6 +39,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
         private Stream? _dataStream;
         private readonly object _lock = new object();
         private bool _isDisposed;
+        private bool _memoryReleased;
         private long _size;
         private string _fileUrl;
         private DateTime _expirationTime;
@@ -185,6 +186,11 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                 if (_isDisposed)
                 {
                     dataStream?.Dispose();
+                    if (size > 0 && !_memoryReleased)
+                    {
+                        _memoryReleased = true;
+                        _memoryManager.ReleaseMemory(size);
+                    }
                     return;
                 }
                 _dataStream = dataStream ?? throw new ArgumentNullException(nameof(dataStream));
@@ -223,8 +229,9 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                     _dataStream = null;
 
                     // Release memory back to the manager
-                    if (_size > 0)
+                    if (_size > 0 && !_memoryReleased)
                     {
+                        _memoryReleased = true;
                         _memoryManager.ReleaseMemory(_size);
                     }
                 }

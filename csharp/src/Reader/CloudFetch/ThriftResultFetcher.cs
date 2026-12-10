@@ -19,6 +19,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using AdbcDrivers.HiveServer2.Hive2;
 using Apache.Arrow.Adbc.Tracing;
@@ -59,7 +60,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
             TFetchResultsResp? initialResults,
             long batchSize,
             ICloudFetchMemoryBufferManager memoryManager,
-            BlockingCollection<IDownloadResult> downloadQueue,
+            Channel<IDownloadResult> downloadQueue,
             int expirationBufferSeconds = 60,
             IClock? clock = null)
             : base(memoryManager, downloadQueue)
@@ -90,7 +91,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
         }
 
         /// <inheritdoc />
-        protected override void ProcessInitialResultsAsync(CancellationToken cancellationToken)
+        protected override async Task ProcessInitialResultsAsync(CancellationToken cancellationToken)
         {
             // Get initial results from direct results or initial fetch response
             TFetchResultsResp fetchResults;
@@ -107,7 +108,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
             List<TSparkArrowResultLink> resultLinks = fetchResults.Results.ResultLinks;
 
             // Process all result links
-            long maxOffset = ProcessResultLinks(resultLinks, cancellationToken);
+            long maxOffset = await ProcessResultLinksAsync(resultLinks, cancellationToken).ConfigureAwait(false);
 
             // Update the start offset for the next fetch
             _startOffset = maxOffset;
@@ -212,7 +213,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                 List<TSparkArrowResultLink> resultLinks = response.Results.ResultLinks;
 
                 // Process all result links
-                long maxOffset = ProcessResultLinks(resultLinks, cancellationToken);
+                long maxOffset = await ProcessResultLinksAsync(resultLinks, cancellationToken).ConfigureAwait(false);
 
                 // Update the start offset for the next fetch
                 if (!offset.HasValue)  // Only update if this was a sequential fetch
@@ -230,7 +231,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
         /// <param name="resultLinks">The collection of Thrift result links to process.</param>
         /// <param name="cancellationToken">The cancellation token.</param>
         /// <returns>The maximum row offset encountered.</returns>
-        private long ProcessResultLinks(List<TSparkArrowResultLink> resultLinks, CancellationToken cancellationToken)
+        private async Task<long> ProcessResultLinksAsync(List<TSparkArrowResultLink> resultLinks, CancellationToken cancellationToken)
         {
             long maxOffset = 0;
 
@@ -240,7 +241,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                 var downloadResult = DownloadResult.FromThriftLink(_nextChunkIndex++, link, _memoryManager);
 
                 // Add to download queue and cache
-                _downloadQueue!.Add(downloadResult, cancellationToken);
+                await _downloadQueue.Writer.WriteAsync(downloadResult, cancellationToken).ConfigureAwait(false);
                 _urlsByOffset[link.StartRowOffset] = downloadResult;
 
                 // Track the maximum offset for future fetches

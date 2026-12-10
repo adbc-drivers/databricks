@@ -16,10 +16,10 @@
 
 using System;
 using System.Buffers;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Net.Http;
+using System.Threading.Channels;
 using AdbcDrivers.Databricks.StatementExecution;
 using AdbcDrivers.Databricks.Telemetry.TagDefinitions;
 using Apache.Arrow;
@@ -72,12 +72,8 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
 
             // Create shared resources
             var memoryManager = new CloudFetchMemoryBufferManager(config.MemoryBufferSizeMB);
-            var downloadQueue = new BlockingCollection<IDownloadResult>(
-                new ConcurrentQueue<IDownloadResult>(),
-                config.PrefetchCount * 2);
-            var resultQueue = new BlockingCollection<IDownloadResult>(
-                new ConcurrentQueue<IDownloadResult>(),
-                config.PrefetchCount * 2);
+            var downloadQueue = CreateBoundedQueue(config.PrefetchCount * 2);
+            var resultQueue = CreateBoundedQueue(config.PrefetchCount * 2);
 
             // Create the result fetcher with shared resources
             var resultFetcher = new ThriftResultFetcher(
@@ -172,12 +168,8 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
 
             // Create shared resources
             var memoryManager = new CloudFetchMemoryBufferManager(config.MemoryBufferSizeMB);
-            var downloadQueue = new BlockingCollection<IDownloadResult>(
-                new ConcurrentQueue<IDownloadResult>(),
-                config.PrefetchCount * 2);
-            var resultQueue = new BlockingCollection<IDownloadResult>(
-                new ConcurrentQueue<IDownloadResult>(),
-                config.PrefetchCount * 2);
+            var downloadQueue = CreateBoundedQueue(config.PrefetchCount * 2);
+            var resultQueue = CreateBoundedQueue(config.PrefetchCount * 2);
 
             // Create the result fetcher for Statement Execution API
             var resultFetcher = new StatementExecutionResultFetcher(
@@ -217,5 +209,11 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
             // The manifest contains the adjusted total row count that respects LIMIT queries.
             return new CloudFetchReader(statement, schema, response: null, downloadManager, totalExpectedRows: manifest.TotalRowCount, failOnRowCountMismatch: config.FailOnRowCountMismatch);
         }
+
+        private static Channel<IDownloadResult> CreateBoundedQueue(int capacity) =>
+            Channel.CreateBounded<IDownloadResult>(new BoundedChannelOptions(capacity)
+            {
+                FullMode = BoundedChannelFullMode.Wait
+            });
     }
 }

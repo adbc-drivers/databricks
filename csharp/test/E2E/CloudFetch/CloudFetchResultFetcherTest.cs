@@ -22,10 +22,10 @@
 */
 
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using AdbcDrivers.Databricks;
 using AdbcDrivers.Databricks.Reader.CloudFetch;
@@ -46,7 +46,7 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
         private readonly Mock<TCLIService.IAsync> _mockClient;
         private readonly MockClock _mockClock;
         private readonly CloudFetchResultFetcherWithMockClock _resultFetcher;
-        private readonly BlockingCollection<IDownloadResult> _downloadQueue;
+        private readonly Channel<IDownloadResult> _downloadQueue;
         private readonly Mock<ICloudFetchMemoryBufferManager> _mockMemoryManager;
 
         public CloudFetchResultFetcherTest()
@@ -61,7 +61,7 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
             _mockStatement.Setup(s => s.QueryTimeoutSeconds).Returns(30); // 30 seconds
 
             _mockClock = new MockClock();
-            _downloadQueue = new BlockingCollection<IDownloadResult>(new ConcurrentQueue<IDownloadResult>(), 10);
+            _downloadQueue = Channel.CreateBounded<IDownloadResult>(10);
             _mockMemoryManager = new Mock<ICloudFetchMemoryBufferManager>();
 
             _resultFetcher = new CloudFetchResultFetcherWithMockClock(
@@ -186,12 +186,12 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
 
             // Assert
             // The download queue should contain our result links
-            Assert.True(_downloadQueue.Count >= resultLinks.Count,
-                $"Expected at least {resultLinks.Count} items in queue, but found {_downloadQueue.Count}");
+            Assert.True(_downloadQueue.Reader.Count >= resultLinks.Count,
+                $"Expected at least {resultLinks.Count} items in queue, but found {_downloadQueue.Reader.Count}");
 
             // Take all items from the queue and verify they match our result links
             var downloadResults = new List<IDownloadResult>();
-            while (_downloadQueue.TryTake(out var result))
+            while (_downloadQueue.Reader.TryRead(out var result))
             {
                 // Skip the end of results guard
                 if (result == EndOfResultsGuard.Instance)
@@ -249,12 +249,12 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
 
             // Assert
             // The download queue should contain all result links (both batches)
-            Assert.True(_downloadQueue.Count >= firstBatchLinks.Count + secondBatchLinks.Count,
-                $"Expected at least {firstBatchLinks.Count + secondBatchLinks.Count} items in queue, but found {_downloadQueue.Count}");
+            Assert.True(_downloadQueue.Reader.Count >= firstBatchLinks.Count + secondBatchLinks.Count,
+                $"Expected at least {firstBatchLinks.Count + secondBatchLinks.Count} items in queue, but found {_downloadQueue.Reader.Count}");
 
             // Take all items from the queue
             var downloadResults = new List<IDownloadResult>();
-            while (_downloadQueue.TryTake(out var result))
+            while (_downloadQueue.Reader.TryRead(out var result))
             {
                 // Skip the end of results guard
                 if (result == EndOfResultsGuard.Instance)
@@ -290,7 +290,7 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
             // Assert
             // The download queue should be empty except for the end guard
             var nonGuardItems = new List<IDownloadResult>();
-            while (_downloadQueue.TryTake(out var result))
+            while (_downloadQueue.Reader.TryRead(out var result))
             {
                 if (result != EndOfResultsGuard.Instance)
                 {
@@ -330,7 +330,7 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
             Assert.IsType<InvalidOperationException>(_resultFetcher.Error);
 
             // The download queue should have the end guard
-            Assert.True(_downloadQueue.Count <= 1, "Expected at most 1 item (end guard) in queue");
+            Assert.True(_downloadQueue.Reader.Count <= 1, "Expected at most 1 item (end guard) in queue");
 
             // Cleanup
             await _resultFetcher.StopAsync();
@@ -547,12 +547,12 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
 
             // Assert
             // The download queue should contain our initial result links
-            Assert.True(_downloadQueue.Count >= initialResultLinks.Count,
-                $"Expected at least {initialResultLinks.Count} items in queue, but found {_downloadQueue.Count}");
+            Assert.True(_downloadQueue.Reader.Count >= initialResultLinks.Count,
+                $"Expected at least {initialResultLinks.Count} items in queue, but found {_downloadQueue.Reader.Count}");
 
             // Take all items from the queue and verify they match our initial result links
             var downloadResults = new List<IDownloadResult>();
-            while (_downloadQueue.TryTake(out var result))
+            while (_downloadQueue.Reader.TryRead(out var result))
             {
                 // Skip the end of results guard
                 if (result == EndOfResultsGuard.Instance)
@@ -610,12 +610,12 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
             // Assert
             // The download queue should contain both initial and additional result links
             var expectedCount = initialResultLinks.Count + additionalResultLinks.Count;
-            Assert.True(_downloadQueue.Count >= expectedCount,
-                $"Expected at least {expectedCount} items in queue, but found {_downloadQueue.Count}");
+            Assert.True(_downloadQueue.Reader.Count >= expectedCount,
+                $"Expected at least {expectedCount} items in queue, but found {_downloadQueue.Reader.Count}");
 
             // Take all items from the queue
             var downloadResults = new List<IDownloadResult>();
-            while (_downloadQueue.TryTake(out var result))
+            while (_downloadQueue.Reader.TryRead(out var result))
             {
                 // Skip the end of results guard
                 if (result == EndOfResultsGuard.Instance)
@@ -751,7 +751,7 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
             IHiveServer2Statement statement,
             IResponse response,
             ICloudFetchMemoryBufferManager memoryManager,
-            BlockingCollection<IDownloadResult> downloadQueue,
+            Channel<IDownloadResult> downloadQueue,
             long batchSize,
             IClock clock,
             int expirationBufferSeconds = 60)
@@ -764,7 +764,7 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
             IResponse response,
             TFetchResultsResp? initialResults,
             ICloudFetchMemoryBufferManager memoryManager,
-            BlockingCollection<IDownloadResult> downloadQueue,
+            Channel<IDownloadResult> downloadQueue,
             long batchSize,
             IClock clock,
             int expirationBufferSeconds = 60)

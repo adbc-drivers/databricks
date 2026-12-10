@@ -15,8 +15,8 @@
 */
 
 using System;
-using System.Collections.Concurrent;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using AdbcDrivers.Databricks;
 using AdbcDrivers.Databricks.Reader.CloudFetch;
@@ -55,8 +55,8 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
             mockDownloader.Setup(d => d.StopAsync()).Returns(Task.CompletedTask);
 
             var mockMemoryManager = new Mock<ICloudFetchMemoryBufferManager>();
-            var downloadQueue = new BlockingCollection<IDownloadResult>();
-            var resultQueue = new BlockingCollection<IDownloadResult>();
+            var downloadQueue = Channel.CreateUnbounded<IDownloadResult>();
+            var resultQueue = Channel.CreateUnbounded<IDownloadResult>();
             var config = new CloudFetchConfiguration();
 
             var manager = new CloudFetchDownloadManager(
@@ -78,8 +78,6 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
 
             // Cleanup
             await manager.StopAsync();
-            downloadQueue.Dispose();
-            resultQueue.Dispose();
         }
 
         /// <summary>
@@ -106,8 +104,8 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
             mockDownloader.Setup(d => d.StopAsync()).Returns(Task.CompletedTask);
 
             var mockMemoryManager = new Mock<ICloudFetchMemoryBufferManager>();
-            var downloadQueue = new BlockingCollection<IDownloadResult>();
-            var resultQueue = new BlockingCollection<IDownloadResult>();
+            var downloadQueue = Channel.CreateUnbounded<IDownloadResult>();
+            var resultQueue = Channel.CreateUnbounded<IDownloadResult>();
             var config = new CloudFetchConfiguration();
 
             var manager = new CloudFetchDownloadManager(
@@ -128,8 +126,6 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
 
             // Cleanup
             await manager.StopAsync();
-            downloadQueue.Dispose();
-            resultQueue.Dispose();
         }
 
         /// <summary>
@@ -159,8 +155,8 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
             mockDownloader.Setup(d => d.StopAsync()).Returns(Task.CompletedTask);
 
             var mockMemoryManager = new Mock<ICloudFetchMemoryBufferManager>();
-            var downloadQueue = new BlockingCollection<IDownloadResult>();
-            var resultQueue = new BlockingCollection<IDownloadResult>();
+            var downloadQueue = Channel.CreateUnbounded<IDownloadResult>();
+            var resultQueue = Channel.CreateUnbounded<IDownloadResult>();
             var config = new CloudFetchConfiguration();
 
             var manager = new CloudFetchDownloadManager(
@@ -181,8 +177,6 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
 
             // Cleanup
             await manager.StopAsync();
-            downloadQueue.Dispose();
-            resultQueue.Dispose();
         }
     }
 }

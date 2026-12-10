@@ -22,9 +22,9 @@
 */
 
 using System;
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using Apache.Arrow.Adbc;
 using Apache.Arrow.Adbc.Tracing;
@@ -39,8 +39,8 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
     internal sealed class CloudFetchDownloadManager : ICloudFetchDownloadManager
     {
         private readonly ICloudFetchMemoryBufferManager _memoryManager;
-        private readonly BlockingCollection<IDownloadResult> _downloadQueue;
-        private readonly BlockingCollection<IDownloadResult> _resultQueue;
+        private readonly Channel<IDownloadResult> _downloadQueue;
+        private readonly Channel<IDownloadResult> _resultQueue;
         private readonly ICloudFetchResultFetcher _resultFetcher;
         private readonly ICloudFetchDownloader _downloader;
         private bool _isDisposed;
@@ -61,8 +61,8 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
             ICloudFetchResultFetcher resultFetcher,
             ICloudFetchDownloader downloader,
             ICloudFetchMemoryBufferManager memoryManager,
-            BlockingCollection<IDownloadResult> downloadQueue,
-            BlockingCollection<IDownloadResult> resultQueue,
+            Channel<IDownloadResult> downloadQueue,
+            Channel<IDownloadResult> resultQueue,
             CloudFetchConfiguration config)
         {
             _resultFetcher = resultFetcher ?? throw new ArgumentNullException(nameof(resultFetcher));
@@ -75,7 +75,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
         }
 
         /// <inheritdoc />
-        public bool HasMoreResults => !_downloader.IsCompleted || !_resultQueue.IsCompleted;
+        public bool HasMoreResults => !_downloader.IsCompleted || !_resultQueue.Reader.Completion.IsCompleted;
 
         /// <inheritdoc />
         public async Task<IDownloadResult?> GetNextDownloadedFileAsync(CancellationToken cancellationToken)
@@ -180,23 +180,20 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
             _cancellationTokenSource?.Dispose();
             _cancellationTokenSource = null;
 
-            // Mark the queues as completed to release any waiting threads
-            _downloadQueue.CompleteAdding();
-            _resultQueue.CompleteAdding();
+            // Mark the queues as completed to release any waiting readers/writers
+            _downloadQueue.Writer.TryComplete();
+            _resultQueue.Writer.TryComplete();
 
             // Dispose any remaining results
-            foreach (var result in _resultQueue.GetConsumingEnumerable(CancellationToken.None))
+            while (_resultQueue.Reader.TryRead(out IDownloadResult? result))
             {
                 result.Dispose();
             }
 
-            foreach (var result in _downloadQueue.GetConsumingEnumerable(CancellationToken.None))
+            while (_downloadQueue.Reader.TryRead(out IDownloadResult? result))
             {
                 result.Dispose();
             }
-
-            _downloadQueue.Dispose();
-            _resultQueue.Dispose();
 
             _isDisposed = true;
         }

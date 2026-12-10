@@ -24,6 +24,7 @@ using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using AdbcDrivers.HiveServer2.Hive2;
 using AdbcDrivers.Databricks;
@@ -100,7 +101,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.CloudFetch
 
             for (long i = 0; i < 10; i++)
             {
-                downloadQueue.Add(CreateMockDownloadResult(i, 1024 * 1024).Object);
+                downloadQueue.Writer.TryWrite(CreateMockDownloadResult(i, 1024 * 1024).Object);
             }
 
             // Start a background task to consume results from the result queue
@@ -129,7 +130,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.CloudFetch
             Assert.True(downloadCancelledFlags.ContainsKey(9), "Slow download should be cancelled as straggler");
 
             // Cleanup
-            downloadQueue.Add(EndOfResultsGuard.Instance);
+            downloadQueue.Writer.TryWrite(EndOfResultsGuard.Instance);
             await downloader.StopAsync();
             consumerCts.Cancel(); // Cancel consumer task
             await consumerTask; // Wait for consumer to complete
@@ -156,7 +157,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.CloudFetch
 
             for (long i = 0; i < 10; i++)
             {
-                downloadQueue.Add(CreateMockDownloadResult(i, 1024 * 1024).Object);
+                downloadQueue.Writer.TryWrite(CreateMockDownloadResult(i, 1024 * 1024).Object);
             }
 
             // Add consumer task to drain result queue
@@ -183,7 +184,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.CloudFetch
             Assert.Empty(downloadCancelledFlags);
 
             // Cleanup
-            downloadQueue.Add(EndOfResultsGuard.Instance);
+            downloadQueue.Writer.TryWrite(EndOfResultsGuard.Instance);
             await downloader.StopAsync();
             consumerCts.Cancel();
             await consumerTask;
@@ -213,7 +214,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.CloudFetch
 
             for (long i = 0; i < 10; i++)
             {
-                downloadQueue.Add(CreateMockDownloadResult(i, 1024 * 1024).Object);
+                downloadQueue.Writer.TryWrite(CreateMockDownloadResult(i, 1024 * 1024).Object);
             }
 
             // Start a background task to consume results from the result queue
@@ -253,7 +254,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.CloudFetch
             {
                 completionSources[i].SetResult(true);
             }
-            downloadQueue.Add(EndOfResultsGuard.Instance);
+            downloadQueue.Writer.TryWrite(EndOfResultsGuard.Instance);
             await downloader.StopAsync();
             consumerCts.Cancel();
             await consumerTask;
@@ -286,7 +287,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.CloudFetch
 
             for (long i = 0; i < 10; i++)
             {
-                downloadQueue.Add(CreateMockDownloadResult(i, 1024 * 1024).Object);
+                downloadQueue.Writer.TryWrite(CreateMockDownloadResult(i, 1024 * 1024).Object);
             }
 
             // Start a background task to consume results from the result queue
@@ -314,7 +315,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.CloudFetch
             Assert.True(downloadCancelledFlags.Count >= 2, $"Expected >= 2 stragglers, got {downloadCancelledFlags.Count}");
 
             // Cleanup
-            downloadQueue.Add(EndOfResultsGuard.Instance);
+            downloadQueue.Writer.TryWrite(EndOfResultsGuard.Instance);
             await downloader.StopAsync();
             consumerCts.Cancel();
             await consumerTask;
@@ -367,7 +368,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.CloudFetch
             // Add 5 downloads
             for (long i = 0; i < 5; i++)
             {
-                downloadQueue.Add(CreateMockDownloadResult(i, 1024 * 1024).Object);
+                downloadQueue.Writer.TryWrite(CreateMockDownloadResult(i, 1024 * 1024).Object);
             }
 
             // Start consuming results
@@ -410,7 +411,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.CloudFetch
             Assert.Equal(0, overlaps);
 
             // Cleanup
-            downloadQueue.Add(EndOfResultsGuard.Instance);
+            downloadQueue.Writer.TryWrite(EndOfResultsGuard.Instance);
             await downloader.StopAsync();
             consumerCts.Cancel();
             await consumerTask;
@@ -452,9 +453,9 @@ namespace AdbcDrivers.Databricks.Tests.E2E.CloudFetch
             const int expectedCount = 5;
             for (long i = 0; i < expectedCount; i++)
             {
-                downloadQueue.Add(CreateMockDownloadResult(i, 1024 * 1024).Object);
+                downloadQueue.Writer.TryWrite(CreateMockDownloadResult(i, 1024 * 1024).Object);
             }
-            downloadQueue.Add(EndOfResultsGuard.Instance);
+            downloadQueue.Writer.TryWrite(EndOfResultsGuard.Instance);
 
             // Consume every delivered result until the end-of-results signal (null). Waiting
             // on the end signal instead of a fixed delay is what makes this deterministic:
@@ -507,7 +508,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.CloudFetch
 
             for (long i = 0; i < 7; i++)
             {
-                downloadQueue1.Add(CreateMockDownloadResult(i, 1024 * 1024).Object);
+                downloadQueue1.Writer.TryWrite(CreateMockDownloadResult(i, 1024 * 1024).Object);
             }
 
             // Start consuming results to unblock result queue
@@ -536,7 +537,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.CloudFetch
                 $"Batch 1 should detect at least 1 straggler to trigger fallback, got {downloadCancelledFlagsBatch1.Count}");
 
             // Cleanup batch 1
-            downloadQueue1.Add(EndOfResultsGuard.Instance);
+            downloadQueue1.Writer.TryWrite(EndOfResultsGuard.Instance);
             await downloader1.StopAsync();
             consumerCts1.Cancel();
             await consumerTask1;
@@ -563,7 +564,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.CloudFetch
 
             for (long i = 0; i < 7; i++)
             {
-                downloadQueue2.Add(CreateMockDownloadResult(i, 1024 * 1024).Object);
+                downloadQueue2.Writer.TryWrite(CreateMockDownloadResult(i, 1024 * 1024).Object);
             }
 
             // Start consuming results to unblock result queue
@@ -593,7 +594,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.CloudFetch
                 "Batch 2 should cancel slow downloads as stragglers (parallel mode behavior)");
 
             // Cleanup batch 2
-            downloadQueue2.Add(EndOfResultsGuard.Instance);
+            downloadQueue2.Writer.TryWrite(EndOfResultsGuard.Instance);
             await downloader2.StopAsync();
             consumerCts2.Cancel();
             await consumerTask2;
@@ -618,7 +619,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.CloudFetch
 
             for (long i = 0; i < 3; i++)
             {
-                downloadQueue.Add(CreateMockDownloadResult(i, 1024 * 1024).Object);
+                downloadQueue.Writer.TryWrite(CreateMockDownloadResult(i, 1024 * 1024).Object);
             }
 
             // Start a background task to consume results from the result queue
@@ -677,7 +678,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.CloudFetch
 
             for (long i = 0; i < 6; i++)
             {
-                downloadQueue.Add(CreateMockDownloadResult(i, 1024 * 1024).Object);
+                downloadQueue.Writer.TryWrite(CreateMockDownloadResult(i, 1024 * 1024).Object);
             }
 
             // Start consuming results to unblock result queue
@@ -707,7 +708,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.CloudFetch
             Assert.True(maxConcurrency.Value <= 4, $"Max concurrency should be close to limit of 3, got {maxConcurrency.Value}");
 
             // Cleanup
-            downloadQueue.Add(EndOfResultsGuard.Instance);
+            downloadQueue.Writer.TryWrite(EndOfResultsGuard.Instance);
             await downloader.StopAsync();
             consumerCts.Cancel();
             await consumerTask;
@@ -733,7 +734,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.CloudFetch
 
             for (long i = 0; i < 10; i++)
             {
-                downloadQueue.Add(CreateMockDownloadResult(i, 1024 * 1024).Object);
+                downloadQueue.Writer.TryWrite(CreateMockDownloadResult(i, 1024 * 1024).Object);
             }
 
             // Start a background task to consume results from the result queue
@@ -762,7 +763,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.CloudFetch
             Assert.True(hasRetries, "At least one download should be retried");
 
             // Cleanup
-            downloadQueue.Add(EndOfResultsGuard.Instance);
+            downloadQueue.Writer.TryWrite(EndOfResultsGuard.Instance);
             await downloader.StopAsync();
             consumerCts.Cancel();
             await consumerTask;
@@ -829,7 +830,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.CloudFetch
 
             for (long i = 0; i < 10; i++)
             {
-                downloadQueue.Add(CreateMockDownloadResult(i, 1024 * 1024).Object);
+                downloadQueue.Writer.TryWrite(CreateMockDownloadResult(i, 1024 * 1024).Object);
             }
 
             // Start a background task to consume results from the result queue
@@ -858,7 +859,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.CloudFetch
             Assert.Contains(9L, downloadCancelledFlags.Keys);
 
             // Cleanup
-            downloadQueue.Add(EndOfResultsGuard.Instance);
+            downloadQueue.Writer.TryWrite(EndOfResultsGuard.Instance);
             await downloader.StopAsync();
             consumerCts.Cancel();
             await consumerTask;
@@ -879,7 +880,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.CloudFetch
 
             for (long i = 0; i < 5; i++)
             {
-                downloadQueue.Add(CreateMockDownloadResult(i, 1024 * 1024).Object);
+                downloadQueue.Writer.TryWrite(CreateMockDownloadResult(i, 1024 * 1024).Object);
             }
 
             // Start a background task to consume results from the result queue
@@ -927,8 +928,8 @@ namespace AdbcDrivers.Databricks.Tests.E2E.CloudFetch
                 fastDelayMs: 20,
                 slowDelayMs: 2000);
 
-            var downloadQueue = new BlockingCollection<IDownloadResult>(new ConcurrentQueue<IDownloadResult>(), 100);
-            var resultQueue = new BlockingCollection<IDownloadResult>(new ConcurrentQueue<IDownloadResult>(), 100);
+            var downloadQueue = Channel.CreateBounded<IDownloadResult>(100);
+            var resultQueue = Channel.CreateBounded<IDownloadResult>(100);
 
             var mockMemoryManager = new Mock<ICloudFetchMemoryBufferManager>();
             mockMemoryManager.Setup(m => m.TryAcquireMemory(It.IsAny<long>())).Returns(true);
@@ -966,7 +967,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.CloudFetch
 
             for (long i = 0; i < 10; i++)
             {
-                downloadQueue.Add(CreateMockDownloadResult(i, 1024 * 1024).Object);
+                downloadQueue.Writer.TryWrite(CreateMockDownloadResult(i, 1024 * 1024).Object);
             }
 
             // Start a background task to consume results from the result queue
@@ -993,7 +994,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.CloudFetch
             Assert.Empty(downloadCancelledFlags);
 
             // Cleanup
-            downloadQueue.Add(EndOfResultsGuard.Instance);
+            downloadQueue.Writer.TryWrite(EndOfResultsGuard.Instance);
             await downloader.StopAsync();
             consumerCts.Cancel();
             await consumerTask;
@@ -1003,7 +1004,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.CloudFetch
 
         #region Helper Methods
 
-        private (CloudFetchDownloader downloader, BlockingCollection<IDownloadResult> downloadQueue, BlockingCollection<IDownloadResult> resultQueue)
+        private (CloudFetchDownloader downloader, Channel<IDownloadResult> downloadQueue, Channel<IDownloadResult> resultQueue)
             CreateDownloaderWithStragglerMitigation(
                 HttpMessageHandler httpMessageHandler,
                 int maxParallelDownloads = 5,
@@ -1013,8 +1014,8 @@ namespace AdbcDrivers.Databricks.Tests.E2E.CloudFetch
                 int maxStragglersBeforeFallback = 10,
                 bool synchronousFallbackEnabled = true)
         {
-            var downloadQueue = new BlockingCollection<IDownloadResult>(new ConcurrentQueue<IDownloadResult>(), 100);
-            var resultQueue = new BlockingCollection<IDownloadResult>(new ConcurrentQueue<IDownloadResult>(), 100);
+            var downloadQueue = Channel.CreateBounded<IDownloadResult>(100);
+            var resultQueue = Channel.CreateBounded<IDownloadResult>(100);
 
             var mockMemoryManager = new Mock<ICloudFetchMemoryBufferManager>();
             mockMemoryManager.Setup(m => m.TryAcquireMemory(It.IsAny<long>())).Returns(true);

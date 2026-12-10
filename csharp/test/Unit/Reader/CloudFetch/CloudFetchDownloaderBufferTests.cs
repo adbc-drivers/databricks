@@ -16,11 +16,11 @@
 
 using System;
 using System.Buffers;
-using System.Collections.Concurrent;
 using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using AdbcDrivers.Databricks.Reader.CloudFetch;
 using AdbcDrivers.HiveServer2.Hive2;
@@ -227,8 +227,8 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
             private readonly Func<int, Stream> _response;
             private readonly long? _contentLength;
             private readonly HttpClient _client;
-            private readonly BlockingCollection<IDownloadResult> _downloads = new();
-            private readonly BlockingCollection<IDownloadResult> _results = new();
+            private readonly Channel<IDownloadResult> _downloads = Channel.CreateBounded<IDownloadResult>(4);
+            private readonly Channel<IDownloadResult> _results = Channel.CreateBounded<IDownloadResult>(4);
             private readonly CloudFetchDownloader _downloader;
             private readonly Mock<ICloudFetchMemoryBufferManager> _memory = new();
             private int _requestCount;
@@ -280,8 +280,6 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
                 if (disposing)
                 {
                     _client.Dispose();
-                    _downloads.Dispose();
-                    _results.Dispose();
                 }
                 base.Dispose(disposing);
             }
