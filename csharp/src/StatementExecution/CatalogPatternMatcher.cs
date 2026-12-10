@@ -21,8 +21,10 @@ namespace AdbcDrivers.Databricks.StatementExecution
 {
     /// <summary>
     /// Pre-parsed SQL LIKE matcher for catalog pattern filtering.
-    /// Preserves the exact semantics of anchored case-insensitive invariant regex matching
-    /// (<c>^...$</c> without <c>Singleline</c>) in O(N*M) worst-case time with zero per-row allocations.
+    /// Matches anchored <c>^...$</c> (non-<c>Singleline</c>) <c>RegexOptions.CultureInvariant | RegexOptions.IgnoreCase</c>
+    /// semantics when the system ICU matches the runtime's Unicode version (on .NET 10 with ICU 74,
+    /// 10 Unicode 16 BMP code-point pairs differ between <see cref="char.ToLowerInvariant"/> and <c>Regex</c>),
+    /// running in O(N*M) worst-case time with zero per-row allocations.
     /// </summary>
     internal sealed class CatalogPatternMatcher
     {

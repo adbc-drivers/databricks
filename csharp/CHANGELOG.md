@@ -32,7 +32,7 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 
 ### Performance
 
-- Pre-compile SQL LIKE catalog patterns once per SEA metadata request instead of constructing a regex per row.
+- Pre-compile SQL LIKE catalog patterns once per SEA metadata request instead of constructing a regex per row, avoiding `RegexMatchTimeoutException` on multi-wildcard patterns (#834).
 
 ## [1.1.11] - 2026-10-06
 
