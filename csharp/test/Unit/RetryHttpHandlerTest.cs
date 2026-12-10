@@ -174,6 +174,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             CancellationCheckingStream source = new CancellationCheckingStream(cancellation);
             using HttpClient client = new HttpClient(new RetryHttpHandler(new CallbackHandler(async (request, token) =>
             {
+                source.ExpectedToken = token;
 #if NET8_0_OR_GREATER
                 if (useCancellationOverload)
                 {
@@ -198,6 +199,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         {
             private readonly CancellationTokenSource _cancellation;
             public bool CopyCalled { get; private set; }
+            public CancellationToken ExpectedToken { get; set; }
 
             public CancellationCheckingStream(CancellationTokenSource cancellation) : base(new byte[] { 1, 2, 3 })
             {
@@ -208,6 +210,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             {
                 CopyCalled = true;
                 Assert.True(cancellationToken.CanBeCanceled);
+                Assert.Equal(ExpectedToken, cancellationToken);
                 _cancellation.Cancel();
                 return Task.FromCanceled(cancellationToken);
             }
