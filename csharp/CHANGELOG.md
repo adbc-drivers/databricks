@@ -28,6 +28,7 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 ### Performance
 
 - Reduce CPU use and allocations when returning complex values as JSON strings.
+- Avoid UTF-16 transcoding, repeated map key collation, and intermediate buffer copies during complex-type JSON serialization.
 
 ### Fixed
 

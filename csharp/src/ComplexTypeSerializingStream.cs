@@ -15,8 +15,13 @@
 */
 
 using System;
+using System.Buffers;
+using System.Buffers.Text;
 using System.Collections.Generic;
-using System.IO;
+using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -25,6 +30,7 @@ using System.Threading.Tasks;
 using Apache.Arrow;
 using Apache.Arrow.Adbc.Extensions;
 using Apache.Arrow.Ipc;
+using Apache.Arrow.Memory;
 using Apache.Arrow.Types;
 using AdbcDrivers.Databricks.StatementExecution;
 
@@ -73,24 +79,39 @@ namespace AdbcDrivers.Databricks
     internal sealed class ComplexTypeSerializingStream : IArrowArrayStream
     {
         private const int MaxDepth = 64;
+        private const int MaxRetainedBufferBytes = 1 * 1024 * 1024;
 
         // Use the relaxed encoder so complex-type values are serialized as data, not HTML:
         // a double quote becomes \" (not ") and non-ASCII / < > & are emitted verbatim
         // rather than \uXXXX-escaped. The output is still valid JSON; "unsafe" only refers to
         // embedding directly in HTML, which is the consuming application's concern, not ours.
-        private static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions
+        private static readonly JsonSerializerOptions s_jsonOptions = new JsonSerializerOptions
         {
             Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
         };
 
+        private static readonly JsonWriterOptions s_writerOptions = new JsonWriterOptions
+        {
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+            MaxDepth = MaxDepth,
+        };
+
+        private static readonly byte[] s_nullUtf8 = new byte[] { (byte)'n', (byte)'u', (byte)'l', (byte)'l' };
+
         private readonly IArrowArrayStream _inner;
         private readonly Schema _schema;
         private readonly HashSet<int> _complexColumnIndices;
+        private readonly int[] _estimatedBytesPerRow;
+        private Utf8MapKeyCache? _mapKeyCache;
+        private ArrowUtf8BufferWriter? _utf8Writer;
+        private ArrowBuffer.Builder<byte>? _offsetBuilder;
+        private ArrowBuffer.Builder<byte>? _validityBuilder;
 
         public ComplexTypeSerializingStream(IArrowArrayStream inner)
         {
             _inner = inner ?? throw new ArgumentNullException(nameof(inner));
             _complexColumnIndices = DetectComplexColumns(inner.Schema);
+            _estimatedBytesPerRow = new int[inner.Schema.FieldsList.Count];
             // Flatten complex columns to StringType so the exposed schema matches the
             // string-serialized batches this stream produces. For SEA the inner schema
             // already has StringType for complex columns (manifest-driven), so this is a
@@ -119,7 +140,10 @@ namespace AdbcDrivers.Databricks
         {
             RecordBatch? batch = await _inner.ReadNextRecordBatchAsync(cancellationToken).ConfigureAwait(false);
             if (batch == null)
+            {
+                ReleaseScratchBuffers();
                 return null;
+            }
 
             if (_complexColumnIndices.Count == 0)
                 return batch;
@@ -127,154 +151,819 @@ namespace AdbcDrivers.Databricks
             return ConvertComplexColumns(batch);
         }
 
-        public void Dispose() => _inner.Dispose();
+        public void Dispose()
+        {
+            ReleaseScratchBuffers();
+            _inner.Dispose();
+        }
+
+        internal bool HasRetainedScratchState =>
+            _utf8Writer != null || _offsetBuilder != null || _validityBuilder != null || _mapKeyCache != null;
+
+        internal bool HasRetainedUtf8Writer => _utf8Writer != null;
+
+        internal int MapKeyCacheCount => _mapKeyCache?.Count ?? 0;
+
+        private void ReleaseScratchBuffers()
+        {
+            _utf8Writer = null;
+            _offsetBuilder = null;
+            _validityBuilder = null;
+            _mapKeyCache = null;
+        }
 
         private RecordBatch ConvertComplexColumns(RecordBatch batch)
         {
             IArrowArray[] arrays = new IArrowArray[batch.ColumnCount];
             for (int i = 0; i < batch.ColumnCount; i++)
             {
-                arrays[i] = _complexColumnIndices.Contains(i) ? SerializeToStringArray(batch.Column(i)) : batch.Column(i);
+                arrays[i] = _complexColumnIndices.Contains(i) ? SerializeToStringArray(batch.Column(i), i) : batch.Column(i);
             }
             return new RecordBatch(_schema, arrays, batch.Length);
         }
 
-        private static StringArray SerializeToStringArray(IArrowArray array)
+        private StringArray SerializeToStringArray(IArrowArray array, int columnIndex)
         {
-            StringArray.Builder builder = new StringArray.Builder();
-            Action<Utf8JsonWriter, int> writeValue = CreateValueWriter(array);
-            using MemoryStream buffer = new MemoryStream();
-            using Utf8JsonWriter writer = new Utf8JsonWriter(buffer, new JsonWriterOptions
+            int length = array.Length;
+            int offsetByteLength = checked((length + 1) * sizeof(int));
+            if (length == 0)
             {
-                Encoder = JsonOptions.Encoder,
-                MaxDepth = MaxDepth,
-            });
-            for (int i = 0; i < array.Length; i++)
+                ArrowBuffer emptyOffsets = new ArrowBuffer.Builder<int>(1).Append(0).Build(MemoryAllocator.Default.Value);
+                return new StringArray(0, emptyOffsets, ArrowBuffer.Empty, ArrowBuffer.Empty, 0, 0);
+            }
+
+            CultureInfo culture = CultureInfo.CurrentCulture;
+            BatchWriteContext context = new BatchWriteContext(
+                this,
+                culture,
+                culture.DateTimeFormat.Calendar is GregorianCalendar,
+                culture.NumberFormat.NegativeSign == "-");
+
+            Action<Utf8JsonWriter, int> writeValue = CreateValueWriter(array, context, checkNull: false);
+
+            long initialCapacityLong;
+            if (columnIndex < _estimatedBytesPerRow.Length && _estimatedBytesPerRow[columnIndex] > 0)
             {
-                if (array.IsNull(i))
-                    builder.AppendNull();
-                else
+                initialCapacityLong = (long)length * _estimatedBytesPerRow[columnIndex] + (length * 4L) + 256L;
+            }
+            else
+            {
+                initialCapacityLong = EstimateBatchBytes(array, 0) + 256L;
+            }
+            int initialCapacity = (int)Math.Max(256L, Math.Min(initialCapacityLong, 64L * 1024 * 1024));
+
+            bool mayHaveNulls = MayHaveNulls(array);
+            int bitmapByteLength = mayHaveNulls ? ((length + 7) >> 3) : 0;
+            int offsetPaddedLength = checked((offsetByteLength + 63) & ~63);
+            int bitmapPaddedLength = mayHaveNulls ? checked((bitmapByteLength + 63) & ~63) : 0;
+
+            ArrowUtf8BufferWriter bufferWriter = _utf8Writer ?? (_utf8Writer = new ArrowUtf8BufferWriter());
+            bufferWriter.Reset(initialCapacity);
+
+            ArrowBuffer.Builder<byte> offsetBuilder = _offsetBuilder ?? (_offsetBuilder = new ArrowBuffer.Builder<byte>());
+            offsetBuilder.Clear();
+            if (offsetBuilder.Capacity < offsetPaddedLength)
+            {
+                offsetBuilder.Reserve(offsetPaddedLength);
+            }
+
+            ArrowBuffer.Builder<byte>? validityBuilder = null;
+            if (mayHaveNulls)
+            {
+                validityBuilder = _validityBuilder ?? (_validityBuilder = new ArrowBuffer.Builder<byte>());
+                validityBuilder.Clear();
+                if (validityBuilder.Capacity < bitmapPaddedLength)
                 {
-                    buffer.SetLength(0);
-                    writer.Reset(buffer);
+                    validityBuilder.Reserve(bitmapPaddedLength);
+                }
+                validityBuilder.Span.Slice(0, bitmapPaddedLength).Clear();
+            }
+
+            using Utf8JsonWriter writer = new Utf8JsonWriter(bufferWriter, s_writerOptions);
+
+            int nullCount = 0;
+            Span<int> offsets = MemoryMarshal.Cast<byte, int>(offsetBuilder.Span.Slice(0, offsetByteLength));
+            offsets[0] = 0;
+
+            if (!mayHaveNulls)
+            {
+                for (int i = 0; i < length; i++)
+                {
+                    if (i > 0)
+                        writer.Reset();
                     writeValue(writer, i);
                     writer.Flush();
-                    builder.Append(new ReadOnlySpan<byte>(buffer.GetBuffer(), 0, checked((int)buffer.Length)));
+                    offsets[i + 1] = bufferWriter.WrittenCount;
                 }
             }
-            return builder.Build();
+            else
+            {
+                Span<byte> validitySpan = validityBuilder!.Span.Slice(0, bitmapByteLength);
+                bool writerUsed = false;
+                for (int i = 0; i < length; i++)
+                {
+                    if (array.IsNull(i))
+                    {
+                        nullCount++;
+                        offsets[i + 1] = bufferWriter.WrittenCount;
+                    }
+                    else
+                    {
+                        validitySpan[i >> 3] |= (byte)(1 << (i & 7));
+                        if (writerUsed)
+                            writer.Reset();
+                        else
+                            writerUsed = true;
+                        writeValue(writer, i);
+                        writer.Flush();
+                        offsets[i + 1] = bufferWriter.WrittenCount;
+                    }
+                }
+            }
+
+            int nonNullRows = length - nullCount;
+            if (nonNullRows > 0 && columnIndex < _estimatedBytesPerRow.Length)
+            {
+                int bytesPerRow = (bufferWriter.WrittenCount + nonNullRows - 1) / nonNullRows;
+                _estimatedBytesPerRow[columnIndex] = Math.Max(8, bytesPerRow);
+            }
+
+            MemoryAllocator allocator = MemoryAllocator.Default.Value;
+
+            if (offsetPaddedLength > offsetByteLength)
+            {
+                offsetBuilder.Span.Slice(offsetByteLength, offsetPaddedLength - offsetByteLength).Clear();
+            }
+            offsetBuilder.Resize(offsetPaddedLength);
+            ArrowBuffer offsetsBuffer = offsetBuilder.Build(allocator);
+            offsetBuilder.Clear();
+            if (offsetBuilder.Capacity > MaxRetainedBufferBytes)
+            {
+                _offsetBuilder = null;
+            }
+
+            ArrowBuffer dataBuffer = bufferWriter.BuildBuffer(allocator);
+            if (bufferWriter.Capacity > MaxRetainedBufferBytes)
+            {
+                _utf8Writer = null;
+            }
+
+            ArrowBuffer validityBuffer;
+            if (nullCount > 0)
+            {
+                validityBuilder!.Resize(bitmapPaddedLength);
+                validityBuffer = validityBuilder.Build(allocator);
+                validityBuilder.Clear();
+                if (validityBuilder.Capacity > MaxRetainedBufferBytes)
+                {
+                    _validityBuilder = null;
+                }
+            }
+            else
+            {
+                validityBuffer = ArrowBuffer.Empty;
+            }
+
+            return new StringArray(length, offsetsBuffer, dataBuffer, validityBuffer, nullCount, 0);
         }
 
-        private static Action<Utf8JsonWriter, int> CreateValueWriter(IArrowArray array)
+        private static long EstimateBatchBytes(IArrowArray array, int depth)
         {
-            Action<Utf8JsonWriter, int> writeValue = array switch
+            if (array.Length == 0 || depth > 8)
             {
-                ListArray list => CreateListWriter(list),
-                StructArray structure => CreateStructWriter(structure),
-                BooleanArray values => (writer, index) => writer.WriteBooleanValue(values.GetValue(index)!.Value),
-                Int8Array values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
-                Int16Array values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
-                Int32Array values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
-                Int64Array values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
-                UInt8Array values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
-                UInt16Array values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
-                UInt32Array values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
-                UInt64Array values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
-                FloatArray values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
-                DoubleArray values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
-                StringArray values => (writer, index) => writer.WriteStringValue(values.GetString(index)),
+                return 0;
+            }
+
+            switch (array)
+            {
+                case StringArray sa:
+                {
+                    ReadOnlySpan<int> offsets = sa.ValueOffsets;
+                    return (long)(offsets[sa.Length] - offsets[0]) + sa.Length * 3L;
+                }
+                case BinaryArray ba:
+                {
+                    ReadOnlySpan<int> offsets = ba.ValueOffsets;
+                    return ((long)(offsets[ba.Length] - offsets[0]) * 4L / 3L) + ba.Length * 4L;
+                }
+                case ListArray la:
+                {
+                    ReadOnlySpan<int> offsets = la.ValueOffsets;
+                    int totalElems = offsets[la.Length] - offsets[0];
+                    if (totalElems <= 0)
+                    {
+                        return la.Length * 2L;
+                    }
+                    long childEstimate = EstimateBatchBytes(la.Values, depth + 1);
+                    if (la.Values.Length > 0 && totalElems < la.Values.Length)
+                    {
+                        childEstimate = (childEstimate * totalElems) / la.Values.Length;
+                    }
+                    return childEstimate + la.Length * 3L + totalElems;
+                }
+                case StructArray st:
+                {
+                    StructType type = (StructType)st.Data.DataType;
+                    long total = st.Length * 2L;
+                    for (int f = 0; f < type.Fields.Count; f++)
+                    {
+                        total += (long)st.Length * (type.Fields[f].Name.Length + 4L);
+                        total += EstimateBatchBytes(st.Fields[f], depth + 1);
+                    }
+                    return total;
+                }
+                case DoubleArray:
+                    return array.Length * 18L;
+                case Date32Array:
+                    return array.Length * 12L;
+                case Decimal128Array:
+                case Decimal256Array:
+                    return array.Length * 16L;
+                default:
+                    return array.Length * 8L;
+            }
+        }
+
+        private Utf8MapKeyCache GetMapKeyCache(CompareInfo compareInfo)
+        {
+            Utf8MapKeyCache cache = _mapKeyCache ?? (_mapKeyCache = new Utf8MapKeyCache());
+            cache.EnsureCulture(compareInfo);
+            return cache;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool MayHaveNulls(IArrowArray array) =>
+            array.NullCount != 0;
+
+        private static Action<Utf8JsonWriter, int> CreateValueWriter(
+            IArrowArray array,
+            BatchWriteContext context,
+            bool checkNull = true)
+        {
+            Action<Utf8JsonWriter, int> writeNonNull = array switch
+            {
+                ListArray list => CreateListWriter(list, context),
+                StructArray structure => CreateStructWriter(structure, context),
+                BooleanArray values => (writer, index) => writer.WriteBooleanValue(BitUtility.GetBit(values.ValueBuffer.Span, values.Offset + index)),
+                Int8Array values => (writer, index) => writer.WriteNumberValue(values.Values[index]),
+                Int16Array values => (writer, index) => writer.WriteNumberValue(values.Values[index]),
+                Int32Array values => (writer, index) => writer.WriteNumberValue(values.Values[index]),
+                Int64Array values => (writer, index) => writer.WriteNumberValue(values.Values[index]),
+                UInt8Array values => (writer, index) => writer.WriteNumberValue(values.Values[index]),
+                UInt16Array values => (writer, index) => writer.WriteNumberValue(values.Values[index]),
+                UInt32Array values => (writer, index) => writer.WriteNumberValue(values.Values[index]),
+                UInt64Array values => (writer, index) => writer.WriteNumberValue(values.Values[index]),
+                FloatArray values => (writer, index) => writer.WriteNumberValue(values.Values[index]),
+                DoubleArray values => (writer, index) => writer.WriteNumberValue(values.Values[index]),
+                StringArray values => (writer, index) => WriteUtf8StringValue(writer, values, index),
                 BinaryArray values => (writer, index) => writer.WriteBase64StringValue(values.GetBytes(index)),
                 Decimal128Array values => (writer, index) => writer.WriteRawValue(values.GetString(index)!),
                 Decimal256Array values => (writer, index) => writer.WriteRawValue(values.GetString(index)!),
-                Date32Array values => (writer, index) => writer.WriteStringValue(values.GetDateTime(index)?.ToString("yyyy-MM-dd")),
-                _ => (writer, index) => JsonSerializer.Serialize(writer, ToObject(array, index), JsonOptions),
+                Date32Array values => context.IsGregorianCalendar
+                    ? (writer, index) => WriteGregorianDateValue(writer, values.GetDateTime(index)!.Value)
+                    : (writer, index) => writer.WriteStringValue(values.GetDateTime(index)?.ToString("yyyy-MM-dd")),
+                _ => (writer, index) => JsonSerializer.Serialize(writer, ToObject(array, index), s_jsonOptions),
             };
+
+            if (!checkNull || !MayHaveNulls(array))
+            {
+                return writeNonNull;
+            }
+
             return (writer, index) =>
             {
-                ValidateDepth(writer);
                 if (array.IsNull(index))
                     writer.WriteNullValue();
                 else
-                    writeValue(writer, index);
+                    writeNonNull(writer, index);
             };
         }
 
-        private static Action<Utf8JsonWriter, int> CreateListWriter(ListArray array)
+        private static Action<Utf8JsonWriter, int> CreateStructFieldWriter(
+            JsonEncodedText name,
+            IArrowArray array,
+            BatchWriteContext context)
+        {
+            Action<Utf8JsonWriter, int>? writeNonNull = array switch
+            {
+                BooleanArray values => (writer, index) => writer.WriteBoolean(name, BitUtility.GetBit(values.ValueBuffer.Span, values.Offset + index)),
+                Int8Array values => (writer, index) => writer.WriteNumber(name, values.Values[index]),
+                Int16Array values => (writer, index) => writer.WriteNumber(name, values.Values[index]),
+                Int32Array values => (writer, index) => writer.WriteNumber(name, values.Values[index]),
+                Int64Array values => (writer, index) => writer.WriteNumber(name, values.Values[index]),
+                UInt8Array values => (writer, index) => writer.WriteNumber(name, values.Values[index]),
+                UInt16Array values => (writer, index) => writer.WriteNumber(name, values.Values[index]),
+                UInt32Array values => (writer, index) => writer.WriteNumber(name, values.Values[index]),
+                UInt64Array values => (writer, index) => writer.WriteNumber(name, values.Values[index]),
+                FloatArray values => (writer, index) => writer.WriteNumber(name, values.Values[index]),
+                DoubleArray values => (writer, index) => writer.WriteNumber(name, values.Values[index]),
+                StringArray values => (writer, index) => WriteUtf8StringProperty(writer, name, values, index),
+                BinaryArray values => (writer, index) => writer.WriteBase64String(name, values.GetBytes(index)),
+                Date32Array values when context.IsGregorianCalendar => (writer, index) => WriteGregorianDateProperty(writer, name, values.GetDateTime(index)!.Value),
+                _ => null,
+            };
+
+            if (writeNonNull != null)
+            {
+                if (!MayHaveNulls(array))
+                    return writeNonNull;
+
+                return (writer, index) =>
+                {
+                    if (array.IsNull(index))
+                        writer.WriteNull(name);
+                    else
+                        writeNonNull(writer, index);
+                };
+            }
+
+            Action<Utf8JsonWriter, int> writeValue = CreateValueWriter(array, context, checkNull: true);
+            return (writer, index) =>
+            {
+                writer.WritePropertyName(name);
+                writeValue(writer, index);
+            };
+        }
+
+        private static Action<Utf8JsonWriter, int> CreateListWriter(ListArray array, BatchWriteContext context)
         {
             if (array.Values is StructArray entries && IsMapStruct(entries))
-                return CreateMapWriter(array, entries);
+                return CreateMapWriter(array, entries, context);
 
-            Action<Utf8JsonWriter, int> writeElement = CreateValueWriter(array.Values);
+            return array.Values switch
+            {
+                Int32Array intValues => CreateTypedListWriter(array, intValues, new Int32ListElementWriter(intValues)),
+                Int64Array longValues => CreateTypedListWriter(array, longValues, new Int64ListElementWriter(longValues)),
+                DoubleArray doubleValues => CreateTypedListWriter(array, doubleValues, new DoubleListElementWriter(doubleValues)),
+                StringArray stringValues => CreateTypedListWriter(array, stringValues, new StringListElementWriter(stringValues)),
+                _ => CreateGenericListWriter(array, CreateValueWriter(array.Values, context, checkNull: true)),
+            };
+        }
+
+        private static Action<Utf8JsonWriter, int> CreateTypedListWriter<TElementWriter>(
+            ListArray array,
+            IArrowArray values,
+            TElementWriter elementWriter)
+            where TElementWriter : struct, IListElementWriter
+        {
+            bool elemHasNulls = MayHaveNulls(values);
             return (writer, index) =>
             {
                 writer.WriteStartArray();
-                int end = array.ValueOffsets[index + 1];
-                for (int element = array.ValueOffsets[index]; element < end; element++)
-                    writeElement(writer, element);
+                ReadOnlySpan<int> offsets = array.ValueOffsets;
+                int start = offsets[index];
+                int end = offsets[index + 1];
+                if (start < end)
+                {
+                    ValidateDepth(writer);
+                    if (!elemHasNulls)
+                    {
+                        elementWriter.WriteRange(writer, start, end);
+                    }
+                    else
+                    {
+                        elementWriter.WriteNullableRange(writer, start, end);
+                    }
+                }
                 writer.WriteEndArray();
             };
         }
 
-        private static Action<Utf8JsonWriter, int> CreateMapWriter(ListArray array, StructArray entries)
+        private static Action<Utf8JsonWriter, int> CreateGenericListWriter(
+            ListArray array,
+            Action<Utf8JsonWriter, int> writeElement)
         {
-            IArrowArray keys = entries.Fields[0];
-            Action<Utf8JsonWriter, int> writeElement = CreateValueWriter(entries.Fields[1]);
-            List<KeyValuePair<string, int>> sorted = new List<KeyValuePair<string, int>>();
-            Comparer<KeyValuePair<string, int>> comparer = Comparer<KeyValuePair<string, int>>.Create((left, right) =>
-            {
-                int comparison = Comparer<string>.Default.Compare(left.Key, right.Key);
-                return comparison != 0 ? comparison : left.Value.CompareTo(right.Value);
-            });
             return (writer, index) =>
             {
-                sorted.Clear();
-                int end = array.ValueOffsets[index + 1];
-                for (int element = array.ValueOffsets[index]; element < end; element++)
-                    sorted.Add(new KeyValuePair<string, int>(ToObject(keys, element)?.ToString() ?? "null", element));
-                sorted.Sort(comparer);
+                writer.WriteStartArray();
+                ReadOnlySpan<int> offsets = array.ValueOffsets;
+                int start = offsets[index];
+                int end = offsets[index + 1];
+                if (start < end)
+                {
+                    ValidateDepth(writer);
+                    for (int element = start; element < end; element++)
+                        writeElement(writer, element);
+                }
+                writer.WriteEndArray();
+            };
+        }
+
+        private static Action<Utf8JsonWriter, int> CreateMapWriter(
+            ListArray array,
+            StructArray entries,
+            BatchWriteContext context)
+        {
+            IArrowArray keys = entries.Fields[0];
+            Action<Utf8JsonWriter, int> writeElement = CreateValueWriter(entries.Fields[1], context, checkNull: true);
+            CompareInfo compareInfo = context.Culture.CompareInfo;
+
+            if (keys is StringArray stringKeys)
+            {
+                return CreateCachedMapWriter(array, new StringMapKeyReader(stringKeys), writeElement, context.Stream.GetMapKeyCache(compareInfo), compareInfo);
+            }
+
+            if (context.IsAsciiNegativeSign && keys is Int32Array int32Keys)
+            {
+                return CreateCachedMapWriter(array, new IntegerMapKeyReader(int32Keys, context.Culture), writeElement, context.Stream.GetMapKeyCache(compareInfo), compareInfo);
+            }
+
+            if (context.IsAsciiNegativeSign && keys is Int64Array int64Keys)
+            {
+                return CreateCachedMapWriter(array, new IntegerMapKeyReader(int64Keys, context.Culture), writeElement, context.Stream.GetMapKeyCache(compareInfo), compareInfo);
+            }
+
+            return CreateFallbackMapWriter(array, keys, writeElement, compareInfo);
+        }
+
+        private static Action<Utf8JsonWriter, int> CreateCachedMapWriter<TKeyReader>(
+            ListArray array,
+            TKeyReader keyReader,
+            Action<Utf8JsonWriter, int> writeElement,
+            Utf8MapKeyCache keyCache,
+            CompareInfo compareInfo)
+            where TKeyReader : struct, IMapKeyReader
+        {
+            MapEntry[] entryBuffer = new MapEntry[16];
+            List<KeyValuePair<string, int>>? fallbackSorted = null;
+            Comparison<KeyValuePair<string, int>>? fallbackComparison = null;
+
+            return (writer, index) =>
+            {
+                ReadOnlySpan<int> offsets = array.ValueOffsets;
+                int start = offsets[index];
+                int end = offsets[index + 1];
+                int count = end - start;
 
                 writer.WriteStartObject();
-                for (int element = 0; element < sorted.Count; element++)
+                if (count == 0)
                 {
-                    string key = sorted[element].Key;
-                    while (element + 1 < sorted.Count && Comparer<string>.Default.Compare(key, sorted[element + 1].Key) == 0)
-                        element++;
-                    writer.WritePropertyName(key);
-                    writeElement(writer, sorted[element].Value);
+                    writer.WriteEndObject();
+                    return;
+                }
+
+                ValidateDepth(writer);
+
+                Span<byte> scratch = stackalloc byte[24];
+                if (count == 1)
+                {
+                    if (keyReader.TryCacheKey(keyCache, start, scratch, out int slotIndex))
+                    {
+                        writer.WritePropertyName(keyCache.Slots[slotIndex].EncodedName);
+                    }
+                    else
+                    {
+                        keyReader.WritePropertyNameUncached(writer, start, scratch);
+                    }
+                    writeElement(writer, start);
+                    writer.WriteEndObject();
+                    return;
+                }
+
+                if (entryBuffer.Length < count)
+                {
+                    entryBuffer = new MapEntry[Math.Max(count, entryBuffer.Length * 2)];
+                }
+
+                bool allCached = true;
+                bool strictlySorted = true;
+                byte[]? prevSortKey = null;
+                CachedMapKey[] slots = keyCache.Slots;
+
+                for (int k = 0; k < count; k++)
+                {
+                    int element = start + k;
+                    if (!keyReader.TryCacheKey(keyCache, element, scratch, out int slotIndex))
+                    {
+                        allCached = false;
+                        break;
+                    }
+
+                    entryBuffer[k] = new MapEntry(slotIndex, element);
+                    byte[] sortKey = slots[slotIndex].SortKey;
+                    if (prevSortKey != null && strictlySorted && prevSortKey.AsSpan().SequenceCompareTo(sortKey) >= 0)
+                    {
+                        strictlySorted = false;
+                    }
+                    prevSortKey = sortKey;
+                }
+
+                if (allCached)
+                {
+                    WriteCachedMapEntries(writer, entryBuffer, count, strictlySorted, slots, writeElement);
+                }
+                else
+                {
+                    fallbackSorted ??= new List<KeyValuePair<string, int>>(count);
+                    fallbackComparison ??= CreateStringKeyComparison(compareInfo);
+                    fallbackSorted.Clear();
+                    for (int element = start; element < end; element++)
+                    {
+                        fallbackSorted.Add(new KeyValuePair<string, int>(keyReader.GetKeyString(element), element));
+                    }
+                    WriteFallbackSortedMapEntries(writer, fallbackSorted, fallbackComparison, compareInfo, writeElement);
+                }
+
+                writer.WriteEndObject();
+            };
+        }
+
+        private static Action<Utf8JsonWriter, int> CreateFallbackMapWriter(
+            ListArray array,
+            IArrowArray keys,
+            Action<Utf8JsonWriter, int> writeElement,
+            CompareInfo compareInfo)
+        {
+            List<KeyValuePair<string, int>> sorted = new List<KeyValuePair<string, int>>();
+            Comparison<KeyValuePair<string, int>> comparison = CreateStringKeyComparison(compareInfo);
+            return (writer, index) =>
+            {
+                ReadOnlySpan<int> offsets = array.ValueOffsets;
+                int start = offsets[index];
+                int end = offsets[index + 1];
+
+                writer.WriteStartObject();
+                if (start < end)
+                {
+                    ValidateDepth(writer);
+                    sorted.Clear();
+                    for (int element = start; element < end; element++)
+                        sorted.Add(new KeyValuePair<string, int>(ToObject(keys, element)?.ToString() ?? "null", element));
+                    WriteFallbackSortedMapEntries(writer, sorted, comparison, compareInfo, writeElement);
                 }
                 writer.WriteEndObject();
             };
         }
 
-        private static Action<Utf8JsonWriter, int> CreateStructWriter(StructArray array)
+        private static Comparison<KeyValuePair<string, int>> CreateStringKeyComparison(CompareInfo compareInfo) =>
+            (left, right) =>
+            {
+                int comparison = compareInfo.Compare(left.Key, right.Key, CompareOptions.None);
+                return comparison != 0 ? comparison : left.Value.CompareTo(right.Value);
+            };
+
+        private static void WriteCachedMapEntries(
+            Utf8JsonWriter writer,
+            MapEntry[] entries,
+            int count,
+            bool strictlySorted,
+            CachedMapKey[] slots,
+            Action<Utf8JsonWriter, int> writeElement)
+        {
+            if (strictlySorted)
+            {
+                for (int k = 0; k < count; k++)
+                {
+                    writer.WritePropertyName(slots[entries[k].SlotIndex].EncodedName);
+                    writeElement(writer, entries[k].ElementIndex);
+                }
+                return;
+            }
+
+            if (count <= 16)
+            {
+                for (int i = 1; i < count; i++)
+                {
+                    MapEntry current = entries[i];
+                    byte[] currentSortKey = slots[current.SlotIndex].SortKey;
+                    int j = i - 1;
+                    while (j >= 0)
+                    {
+                        MapEntry prev = entries[j];
+                        int cmp = slots[prev.SlotIndex].SortKey.AsSpan().SequenceCompareTo(currentSortKey);
+                        if (cmp < 0 || (cmp == 0 && prev.ElementIndex < current.ElementIndex))
+                            break;
+                        entries[j + 1] = prev;
+                        j--;
+                    }
+                    entries[j + 1] = current;
+                }
+            }
+            else
+            {
+#if NET8_0_OR_GREATER
+                entries.AsSpan(0, count).Sort(new CachedMapEntryComparer(slots));
+#else
+                System.Array.Sort(entries, 0, count, new CachedMapEntryComparer(slots));
+#endif
+            }
+
+            for (int k = 0; k < count; k++)
+            {
+                int firstSlot = entries[k].SlotIndex;
+                byte[] firstSortKey = slots[firstSlot].SortKey;
+                while (k + 1 < count && firstSortKey.AsSpan().SequenceEqual(slots[entries[k + 1].SlotIndex].SortKey))
+                    k++;
+                writer.WritePropertyName(slots[firstSlot].EncodedName);
+                writeElement(writer, entries[k].ElementIndex);
+            }
+        }
+
+        private static void WriteFallbackSortedMapEntries(
+            Utf8JsonWriter writer,
+            List<KeyValuePair<string, int>> sorted,
+            Comparison<KeyValuePair<string, int>> comparison,
+            CompareInfo compareInfo,
+            Action<Utf8JsonWriter, int> writeElement)
+        {
+            if (sorted.Count > 1)
+            {
+                sorted.Sort(comparison);
+            }
+
+            for (int element = 0; element < sorted.Count; element++)
+            {
+                string key = sorted[element].Key;
+                while (element + 1 < sorted.Count && compareInfo.Compare(key, sorted[element + 1].Key, CompareOptions.None) == 0)
+                    element++;
+                writer.WritePropertyName(key);
+                writeElement(writer, sorted[element].Value);
+            }
+        }
+
+        private static Action<Utf8JsonWriter, int> CreateStructWriter(StructArray array, BatchWriteContext context)
         {
             StructType type = (StructType)array.Data.DataType;
-            Dictionary<string, int> fieldIndices = new Dictionary<string, int>();
+            Dictionary<string, int> fieldIndices = new Dictionary<string, int>(type.Fields.Count);
             for (int field = 0; field < type.Fields.Count; field++)
                 fieldIndices[type.Fields[field].Name] = field;
 
-            List<(JsonEncodedText Name, Action<Utf8JsonWriter, int> Write)> fields =
-                new List<(JsonEncodedText, Action<Utf8JsonWriter, int>)>(fieldIndices.Count);
+            Action<Utf8JsonWriter, int>[] fieldWriters = new Action<Utf8JsonWriter, int>[fieldIndices.Count];
+            int idx = 0;
             foreach (KeyValuePair<string, int> field in fieldIndices)
-                fields.Add((JsonEncodedText.Encode(field.Key, JsonOptions.Encoder), CreateValueWriter(array.Fields[field.Value])));
+            {
+                JsonEncodedText encodedName = JsonEncodedText.Encode(field.Key, s_jsonOptions.Encoder);
+                fieldWriters[idx++] = CreateStructFieldWriter(encodedName, array.Fields[field.Value], context);
+            }
+
+            if (fieldWriters.Length == 0)
+            {
+                return (writer, _) =>
+                {
+                    writer.WriteStartObject();
+                    writer.WriteEndObject();
+                };
+            }
 
             return (writer, index) =>
             {
                 writer.WriteStartObject();
-                foreach ((JsonEncodedText name, Action<Utf8JsonWriter, int> write) in fields)
+                ValidateDepth(writer);
+                for (int f = 0; f < fieldWriters.Length; f++)
                 {
-                    writer.WritePropertyName(name);
-                    write(writer, index);
+                    fieldWriters[f](writer, index);
                 }
                 writer.WriteEndObject();
             };
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void WriteUtf8StringValue(Utf8JsonWriter writer, StringArray values, int index)
+        {
+            ReadOnlySpan<byte> utf8 = values.GetBytes(index);
+            if (IsValidUtf8(utf8))
+                writer.WriteStringValue(utf8);
+            else
+                writer.WriteStringValue(values.GetString(index));
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void WriteUtf8StringProperty(Utf8JsonWriter writer, JsonEncodedText name, StringArray values, int index)
+        {
+            ReadOnlySpan<byte> utf8 = values.GetBytes(index);
+            if (IsValidUtf8(utf8))
+                writer.WriteString(name, utf8);
+            else
+                writer.WriteString(name, values.GetString(index));
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void WriteUtf8PropertyName(Utf8JsonWriter writer, StringArray values, int index)
+        {
+            ReadOnlySpan<byte> utf8 = values.GetBytes(index);
+            if (IsValidUtf8(utf8))
+                writer.WritePropertyName(utf8);
+            else
+                writer.WritePropertyName(values.GetString(index));
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void WriteGregorianDateValue(Utf8JsonWriter writer, DateTime dt)
+        {
+            Span<byte> utf8 = stackalloc byte[10];
+            FormatGregorianDate(dt, utf8);
+            writer.WriteStringValue(utf8);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void WriteGregorianDateProperty(Utf8JsonWriter writer, JsonEncodedText name, DateTime dt)
+        {
+            Span<byte> utf8 = stackalloc byte[10];
+            FormatGregorianDate(dt, utf8);
+            writer.WriteString(name, utf8);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void FormatGregorianDate(DateTime dt, Span<byte> utf8)
+        {
+            int year = dt.Year;
+            int month = dt.Month;
+            int day = dt.Day;
+            utf8[0] = (byte)('0' + (year / 1000));
+            utf8[1] = (byte)('0' + ((year / 100) % 10));
+            utf8[2] = (byte)('0' + ((year / 10) % 10));
+            utf8[3] = (byte)('0' + (year % 10));
+            utf8[4] = (byte)'-';
+            utf8[5] = (byte)('0' + (month / 10));
+            utf8[6] = (byte)('0' + (month % 10));
+            utf8[7] = (byte)'-';
+            utf8[8] = (byte)('0' + (day / 10));
+            utf8[9] = (byte)('0' + (day % 10));
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool IsValidUtf8(ReadOnlySpan<byte> bytes)
+        {
+#if NET8_0_OR_GREATER
+            return System.Text.Unicode.Utf8.IsValid(bytes);
+#else
+            return IsValidUtf8Fallback(bytes);
+#endif
+        }
+
+        internal static bool IsValidUtf8Fallback(ReadOnlySpan<byte> bytes)
+        {
+            for (int i = 0; i < bytes.Length; i++)
+            {
+                if (bytes[i] >= 0x80)
+                    return IsValidUtf8Slow(bytes, i);
+            }
+            return true;
+        }
+
+        private static bool IsValidUtf8Slow(ReadOnlySpan<byte> bytes, int i)
+        {
+            int len = bytes.Length;
+            while (i < len)
+            {
+                byte b0 = bytes[i];
+                if (b0 < 0x80)
+                {
+                    i++;
+                    continue;
+                }
+                if (b0 >= 0xC2 && b0 <= 0xDF)
+                {
+                    if (i + 1 >= len || (bytes[i + 1] & 0xC0) != 0x80)
+                        return false;
+                    i += 2;
+                }
+                else if (b0 >= 0xE0 && b0 <= 0xEF)
+                {
+                    if (i + 2 >= len)
+                        return false;
+                    byte b1 = bytes[i + 1];
+                    byte b2 = bytes[i + 2];
+                    if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80)
+                        return false;
+                    if (b0 == 0xE0 && b1 < 0xA0)
+                        return false;
+                    if (b0 == 0xED && b1 >= 0xA0)
+                        return false;
+                    i += 3;
+                }
+                else if (b0 >= 0xF0 && b0 <= 0xF4)
+                {
+                    if (i + 3 >= len)
+                        return false;
+                    byte b1 = bytes[i + 1];
+                    byte b2 = bytes[i + 2];
+                    byte b3 = bytes[i + 3];
+                    if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80)
+                        return false;
+                    if (b0 == 0xF0 && b1 < 0x90)
+                        return false;
+                    if (b0 == 0xF4 && b1 >= 0x90)
+                        return false;
+                    i += 4;
+                }
+                else
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static void ValidateDepth(Utf8JsonWriter writer)
         {
             if (writer.CurrentDepth >= MaxDepth)
-                throw new JsonException($"The object depth exceeds the maximum allowed depth of {MaxDepth}.");
+                ThrowMaxDepth();
         }
+
+        private static void ThrowMaxDepth() =>
+            throw new JsonException($"The object depth exceeds the maximum allowed depth of {MaxDepth}.");
 
         /// <summary>
         /// Detects complex columns by inspecting the <c>Spark:DataType:SqlName</c> metadata
@@ -381,6 +1070,415 @@ namespace AdbcDrivers.Databricks
             for (int i = 0; i < type.Fields.Count; i++)
                 dict[type.Fields[i].Name] = ToObject(structArray.Fields[i], index);
             return dict;
+        }
+
+        private interface IListElementWriter
+        {
+            void WriteRange(Utf8JsonWriter writer, int start, int end);
+            void WriteNullableRange(Utf8JsonWriter writer, int start, int end);
+        }
+
+        private readonly struct Int32ListElementWriter : IListElementWriter
+        {
+            private readonly Int32Array _values;
+
+            public Int32ListElementWriter(Int32Array values) => _values = values;
+
+            public void WriteRange(Utf8JsonWriter writer, int start, int end)
+            {
+                ReadOnlySpan<int> span = _values.Values;
+                for (int i = start; i < end; i++) writer.WriteNumberValue(span[i]);
+            }
+
+            public void WriteNullableRange(Utf8JsonWriter writer, int start, int end)
+            {
+                ReadOnlySpan<int> span = _values.Values;
+                for (int i = start; i < end; i++)
+                {
+                    if (_values.IsNull(i)) writer.WriteNullValue();
+                    else writer.WriteNumberValue(span[i]);
+                }
+            }
+        }
+
+        private readonly struct Int64ListElementWriter : IListElementWriter
+        {
+            private readonly Int64Array _values;
+
+            public Int64ListElementWriter(Int64Array values) => _values = values;
+
+            public void WriteRange(Utf8JsonWriter writer, int start, int end)
+            {
+                ReadOnlySpan<long> span = _values.Values;
+                for (int i = start; i < end; i++) writer.WriteNumberValue(span[i]);
+            }
+
+            public void WriteNullableRange(Utf8JsonWriter writer, int start, int end)
+            {
+                ReadOnlySpan<long> span = _values.Values;
+                for (int i = start; i < end; i++)
+                {
+                    if (_values.IsNull(i)) writer.WriteNullValue();
+                    else writer.WriteNumberValue(span[i]);
+                }
+            }
+        }
+
+        private readonly struct DoubleListElementWriter : IListElementWriter
+        {
+            private readonly DoubleArray _values;
+
+            public DoubleListElementWriter(DoubleArray values) => _values = values;
+
+            public void WriteRange(Utf8JsonWriter writer, int start, int end)
+            {
+                ReadOnlySpan<double> span = _values.Values;
+                for (int i = start; i < end; i++) writer.WriteNumberValue(span[i]);
+            }
+
+            public void WriteNullableRange(Utf8JsonWriter writer, int start, int end)
+            {
+                ReadOnlySpan<double> span = _values.Values;
+                for (int i = start; i < end; i++)
+                {
+                    if (_values.IsNull(i)) writer.WriteNullValue();
+                    else writer.WriteNumberValue(span[i]);
+                }
+            }
+        }
+
+        private readonly struct StringListElementWriter : IListElementWriter
+        {
+            private readonly StringArray _values;
+
+            public StringListElementWriter(StringArray values) => _values = values;
+
+            public void WriteRange(Utf8JsonWriter writer, int start, int end)
+            {
+                for (int i = start; i < end; i++) WriteUtf8StringValue(writer, _values, i);
+            }
+
+            public void WriteNullableRange(Utf8JsonWriter writer, int start, int end)
+            {
+                for (int i = start; i < end; i++)
+                {
+                    if (_values.IsNull(i)) writer.WriteNullValue();
+                    else WriteUtf8StringValue(writer, _values, i);
+                }
+            }
+        }
+
+        private interface IMapKeyReader
+        {
+            bool TryCacheKey(Utf8MapKeyCache cache, int element, Span<byte> scratch, out int slotIndex);
+            void WritePropertyNameUncached(Utf8JsonWriter writer, int element, Span<byte> scratch);
+            string GetKeyString(int element);
+        }
+
+        private readonly struct StringMapKeyReader : IMapKeyReader
+        {
+            private readonly StringArray _keys;
+            private readonly bool _hasNulls;
+
+            public StringMapKeyReader(StringArray keys)
+            {
+                _keys = keys;
+                _hasNulls = MayHaveNulls(keys);
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public bool TryCacheKey(Utf8MapKeyCache cache, int element, Span<byte> scratch, out int slotIndex)
+            {
+                ReadOnlySpan<byte> keyBytes = (_hasNulls && _keys.IsNull(element)) ? s_nullUtf8 : _keys.GetBytes(element);
+                return cache.TryGetOrAdd(keyBytes, out slotIndex);
+            }
+
+            public void WritePropertyNameUncached(Utf8JsonWriter writer, int element, Span<byte> scratch)
+            {
+                if (_hasNulls && _keys.IsNull(element))
+                    writer.WritePropertyName(s_nullUtf8);
+                else
+                    WriteUtf8PropertyName(writer, _keys, element);
+            }
+
+            public string GetKeyString(int element) =>
+                (_hasNulls && _keys.IsNull(element)) ? "null" : _keys.GetString(element);
+        }
+
+        private readonly struct IntegerMapKeyReader : IMapKeyReader
+        {
+            private readonly IArrowArray _keys;
+            private readonly Int32Array? _int32Keys;
+            private readonly Int64Array? _int64Keys;
+            private readonly CultureInfo _culture;
+            private readonly bool _hasNulls;
+
+            public IntegerMapKeyReader(Int32Array keys, CultureInfo culture)
+            {
+                _keys = keys;
+                _int32Keys = keys;
+                _int64Keys = null;
+                _culture = culture;
+                _hasNulls = MayHaveNulls(keys);
+            }
+
+            public IntegerMapKeyReader(Int64Array keys, CultureInfo culture)
+            {
+                _keys = keys;
+                _int32Keys = null;
+                _int64Keys = keys;
+                _culture = culture;
+                _hasNulls = MayHaveNulls(keys);
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            private long GetValue(int element) =>
+                _int32Keys != null ? _int32Keys.Values[element] : _int64Keys!.Values[element];
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public bool TryCacheKey(Utf8MapKeyCache cache, int element, Span<byte> scratch, out int slotIndex)
+            {
+                if (_hasNulls && _keys.IsNull(element))
+                    return cache.TryGetOrAdd(s_nullUtf8, out slotIndex);
+                Utf8Formatter.TryFormat(GetValue(element), scratch, out int written);
+                return cache.TryGetOrAdd(scratch.Slice(0, written), out slotIndex);
+            }
+
+            public void WritePropertyNameUncached(Utf8JsonWriter writer, int element, Span<byte> scratch)
+            {
+                if (_hasNulls && _keys.IsNull(element))
+                {
+                    writer.WritePropertyName(s_nullUtf8);
+                }
+                else
+                {
+                    Utf8Formatter.TryFormat(GetValue(element), scratch, out int written);
+                    writer.WritePropertyName(scratch.Slice(0, written));
+                }
+            }
+
+            public string GetKeyString(int element) =>
+                (_hasNulls && _keys.IsNull(element)) ? "null" : GetValue(element).ToString(_culture);
+        }
+
+        private readonly struct BatchWriteContext
+        {
+            public readonly ComplexTypeSerializingStream Stream;
+            public readonly CultureInfo Culture;
+            public readonly bool IsGregorianCalendar;
+            public readonly bool IsAsciiNegativeSign;
+
+            public BatchWriteContext(
+                ComplexTypeSerializingStream stream,
+                CultureInfo culture,
+                bool isGregorianCalendar,
+                bool isAsciiNegativeSign)
+            {
+                Stream = stream;
+                Culture = culture;
+                IsGregorianCalendar = isGregorianCalendar;
+                IsAsciiNegativeSign = isAsciiNegativeSign;
+            }
+        }
+
+        private readonly struct MapEntry
+        {
+            public readonly int SlotIndex;
+            public readonly int ElementIndex;
+
+            public MapEntry(int slotIndex, int elementIndex)
+            {
+                SlotIndex = slotIndex;
+                ElementIndex = elementIndex;
+            }
+        }
+
+        private struct CachedMapKey
+        {
+            public int HashCode;
+            public byte[] Utf8Bytes;
+            public byte[] SortKey;
+            public JsonEncodedText EncodedName;
+        }
+
+        private readonly struct CachedMapEntryComparer : IComparer<MapEntry>
+        {
+            private readonly CachedMapKey[] _slots;
+
+            public CachedMapEntryComparer(CachedMapKey[] slots)
+            {
+                _slots = slots;
+            }
+
+            public int Compare(MapEntry left, MapEntry right)
+            {
+                int cmp = _slots[left.SlotIndex].SortKey.AsSpan().SequenceCompareTo(_slots[right.SlotIndex].SortKey);
+                return cmp != 0 ? cmp : left.ElementIndex.CompareTo(right.ElementIndex);
+            }
+        }
+
+        /// <summary>
+        /// Bounded open-addressed cache mapping raw UTF-8 map key bytes to their culture-specific
+        /// <see cref="SortKey"/> and pre-escaped <see cref="JsonEncodedText"/>, avoiding per-row
+        /// UTF-16 decoding and ICU collation calls for repeated map keys.
+        /// </summary>
+        private sealed class Utf8MapKeyCache
+        {
+            private const int TableCapacity = 2048;
+            private const int TableMask = TableCapacity - 1;
+            private const int MaxEntries = 1024;
+            private const int MaxCachedKeyBytes = 64;
+
+            private readonly CachedMapKey[] _slots = new CachedMapKey[TableCapacity];
+            private CompareInfo? _compareInfo;
+            private int _count;
+
+            public CachedMapKey[] Slots => _slots;
+
+            public int Count => _count;
+
+            public void EnsureCulture(CompareInfo compareInfo)
+            {
+                if (!ReferenceEquals(_compareInfo, compareInfo))
+                {
+                    if (_count > 0)
+                    {
+                        System.Array.Clear(_slots, 0, _slots.Length);
+                        _count = 0;
+                    }
+                    _compareInfo = compareInfo;
+                }
+            }
+
+            public bool TryGetOrAdd(ReadOnlySpan<byte> utf8Key, out int slotIndex)
+            {
+                if (utf8Key.Length > MaxCachedKeyBytes)
+                {
+                    slotIndex = -1;
+                    return false;
+                }
+
+                int hash = ComputeHash(utf8Key);
+                int idx = hash & TableMask;
+                for (int probes = 0; probes < TableCapacity; probes++)
+                {
+                    ref CachedMapKey entry = ref _slots[idx];
+                    if (entry.HashCode == 0)
+                    {
+                        if (_count >= MaxEntries)
+                        {
+                            slotIndex = -1;
+                            return false;
+                        }
+
+                        byte[] keyCopy = utf8Key.ToArray();
+                        string decoded = Encoding.UTF8.GetString(keyCopy, 0, keyCopy.Length);
+                        entry.HashCode = hash;
+                        entry.Utf8Bytes = keyCopy;
+                        entry.SortKey = _compareInfo!.GetSortKey(decoded, CompareOptions.None).KeyData;
+                        entry.EncodedName = JsonEncodedText.Encode(decoded, s_jsonOptions.Encoder);
+                        _count++;
+                        slotIndex = idx;
+                        return true;
+                    }
+
+                    if (entry.HashCode == hash && entry.Utf8Bytes.AsSpan().SequenceEqual(utf8Key))
+                    {
+                        slotIndex = idx;
+                        return true;
+                    }
+
+                    idx = (idx + 1) & TableMask;
+                }
+
+                slotIndex = -1;
+                return false;
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            private static int ComputeHash(ReadOnlySpan<byte> bytes)
+            {
+                uint hash = 2166136261u;
+                for (int i = 0; i < bytes.Length; i++)
+                {
+                    hash = (hash ^ bytes[i]) * 16777619u;
+                }
+                int signed = (int)hash;
+                return signed == 0 ? 1 : signed;
+            }
+        }
+
+        /// <summary>
+        /// Writes serialized UTF-8 JSON directly into a reusable <see cref="ArrowBuffer.Builder{Byte}"/>
+        /// and copies once into an exact-size 64-byte-aligned native Arrow buffer on batch completion.
+        /// </summary>
+        private sealed class ArrowUtf8BufferWriter : IBufferWriter<byte>
+        {
+            private readonly ArrowBuffer.Builder<byte> _builder = new ArrowBuffer.Builder<byte>();
+
+            public int WrittenCount => _builder.Length;
+
+            public int Capacity => _builder.Capacity;
+
+            public void Reset(int initialCapacity)
+            {
+                _builder.Clear();
+                if (_builder.Capacity < initialCapacity)
+                {
+                    _builder.Reserve(initialCapacity);
+                }
+            }
+
+            public void Advance(int count)
+            {
+                _builder.Resize(_builder.Length + count);
+            }
+
+            public Memory<byte> GetMemory(int sizeHint = 0)
+            {
+                EnsureCapacity(sizeHint);
+                return _builder.Memory.Slice(_builder.Length);
+            }
+
+            public Span<byte> GetSpan(int sizeHint = 0)
+            {
+                EnsureCapacity(sizeHint);
+                return _builder.Span.Slice(_builder.Length);
+            }
+
+            public ArrowBuffer BuildBuffer(MemoryAllocator allocator)
+            {
+                int written = _builder.Length;
+                if (written == 0)
+                {
+                    return ArrowBuffer.Empty;
+                }
+
+                int padded = checked((written + 63) & ~63);
+                if (padded > written)
+                {
+                    if (_builder.Capacity < padded)
+                    {
+                        _builder.Reserve(padded - written);
+                    }
+                    _builder.Span.Slice(written, padded - written).Clear();
+                    _builder.Resize(padded);
+                }
+
+                ArrowBuffer result = _builder.Build(allocator);
+                _builder.Clear();
+                return result;
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            private void EnsureCapacity(int sizeHint)
+            {
+                int needed = sizeHint > 0 ? sizeHint : 256;
+                if (_builder.Capacity - _builder.Length < needed)
+                {
+                    _builder.Reserve(needed);
+                }
+            }
         }
     }
 }
