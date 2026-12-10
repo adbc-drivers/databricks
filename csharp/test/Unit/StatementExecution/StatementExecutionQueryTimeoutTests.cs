@@ -222,6 +222,30 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
         }
 
         [Fact]
+        public async Task Execution_ConfiguredPollIntervalCanExceedQueryTimeout()
+        {
+            SetupExecuteReturnsRunning();
+            _mockClient
+                .SetupSequence(client => client.GetStatementAsync(StatementId, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new GetStatementResponse { StatementId = StatementId, Status = new StatementStatus { State = "RUNNING" } })
+                .ReturnsAsync(new GetStatementResponse
+                {
+                    StatementId = StatementId,
+                    Status = new StatementStatus { State = "SUCCEEDED" },
+                    Manifest = new ResultManifest { Format = "ARROW_STREAM", Chunks = new List<ResultChunk>() }
+                });
+            _mockClient
+                .Setup(client => client.CancelStatementAsync(StatementId, It.IsAny<CancellationToken>()))
+                .Returns(Task.CompletedTask);
+
+            using var statement = CreateStatement(queryTimeoutSeconds: 2, pollingIntervalMs: 10000);
+            await Assert.ThrowsAsync<TimeoutException>(() => statement.ExecuteQueryAsync(CancellationToken.None));
+
+            _mockClient.Verify(client => client.GetStatementAsync(StatementId, It.IsAny<CancellationToken>()), Times.Once);
+            _mockClient.Verify(client => client.CancelStatementAsync(StatementId, It.IsAny<CancellationToken>()), Times.Once);
+        }
+
+        [Fact]
         public async Task ExecuteQueryAsync_NoTimeout_CompletesNormally()
         {
             SetupExecuteReturnsRunning();
