@@ -417,11 +417,25 @@ namespace AdbcDrivers.Databricks.StatementExecution
         [JsonPropertyName("chunks")]
         public List<ResultChunk>? Chunks { get; set; }
 
+        private long? _totalRowCount;
+
         /// <summary>
         /// Total number of rows in the result set.
         /// </summary>
         [JsonPropertyName("total_row_count")]
-        public long TotalRowCount { get; set; }
+        public long TotalRowCount
+        {
+            get => _totalRowCount ?? 0;
+            set => _totalRowCount = value;
+        }
+
+        /// <summary>
+        /// Total row count when explicitly present in the manifest, or <c>null</c> if omitted.
+        /// Distinguishes an explicit <c>total_row_count: 0</c> from an omitted field without
+        /// changing the public <see cref="TotalRowCount"/> property type.
+        /// </summary>
+        [JsonIgnore]
+        internal long? NullableTotalRowCount => _totalRowCount;
 
         /// <summary>
         /// Total size in bytes of the result set.

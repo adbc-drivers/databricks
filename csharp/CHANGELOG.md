@@ -27,6 +27,7 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 
 ### Fixed
 
+- Trim SEA inline Arrow batches to `manifest.total_row_count` so `LIMIT` queries do not return excess rows
 - Fail CloudFetch downloads promptly when the connection is closed mid-stream, instead of
   retrying against the disposed HTTP client for the whole retry budget (#659)
 

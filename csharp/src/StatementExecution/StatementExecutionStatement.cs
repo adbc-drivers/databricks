@@ -645,7 +645,8 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 // keeping inline consistent with CloudFetch (which also uses the manifest schema).
                 int totalChunks = response.Manifest?.Chunks?.Count ?? 1;
                 return new InlineArrowStreamReader(_client, _currentStatementId!, response.Result.Attachment,
-                    isLz4Compressed, totalChunks, _recyclableMemoryStreamManager, _lz4BufferPool, cancellationToken, GetSchemaFromManifest(response.Manifest));
+                    isLz4Compressed, totalChunks, _recyclableMemoryStreamManager, _lz4BufferPool, cancellationToken,
+                    GetSchemaFromManifest(response.Manifest!), response.Manifest!.NullableTotalRowCount);
             }
             else
             {
@@ -986,6 +987,8 @@ namespace AdbcDrivers.Databricks.StatementExecution
             private readonly ArrowStreamReader _streamReader;
             private readonly System.IO.Stream _dataStream;
             private readonly Schema _schema;
+            private readonly long? _totalExpectedRows;
+            private long _rowsRead;
             private bool _disposed;
 
             public InlineArrowStreamReader(
@@ -997,7 +1000,8 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 Microsoft.IO.RecyclableMemoryStreamManager memoryStreamManager,
                 System.Buffers.ArrayPool<byte> bufferPool,
                 CancellationToken cancellationToken,
-                Schema manifestSchema)
+                Schema manifestSchema,
+                long? totalExpectedRows = null)
             {
                 if (firstChunkData == null || firstChunkData.Length == 0)
                 {
@@ -1032,6 +1036,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 // lets IntervalSerializingStream and ComplexTypeSerializingStream detect and convert
                 // columns uniformly via Spark:DataType:SqlName metadata on every path.
                 _schema = manifestSchema;
+                _totalExpectedRows = totalExpectedRows;
             }
 
             public Schema Schema => _schema;
@@ -1043,7 +1048,48 @@ namespace AdbcDrivers.Databricks.StatementExecution
                     throw new ObjectDisposedException(nameof(InlineArrowStreamReader));
                 }
 
-                return await _streamReader.ReadNextRecordBatchAsync(cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+
+                if (_totalExpectedRows.HasValue && _totalExpectedRows.Value >= 0 && _rowsRead >= _totalExpectedRows.Value)
+                {
+                    return null;
+                }
+
+                RecordBatch? batch = await _streamReader.ReadNextRecordBatchAsync(cancellationToken).ConfigureAwait(false);
+                if (batch == null)
+                {
+                    return null;
+                }
+
+                if (!_totalExpectedRows.HasValue || _totalExpectedRows.Value < 0)
+                {
+                    return batch;
+                }
+
+                long remainingRows = _totalExpectedRows.Value - _rowsRead;
+                if (batch.Length <= remainingRows)
+                {
+                    _rowsRead += batch.Length;
+                    return batch;
+                }
+
+                // When trimArrowBatchesToLimit=false (server default), the final Arrow IPC batch can
+                // carry more rows than manifest.total_row_count. RecordBatch.Slice creates a non-owning
+                // view over batch's native memory owner, so Clone it before disposing batch to avoid
+                // use-after-free when callers read the trimmed batch.
+                RecordBatch trimmedBatch;
+                try
+                {
+                    using RecordBatch slicedView = batch.Slice(0, (int)remainingRows);
+                    trimmedBatch = slicedView.Clone();
+                }
+                finally
+                {
+                    batch.Dispose();
+                }
+
+                _rowsRead += trimmedBatch.Length;
+                return trimmedBatch;
             }
 
             public void Dispose()
