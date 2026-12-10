@@ -143,6 +143,10 @@ namespace AdbcDrivers.Databricks
                         ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, requestTimeoutCts.Token)
                         : null;
                     var requestToken = linkedCts?.Token ?? cancellationToken;
+                    if (request.Content is ReplayableStreamContent replayableContent)
+                    {
+                        replayableContent.CancellationToken = requestToken;
+                    }
 
                     try
                     {
@@ -432,6 +436,8 @@ namespace AdbcDrivers.Databricks
             private readonly long _startPosition;
             private readonly int _bufferSize;
 
+            public CancellationToken CancellationToken { get; set; }
+
             public ReplayableStreamContent(HttpContent original, Stream source)
             {
                 _original = original;
@@ -453,14 +459,14 @@ namespace AdbcDrivers.Databricks
             protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
             {
                 _source.Position = _startPosition;
-                return _source.CopyToAsync(stream, _bufferSize);
+                return _source.CopyToAsync(stream, _bufferSize, CancellationToken);
             }
 
 #if NET8_0_OR_GREATER
             protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
             {
                 _source.Position = _startPosition;
-                return _source.CopyToAsync(stream, _bufferSize, cancellationToken);
+                return _source.CopyToAsync(stream, _bufferSize, cancellationToken.CanBeCanceled ? cancellationToken : CancellationToken);
             }
 #endif
 

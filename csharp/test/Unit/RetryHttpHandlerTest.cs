@@ -161,15 +161,29 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
             Assert.InRange(allocated, 0, payload.Length / 2);
         }
+#endif
 
-        [Fact]
-        public async Task SeekableContentSerializationReceivesCancellation()
+        [Theory]
+        [InlineData(false)]
+#if NET8_0_OR_GREATER
+        [InlineData(true)]
+#endif
+        public async Task SeekableContentSerializationReceivesCancellation(bool useCancellationOverload)
         {
             using CancellationTokenSource cancellation = new CancellationTokenSource();
             CancellationCheckingStream source = new CancellationCheckingStream(cancellation);
             using HttpClient client = new HttpClient(new RetryHttpHandler(new CallbackHandler(async (request, token) =>
             {
-                await request.Content!.CopyToAsync(Stream.Null, token);
+#if NET8_0_OR_GREATER
+                if (useCancellationOverload)
+                {
+                    await request.Content!.CopyToAsync(Stream.Null, token);
+                }
+                else
+#endif
+                {
+                    await request.Content!.CopyToAsync(Stream.Null);
+                }
                 return new HttpResponseMessage(HttpStatusCode.OK);
             }), new MockActivityTracer(), 10, 10));
             using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, "https://example.com")
@@ -198,7 +212,6 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 return Task.FromCanceled(cancellationToken);
             }
         }
-#endif
 
         [Theory]
         [InlineData(false)]
