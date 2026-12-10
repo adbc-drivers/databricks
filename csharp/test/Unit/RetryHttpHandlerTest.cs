@@ -210,11 +210,22 @@ namespace AdbcDrivers.Databricks.Tests.Unit
 
             public override Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
             {
+                CancelSerialization(cancellationToken);
+                return Task.FromCanceled(cancellationToken);
+            }
+
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            {
+                CancelSerialization(cancellationToken);
+                return Task.FromCanceled<int>(cancellationToken);
+            }
+
+            private void CancelSerialization(CancellationToken cancellationToken)
+            {
                 CopyCalled = true;
                 Assert.True(cancellationToken.CanBeCanceled);
                 Assert.Equal(ExpectedToken, cancellationToken);
                 _cancellation.Cancel();
-                return Task.FromCanceled(cancellationToken);
             }
         }
 
