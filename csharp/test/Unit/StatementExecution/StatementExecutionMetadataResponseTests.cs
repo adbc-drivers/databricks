@@ -390,6 +390,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
                         catalogs = matchingCatalogs ?? s_catalogs;
 
                     using RecordBatch batch = CreateBatch(operation, native, catalogs, requestedCatalog, columnType: columnType);
+                    int totalRowCount = batch.Length;
                     using MemoryStream raw = new MemoryStream();
                     using (ArrowStreamWriter writer = new ArrowStreamWriter(raw, batch.Schema))
                     {
@@ -397,6 +398,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
                         {
                             using var empty = CreateBatch(operation, false, catalogs, requestedCatalog,
                                 columnName: "", columnType: columnType);
+                            totalRowCount += empty.Length;
                             writer.WriteRecordBatch(empty);
                         }
                         writer.WriteRecordBatch(batch);
@@ -409,7 +411,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
                         manifest = new
                         {
                             is_native_metadata_result = native,
-                            total_row_count = batch.Length,
+                            total_row_count = totalRowCount,
                             schema = new
                             {
                                 column_count = batch.ColumnCount,
