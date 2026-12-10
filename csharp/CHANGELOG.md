@@ -20,6 +20,8 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 
 ## [Unreleased]
 
+- Poll SEA statements immediately before waiting between incomplete status responses.
+
 ### Added
 
 - Add opt-in GeoArrow WKB results for `GEOMETRY` and `GEOGRAPHY`, including

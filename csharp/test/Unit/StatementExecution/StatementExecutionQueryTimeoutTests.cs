@@ -144,6 +144,83 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
                 });
         }
 
+        [Theory]
+        [InlineData("PENDING", false)]
+        [InlineData("RUNNING", false)]
+        [InlineData("PENDING", true)]
+        [InlineData("RUNNING", true)]
+        public async Task Execution_PollsBeforeWaitingForInterval(string initialState, bool update)
+        {
+            _mockClient
+                .Setup(client => client.ExecuteStatementAsync(It.IsAny<ExecuteStatementRequest>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new ExecuteStatementResponse
+                {
+                    StatementId = StatementId,
+                    Status = new StatementStatus { State = initialState }
+                });
+            _mockClient
+                .Setup(client => client.GetStatementAsync(StatementId, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new GetStatementResponse
+                {
+                    StatementId = StatementId,
+                    Status = new StatementStatus { State = "SUCCEEDED" },
+                    Manifest = new ResultManifest { Format = "ARROW_STREAM", Chunks = new List<ResultChunk>() }
+                });
+
+            using var statement = CreateStatement(queryTimeoutSeconds: 1, pollingIntervalMs: 10000);
+            using var cancellation = new CancellationTokenSource();
+            Task execution = update
+                ? statement.ExecuteUpdateAsync(cancellation.Token)
+                : statement.ExecuteQueryAsync(cancellation.Token);
+            try
+            {
+                _mockClient.Verify(client => client.GetStatementAsync(StatementId, It.IsAny<CancellationToken>()), Times.Once);
+                await execution;
+            }
+            finally
+            {
+                cancellation.Cancel();
+                try { await execution; }
+                catch (OperationCanceledException) { }
+            }
+        }
+
+        [Theory]
+        [InlineData("PENDING")]
+        [InlineData("RUNNING")]
+        public async Task Execution_WaitsBetweenIncompletePolls(string state)
+        {
+            SetupExecuteReturnsRunning();
+            _mockClient
+                .SetupSequence(client => client.GetStatementAsync(StatementId, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new GetStatementResponse { StatementId = StatementId, Status = new StatementStatus { State = state } })
+                .ReturnsAsync(new GetStatementResponse
+                {
+                    StatementId = StatementId,
+                    Status = new StatementStatus { State = "SUCCEEDED" },
+                    Manifest = new ResultManifest { Format = "ARROW_STREAM", Chunks = new List<ResultChunk>() }
+                });
+
+            using var statement = CreateStatement(queryTimeoutSeconds: 0, pollingIntervalMs: 10000);
+            using var cancellation = new CancellationTokenSource();
+            var execution = statement.ExecuteQueryAsync(cancellation.Token);
+            try
+            {
+                _mockClient.Verify(client => client.GetStatementAsync(StatementId, It.IsAny<CancellationToken>()), Times.Once);
+                Assert.False(execution.IsCompleted);
+                cancellation.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => execution);
+                _mockClient.Verify(client => client.GetStatementAsync(StatementId, It.IsAny<CancellationToken>()), Times.Once);
+                _mockClient.Verify(client => client.CancelStatementAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+            }
+            finally
+            {
+                cancellation.Cancel();
+                try { await execution; }
+                catch (OperationCanceledException) { }
+            }
+        }
+
         [Fact]
         public async Task ExecuteQueryAsync_NoTimeout_CompletesNormally()
         {

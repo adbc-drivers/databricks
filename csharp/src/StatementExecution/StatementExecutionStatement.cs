@@ -577,12 +577,6 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 // Check for cancellation before each polling iteration
                 cancellationToken.ThrowIfCancellationRequested();
 
-                // Wait for polling interval
-                await Task.Delay(_pollingIntervalMs, cancellationToken).ConfigureAwait(false);
-
-                // Check for cancellation after delay
-                cancellationToken.ThrowIfCancellationRequested();
-
                 // Get statement status
                 var response = await _client.GetStatementAsync(statementId, cancellationToken).ConfigureAwait(false);
 
@@ -605,7 +599,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
                     return executeResponse;
                 }
 
-                // Continue polling for PENDING and RUNNING states
+                await Task.Delay(_pollingIntervalMs, cancellationToken).ConfigureAwait(false);
             }
         }
 
