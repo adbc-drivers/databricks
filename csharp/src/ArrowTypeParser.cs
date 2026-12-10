@@ -156,8 +156,8 @@ namespace AdbcDrivers.Databricks
                     break;
 
                 int pos = idx + Prefix.Length;
-                if (ColumnMetadataHelper.TryReadAsciiDigits(span, ref pos, 1, int.MaxValue, out int p, out bool hasP)
-                    && hasP
+                if (ColumnMetadataHelper.TryReadAsciiDigits(span, ref pos, 1, int.MaxValue, out int p, out bool hasPrecision)
+                    && hasPrecision
                     && pos < typeText.Length
                     && typeText[pos] == ',')
                 {
@@ -166,8 +166,8 @@ namespace AdbcDrivers.Databricks
                     {
                         pos++;
                     }
-                    if (ColumnMetadataHelper.TryReadAsciiDigits(span, ref pos, 1, int.MaxValue, out int s, out bool hasS)
-                        && hasS
+                    if (ColumnMetadataHelper.TryReadAsciiDigits(span, ref pos, 1, int.MaxValue, out int s, out bool hasScale)
+                        && hasScale
                         && pos < typeText.Length
                         && typeText[pos] == ')')
                     {

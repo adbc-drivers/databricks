@@ -631,8 +631,8 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
                 return intRes.BaseTypeName;
             if (SqlTimestampTypeParser.Default.TryParse(typeName, out SqlTypeNameParserResult? tsRes) && tsRes != null)
                 return tsRes.BaseTypeName;
-            if (SqlStructTypeParser.Default.TryParse(typeName, out SqlTypeNameParserResult? structRes) && structRes != null)
-                return structRes.BaseTypeName;
+            if (SqlStructTypeParser.Default.TryParse(typeName, out SqlTypeNameParserResult? structResult) && structResult != null)
+                return structResult.BaseTypeName;
             if (SqlArrayTypeParser.Default.TryParse(typeName, out SqlTypeNameParserResult? arrRes) && arrRes != null)
                 return arrRes.BaseTypeName;
             if (SqlMapTypeParser.Default.TryParse(typeName, out SqlTypeNameParserResult? mapRes) && mapRes != null)
