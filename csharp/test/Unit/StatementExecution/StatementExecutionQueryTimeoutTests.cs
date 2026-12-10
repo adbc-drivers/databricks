@@ -253,8 +253,8 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
         }
 
         [Theory]
-        [InlineData(3000)]
-        [InlineData(7000)]
+        [InlineData(800)]
+        [InlineData(1200)]
         public async Task Execution_PollDurationCountsTowardInterval(int pollDurationMs)
         {
             SetupExecuteReturnsRunning();
@@ -280,13 +280,13 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
                     };
                 });
 
-            using var statement = CreateStatement(queryTimeoutSeconds: 0, pollingIntervalMs: 5000);
+            using var statement = CreateStatement(queryTimeoutSeconds: 0, pollingIntervalMs: 1000);
             using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(20));
             QueryResult result = await statement.ExecuteQueryAsync(cancellation.Token);
             using var stream = result.Stream;
 
-            int expectedDelayMs = Math.Max(0, 5000 - pollDurationMs);
-            Assert.InRange(remainingDelayMs, 0, expectedDelayMs + 2500);
+            int expectedDelayMs = Math.Max(0, 1000 - pollDurationMs);
+            Assert.InRange(remainingDelayMs, 0, expectedDelayMs + 600);
             Assert.Equal(2, polls);
         }
 
