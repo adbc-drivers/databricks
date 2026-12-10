@@ -15,10 +15,10 @@
 */
 
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using AdbcDrivers.Databricks.StatementExecution;
 using Apache.Arrow.Adbc.Tracing;
@@ -62,7 +62,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
             ResultManifest manifest,
             List<ExternalLink>? initialExternalLinks,
             ICloudFetchMemoryBufferManager memoryManager,
-            BlockingCollection<IDownloadResult> downloadQueue)
+            Channel<IDownloadResult> downloadQueue)
             : base(memoryManager, downloadQueue)
         {
             _client = client ?? throw new ArgumentNullException(nameof(client));
@@ -99,7 +99,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
         }
 
         /// <inheritdoc />
-        protected override void ProcessInitialResultsAsync(CancellationToken cancellationToken)
+        protected override async Task ProcessInitialResultsAsync(CancellationToken cancellationToken)
         {
             if (_initialExternalLinks == null || _initialExternalLinks.Count == 0)
             {
@@ -108,7 +108,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
             }
 
             // Process the initial external links (chunk 0)
-            ProcessExternalLinks(_initialExternalLinks, cancellationToken);
+            await ProcessExternalLinksAsync(_initialExternalLinks, cancellationToken).ConfigureAwait(false);
 
             // Use next_chunk_index from the last link to determine continuation
             var lastInitialLink = _initialExternalLinks[_initialExternalLinks.Count - 1];
@@ -155,7 +155,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
 
                 if (resultData.ExternalLinks != null && resultData.ExternalLinks.Count > 0)
                 {
-                    ProcessExternalLinks(resultData.ExternalLinks, cancellationToken);
+                    await ProcessExternalLinksAsync(resultData.ExternalLinks, cancellationToken).ConfigureAwait(false);
                 }
 
                 _currentChunkIndex = nextChunkIndex;
@@ -202,12 +202,12 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
         /// </summary>
         /// <param name="externalLinks">The collection of external links to process.</param>
         /// <param name="cancellationToken">The cancellation token.</param>
-        private void ProcessExternalLinks(List<ExternalLink> externalLinks, CancellationToken cancellationToken)
+        private async Task ProcessExternalLinksAsync(List<ExternalLink> externalLinks, CancellationToken cancellationToken)
         {
             foreach (var link in externalLinks)
             {
                 var downloadResult = CreateDownloadResultFromLink(link);
-                _downloadQueue.Add(downloadResult, cancellationToken);
+                await _downloadQueue.Writer.WriteAsync(downloadResult, cancellationToken).ConfigureAwait(false);
             }
         }
 

@@ -15,10 +15,10 @@
 */
 
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using AdbcDrivers.Databricks.Reader.CloudFetch;
 using AdbcDrivers.Databricks.StatementExecution;
@@ -31,14 +31,14 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
     {
         private readonly Mock<IStatementExecutionClient> _mockClient;
         private readonly Mock<ICloudFetchMemoryBufferManager> _mockMemoryManager;
-        private readonly BlockingCollection<IDownloadResult> _downloadQueue;
+        private readonly Channel<IDownloadResult> _downloadQueue;
         private readonly string _testStatementId = "test-statement-123";
 
         public StatementExecutionResultFetcherTests()
         {
             _mockClient = new Mock<IStatementExecutionClient>();
             _mockMemoryManager = new Mock<ICloudFetchMemoryBufferManager>();
-            _downloadQueue = new BlockingCollection<IDownloadResult>();
+            _downloadQueue = Channel.CreateUnbounded<IDownloadResult>();
         }
 
         #region Constructor Tests
@@ -178,7 +178,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
 
             // Should have 2 download results + end guard
             var results = new List<IDownloadResult>();
-            while (_downloadQueue.TryTake(out var result, TimeSpan.FromMilliseconds(100)))
+            while (_downloadQueue.Reader.TryRead(out var result))
             {
                 results.Add(result);
             }
@@ -207,7 +207,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
             await fetcher.StartAsync(cts.Token);
             await WaitForFetcherCompletionAsync(fetcher, cts.Token);
 
-            Assert.True(_downloadQueue.TryTake(out var result));
+            Assert.True(_downloadQueue.Reader.TryRead(out var result));
             var downloadResult = Assert.IsType<DownloadResult>(result);
 
             Assert.Equal("https://storage.example.com/result0.arrow", downloadResult.FileUrl);
@@ -266,7 +266,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
             await fetcher.StartAsync(cts.Token);
             await WaitForFetcherCompletionAsync(fetcher, cts.Token);
 
-            Assert.True(_downloadQueue.TryTake(out var result));
+            Assert.True(_downloadQueue.Reader.TryRead(out var result));
             var downloadResult = Assert.IsType<DownloadResult>(result);
 
             Assert.NotNull(downloadResult.HttpHeaders);
@@ -356,7 +356,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
 
             // Collect results
             var results = new List<IDownloadResult>();
-            while (_downloadQueue.TryTake(out var result, TimeSpan.FromMilliseconds(100)))
+            while (_downloadQueue.Reader.TryRead(out var result))
             {
                 results.Add(result);
             }
@@ -618,7 +618,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
             Assert.False(fetcher.HasMoreResults);
 
             // Only end guard should be in queue
-            Assert.True(_downloadQueue.TryTake(out var result));
+            Assert.True(_downloadQueue.Reader.TryRead(out var result));
             Assert.IsType<EndOfResultsGuard>(result);
         }
 
@@ -721,7 +721,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
         private List<IDownloadResult> DrainQueue()
         {
             var results = new List<IDownloadResult>();
-            while (_downloadQueue.TryTake(out var result, TimeSpan.FromMilliseconds(100)))
+            while (_downloadQueue.Reader.TryRead(out var result))
             {
                 results.Add(result);
             }
@@ -741,7 +741,6 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
 
         public void Dispose()
         {
-            _downloadQueue?.Dispose();
             GC.SuppressFinalize(this);
         }
 

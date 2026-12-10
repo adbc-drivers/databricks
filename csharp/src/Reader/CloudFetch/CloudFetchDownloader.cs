@@ -30,6 +30,7 @@ using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using AdbcDrivers.Databricks.Reader.CloudFetch.StragglerDownload;
 using Apache.Arrow.Adbc;
@@ -47,8 +48,8 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
         private const int CopyBufferSize = 81920;
 
         private readonly IActivityTracer _activityTracer;
-        private readonly BlockingCollection<IDownloadResult> _downloadQueue;
-        private readonly BlockingCollection<IDownloadResult> _resultQueue;
+        private readonly Channel<IDownloadResult> _downloadQueue;
+        private readonly Channel<IDownloadResult> _resultQueue;
         private readonly ICloudFetchMemoryBufferManager _memoryManager;
         private readonly HttpClient _httpClient;
         private readonly ICloudFetchResultFetcher _resultFetcher;
@@ -90,8 +91,8 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
         /// <param name="config">The CloudFetch configuration.</param>
         public CloudFetchDownloader(
             IActivityTracer activityTracer,
-            BlockingCollection<IDownloadResult> downloadQueue,
-            BlockingCollection<IDownloadResult> resultQueue,
+            Channel<IDownloadResult> downloadQueue,
+            Channel<IDownloadResult> resultQueue,
             ICloudFetchMemoryBufferManager memoryManager,
             HttpClient httpClient,
             ICloudFetchResultFetcher resultFetcher,
@@ -144,8 +145,8 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
         /// <param name="stragglerConfig">Optional configuration for straggler mitigation (null = disabled).</param>
         internal CloudFetchDownloader(
             IActivityTracer activityTracer,
-            BlockingCollection<IDownloadResult> downloadQueue,
-            BlockingCollection<IDownloadResult> resultQueue,
+            Channel<IDownloadResult> downloadQueue,
+            Channel<IDownloadResult> resultQueue,
             ICloudFetchMemoryBufferManager memoryManager,
             HttpClient httpClient,
             ICloudFetchResultFetcher resultFetcher,
@@ -194,7 +195,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
         public Exception? Error => _error;
 
         /// <inheritdoc />
-        public async Task StartAsync(CancellationToken cancellationToken)
+        public Task StartAsync(CancellationToken cancellationToken)
         {
             if (_downloadTask != null)
             {
@@ -205,7 +206,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
             _downloadTask = DownloadFilesAsync(_cancellationTokenSource.Token);
             _stragglerDetector?.StartMonitoring(cancellationToken);
 
-            await Task.Yield();
+            return Task.CompletedTask;
         }
 
         /// <inheritdoc />
@@ -264,8 +265,8 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                     throw new AdbcException("Error in download process", _error ?? new Exception("Unknown error"));
                 }
 
-                // Try to take the next result from the queue
-                IDownloadResult result = await Task.Run(() => _resultQueue.Take(cancellationToken), cancellationToken);
+                // Try to take the next result from the queue asynchronously without blocking a ThreadPool thread
+                IDownloadResult result = await _resultQueue.Reader.ReadAsync(cancellationToken).ConfigureAwait(false);
 
                 Activity.Current?.AddEvent("cloudfetch.result_dequeued", [
                     new("chunk_index", result?.ChunkIndex ?? -1),
@@ -286,9 +287,14 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                 // Cancellation was requested
                 return null;
             }
-            catch (InvalidOperationException) when (_resultQueue.IsCompleted)
+            catch (ChannelClosedException)
             {
-                // Queue is completed and empty
+                // Queue is completed and empty; surface any download error that completed it
+                if (HasError)
+                {
+                    throw new AdbcException("Error in download process", _error ?? new Exception("Unknown error"));
+                }
+
                 _isCompleted = true;
                 return null;
             }
@@ -317,189 +323,226 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                 long totalBytes = 0;
                 var overallStopwatch = Stopwatch.StartNew();
 
+                var downloadTasks = new ConcurrentDictionary<Task, IDownloadResult>();
+                IDownloadResult? unenqueuedResult = null;
+
                 try
                 {
-                    // Keep track of active download tasks
-                    var downloadTasks = new ConcurrentDictionary<Task, IDownloadResult>();
-
                     // Process items from the download queue until it's completed
                     activity?.AddEvent("cloudfetch.download_loop_start", [
-                        new("download_queue_count", _downloadQueue.Count)
+                        new("download_queue_count", GetQueueCount(_downloadQueue))
                     ]);
 
-                    foreach (var downloadResult in _downloadQueue.GetConsumingEnumerable(cancellationToken))
+                    bool exitLoop = false;
+                    while (!exitLoop && await _downloadQueue.Reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
                     {
-                        activity?.AddEvent("cloudfetch.download_item_dequeued", [
-                            new("chunk_index", downloadResult?.ChunkIndex ?? -1),
-                            new("is_end_guard", downloadResult == EndOfResultsGuard.Instance)
-                        ]);
-
-                        // Check if there's an error before processing more downloads
-                        if (HasError)
+                        while (!exitLoop && _downloadQueue.Reader.TryRead(out IDownloadResult? downloadResult))
                         {
-                            activity?.AddEvent("cloudfetch.download_loop_error_break");
-                            // Add the failed download result to the queue to signal the error
-                            // This will be caught by GetNextDownloadedFileAsync
-                            break;
-                        }
-
-                        // Check if this is the end of results guard
-                        if (downloadResult == EndOfResultsGuard.Instance)
-                        {
-                            activity?.AddEvent("cloudfetch.end_of_results_guard_received");
-                            // Wait for all active downloads to complete
-                            if (downloadTasks.Count > 0)
-                            {
-                                try
-                                {
-                                    await Task.WhenAll(downloadTasks.Keys).ConfigureAwait(false);
-                                }
-                                catch (Exception ex)
-                                {
-                                    activity?.AddException(ex, [new("error.context", "cloudfetch.wait_for_downloads")]);
-                                    // Don't set error here, as individual download tasks will handle their own errors
-                                }
-                            }
-
-                            // Only add the guard if there's no error
-                            if (!HasError)
-                            {
-                                // Add the guard to the result queue to signal the end of results
-                                _resultQueue.Add(EndOfResultsGuard.Instance, cancellationToken);
-                                _isCompleted = true;
-                            }
-                            break;
-                        }
-
-                        // This is a real file, count it
-                        totalFiles++;
-                        IncrementTotalChunksPresent();
-
-                        // Check if the URL is expired or about to expire
-                        if (downloadResult.IsExpiredOrExpiringSoon(_urlExpirationBufferSeconds))
-                        {
-                            activity?.AddEvent("cloudfetch.url_expired_refreshing", [
-                                new("chunk_index", downloadResult.ChunkIndex),
-                                new("start_row_offset", downloadResult.StartRowOffset)
+                            activity?.AddEvent("cloudfetch.download_item_dequeued", [
+                                new("chunk_index", downloadResult?.ChunkIndex ?? -1),
+                                new("is_end_guard", downloadResult == EndOfResultsGuard.Instance)
                             ]);
-                            // Get refreshed URLs starting from this offset
-                            var refreshedResults = await _resultFetcher.RefreshUrlsAsync(downloadResult.StartRowOffset, cancellationToken);
-                            var refreshedResult = refreshedResults.FirstOrDefault(r => r.StartRowOffset == downloadResult.StartRowOffset);
-                            if (refreshedResult != null)
+
+                            // Check if there's an error before processing more downloads
+                            if (HasError)
                             {
-                                // Update the download result with the refreshed URL
-                                downloadResult.UpdateWithRefreshedUrl(refreshedResult.FileUrl, refreshedResult.ExpirationTime, refreshedResult.HttpHeaders);
-                                activity?.AddEvent("cloudfetch.url_refreshed_before_download", [
-                                    new("offset", refreshedResult.StartRowOffset)
-                                ]);
+                                activity?.AddEvent("cloudfetch.download_loop_error_break");
+                                // Add the failed download result to the queue to signal the error
+                                // This will be caught by GetNextDownloadedFileAsync
+                                exitLoop = true;
+                                break;
                             }
-                        }
 
-                        // Acquire a download slot.
-                        //
-                        // Issue #483: time the semaphore wait so the
-                        // cloudfetch.download_slot_acquired event below can
-                        // surface "the call blocked waiting for another
-                        // download to finish" vs "acquired immediately."
-                        // Without this tag, slot contention is invisible in
-                        // traces — under high parallelism this is exactly
-                        // the diagnostic operators need ("downloads are slow
-                        // because they're queued").
-                        var slotWaitStopwatch = Stopwatch.StartNew();
-                        // Snapshot the queue depth at the moment of acquisition
-                        // (pending items still sitting in the download queue).
-                        // It's free to compute and gives the event a second
-                        // contention signal alongside wait_duration_ms.
-                        int queueDepthAtAcquisition = _downloadQueue.Count;
-                        await _downloadSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
-                        slotWaitStopwatch.Stop();
-
-                        // Acquire memory for this download (FIFO - acquired in sequential loop)
-                        long size = downloadResult.Size;
-                        await _memoryManager.AcquireMemoryAsync(size, cancellationToken).ConfigureAwait(false);
-
-                        // Acquire sequential permit if in fallback mode (serialization)
-                        SequentialDownloadPermit? sequentialPermit = null;
-                        if (_stragglerDetector != null)
-                        {
-                            sequentialPermit = await _stragglerDetector.AcquireSequentialPermitIfNeeded(cancellationToken, activity)
-                                .ConfigureAwait(false);
-                        }
-
-                        activity?.AddEvent("cloudfetch.download_slot_acquired", [
-                            new("chunk_index", downloadResult.ChunkIndex),
-                            new("is_sequential_mode", sequentialPermit != null && sequentialPermit != SequentialDownloadPermit.NoOp),
-                            // Long, milliseconds — matches the existing convention used by
-                            // cleanup_duration_ms / duration_ms on other CloudFetch events
-                            // (see StragglerDownloadDetector).
-                            new("wait_duration_ms", slotWaitStopwatch.ElapsedMilliseconds),
-                            new("queue_depth", queueDepthAtAcquisition)
-                        ]);
-
-                        Task downloadTask;
-                        try
-                        {
-                            // Start the download task
-                            downloadTask = DownloadFileAsync(downloadResult, cancellationToken)
-                                .ContinueWith(t =>
+                            // Check if this is the end of results guard
+                            if (downloadResult == EndOfResultsGuard.Instance)
+                            {
+                                activity?.AddEvent("cloudfetch.end_of_results_guard_received");
+                                // Wait for all active downloads to complete
+                                if (downloadTasks.Count > 0)
                                 {
-                                    // Release in reverse order (LIFO)
-                                    sequentialPermit?.Dispose();
-                                    _downloadSemaphore.Release();
+                                    try
+                                    {
+                                        await Task.WhenAll(downloadTasks.Keys).ConfigureAwait(false);
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        activity?.AddException(ex, [new("error.context", "cloudfetch.wait_for_downloads")]);
+                                        // Don't set error here, as individual download tasks will handle their own errors
+                                    }
+                                }
 
-                                // Remove the task from the dictionary
-                                downloadTasks.TryRemove(t, out _);
-
-                                // Handle any exceptions
-                                if (t.IsFaulted)
+                                // Only add the guard if there's no error
+                                if (!HasError)
                                 {
-                                    Exception ex = t.Exception?.InnerException ?? new Exception("Unknown error");
-                                    string sanitizedUrl = SanitizeUrl(downloadResult.FileUrl);
-                                    activity?.AddException(ex, [
-                                        new("error.context", "cloudfetch.download_failed"),
-                                        new("offset", downloadResult.StartRowOffset),
-                                        new("sanitized_url", sanitizedUrl)
+                                    // Add the guard to the result queue to signal the end of results
+                                    await _resultQueue.Writer.WriteAsync(EndOfResultsGuard.Instance, cancellationToken).ConfigureAwait(false);
+                                    _isCompleted = true;
+                                }
+                                exitLoop = true;
+                                break;
+                            }
+
+                            // This is a real file, count it
+                            totalFiles++;
+                            IncrementTotalChunksPresent();
+
+                            // Check if the URL is expired or about to expire
+                            if (downloadResult.IsExpiredOrExpiringSoon(_urlExpirationBufferSeconds))
+                            {
+                                activity?.AddEvent("cloudfetch.url_expired_refreshing", [
+                                    new("chunk_index", downloadResult.ChunkIndex),
+                                    new("start_row_offset", downloadResult.StartRowOffset)
+                                ]);
+                                // Get refreshed URLs starting from this offset
+                                var refreshedResults = await _resultFetcher.RefreshUrlsAsync(downloadResult.StartRowOffset, cancellationToken).ConfigureAwait(false);
+                                var refreshedResult = refreshedResults.FirstOrDefault(r => r.StartRowOffset == downloadResult.StartRowOffset);
+                                if (refreshedResult != null)
+                                {
+                                    // Update the download result with the refreshed URL
+                                    downloadResult.UpdateWithRefreshedUrl(refreshedResult.FileUrl, refreshedResult.ExpirationTime, refreshedResult.HttpHeaders);
+                                    activity?.AddEvent("cloudfetch.url_refreshed_before_download", [
+                                        new("offset", refreshedResult.StartRowOffset)
                                     ]);
-
-                                    // Set the download as failed
-                                    downloadResult.SetFailed(ex);
-                                    failedDownloads++;
-
-                                    // Set the error state to stop the download process
-                                    SetError(ex, activity);
                                 }
-                                else if (!t.IsFaulted && !t.IsCanceled)
-                                {
-                                    successfulDownloads++;
-                                    totalBytes += downloadResult.Size;
-                                }
-                            });
+                            }
 
-                            // Add the task to the dictionary
-                            downloadTasks[downloadTask] = downloadResult;
-                        }
-                        catch (Exception ex)
-                        {
-                            // If task creation fails, release all acquired resources to prevent leak
-                            sequentialPermit?.Dispose();
-                            _downloadSemaphore.Release();
-                            _memoryManager.ReleaseMemory(size);
-                            SetError(ex, activity);
-                            break;
-                        }
+                            // Acquire a download slot.
+                            //
+                            // Issue #483: time the semaphore wait so the
+                            // cloudfetch.download_slot_acquired event below can
+                            // surface "the call blocked waiting for another
+                            // download to finish" vs "acquired immediately."
+                            // Without this tag, slot contention is invisible in
+                            // traces — under high parallelism this is exactly
+                            // the diagnostic operators need ("downloads are slow
+                            // because they're queued").
+                            var slotWaitStopwatch = Stopwatch.StartNew();
+                            // Snapshot the queue depth at the moment of acquisition
+                            // (pending items still sitting in the download queue).
+                            // It's free to compute and gives the event a second
+                            // contention signal alongside wait_duration_ms.
+                            int queueDepthAtAcquisition = GetQueueCount(_downloadQueue);
+                            await _downloadSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+                            slotWaitStopwatch.Stop();
 
-                        // Add the result to the result queue add the result here to assure the download sequence.
-                        _resultQueue.Add(downloadResult, cancellationToken);
+                            // Acquire memory for this download (FIFO - acquired in sequential loop)
+                            long size = downloadResult.Size;
+                            await _memoryManager.AcquireMemoryAsync(size, cancellationToken).ConfigureAwait(false);
 
-                        activity?.AddEvent("cloudfetch.result_enqueued", [
-                            new("chunk_index", downloadResult.ChunkIndex),
-                            new("result_queue_count", _resultQueue.Count)
-                        ]);
+                            // Acquire sequential permit if in fallback mode (serialization)
+                            SequentialDownloadPermit? sequentialPermit = null;
+                            if (_stragglerDetector != null)
+                            {
+                                sequentialPermit = await _stragglerDetector.AcquireSequentialPermitIfNeeded(cancellationToken, activity)
+                                    .ConfigureAwait(false);
+                            }
 
-                        // If there's an error, stop processing more downloads
-                        if (HasError)
-                        {
-                            break;
+                            activity?.AddEvent("cloudfetch.download_slot_acquired", [
+                                new("chunk_index", downloadResult.ChunkIndex),
+                                new("is_sequential_mode", sequentialPermit != null && sequentialPermit != SequentialDownloadPermit.NoOp),
+                                // Long, milliseconds — matches the existing convention used by
+                                // cleanup_duration_ms / duration_ms on other CloudFetch events
+                                // (see StragglerDownloadDetector).
+                                new("wait_duration_ms", slotWaitStopwatch.ElapsedMilliseconds),
+                                new("queue_depth", queueDepthAtAcquisition)
+                            ]);
+
+                            Task downloadTask;
+                            try
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+
+                                // Start the download task
+                                downloadTask = DownloadFileAsync(downloadResult, cancellationToken)
+                                    .ContinueWith(t =>
+                                    {
+                                        // Release in reverse order (LIFO)
+                                        sequentialPermit?.Dispose();
+                                        _downloadSemaphore.Release();
+
+                                    // Remove the task from the dictionary
+                                    downloadTasks.TryRemove(t, out _);
+
+                                    // Handle any exceptions (ignore faults caused by shutdown cancellation)
+                                    if (t.IsFaulted && !cancellationToken.IsCancellationRequested)
+                                    {
+                                        Exception ex = t.Exception?.InnerException ?? new Exception("Unknown error");
+                                        string sanitizedUrl = SanitizeUrl(downloadResult.FileUrl);
+                                        activity?.AddException(ex, [
+                                            new("error.context", "cloudfetch.download_failed"),
+                                            new("offset", downloadResult.StartRowOffset),
+                                            new("sanitized_url", sanitizedUrl)
+                                        ]);
+
+                                        // Set the download as failed
+                                        downloadResult.SetFailed(ex);
+                                        failedDownloads++;
+
+                                        // Set the error state to stop the download process
+                                        SetError(ex, activity);
+                                    }
+                                    else if (t.IsFaulted)
+                                    {
+                                        // Observe fault on cancellation path so it does not surface as unobserved
+                                        _ = t.Exception;
+                                    }
+                                    else if (t.IsCanceled)
+                                    {
+                                        // DownloadFileAsync unwound via OperationCanceledException before calling
+                                        // SetCompleted or releasing its memory permit.
+                                        _memoryManager.ReleaseMemory(size);
+                                    }
+                                    else
+                                    {
+                                        successfulDownloads++;
+                                        totalBytes += downloadResult.Size;
+                                    }
+                                });
+
+                                // Add the task to the dictionary
+                                downloadTasks[downloadTask] = downloadResult;
+                            }
+                            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                            {
+                                sequentialPermit?.Dispose();
+                                _downloadSemaphore.Release();
+                                _memoryManager.ReleaseMemory(size);
+                                throw;
+                            }
+                            catch (Exception ex)
+                            {
+                                // If task creation fails, release all acquired resources to prevent leak
+                                sequentialPermit?.Dispose();
+                                _downloadSemaphore.Release();
+                                _memoryManager.ReleaseMemory(size);
+                                SetError(ex, activity);
+                                exitLoop = true;
+                                break;
+                            }
+
+                            // Add the result to the result queue here to preserve the download sequence.
+                            try
+                            {
+                                await _resultQueue.Writer.WriteAsync(downloadResult, cancellationToken).ConfigureAwait(false);
+                            }
+                            catch
+                            {
+                                // Download was started but never entered _resultQueue; track it for cleanup in finally.
+                                unenqueuedResult = downloadResult;
+                                throw;
+                            }
+
+                            activity?.AddEvent("cloudfetch.result_enqueued", [
+                                new("chunk_index", downloadResult.ChunkIndex),
+                                new("result_queue_count", GetQueueCount(_resultQueue))
+                            ]);
+
+                            // If there's an error, stop processing more downloads
+                            if (HasError)
+                            {
+                                exitLoop = true;
+                                break;
+                            }
                         }
                     }
                 }
@@ -528,8 +571,8 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                     ]);
 
                     // Always mark the result queue as complete when the download
-                    // loop exits. Without this, a subsequent Take() call would
-                    // block forever on an empty, non-completed queue if the caller
+                    // loop exits. Without this, a subsequent ReadAsync() call would
+                    // wait forever on an empty, non-completed queue if the caller
                     // retries after an exception (e.g. a fetcher error that the
                     // downloader doesn't know about).
                     if (HasError)
@@ -539,12 +582,28 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                     else
                     {
                         _isCompleted = true;
-                        try { _resultQueue.CompleteAdding(); }
+                        _resultQueue.Writer.TryComplete();
+                    }
+
+                    // On cancellation (StopAsync/Dispose), wait for in-flight download tasks to
+                    // finish before returning so they cannot leak memory permits or race disposal
+                    // of the straggler detector and buffered results.
+                    if ((cancellationToken.IsCancellationRequested || unenqueuedResult != null) && downloadTasks.Count > 0)
+                    {
+                        try
+                        {
+                            await Task.WhenAll(downloadTasks.Keys).ConfigureAwait(false);
+                        }
                         catch (Exception ex)
                         {
-                            activity?.AddException(ex, [new("error.context", "cloudfetch.result_queue_already_completed")]);
+                            if (!cancellationToken.IsCancellationRequested)
+                            {
+                                activity?.AddException(ex, [new("error.context", "cloudfetch.wait_for_downloads_cleanup")]);
+                            }
                         }
                     }
+
+                    unenqueuedResult?.Dispose();
                 }
             });
         }
@@ -1025,20 +1084,16 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
             }
         }
 
+        private static int GetQueueCount(Channel<IDownloadResult> queue) =>
+            queue.Reader.CanCount ? queue.Reader.Count : 0;
+
         private void CompleteWithError(Activity? activity = null)
         {
             // Mark the download as completed with error
             _isCompleted = true;
 
-            try
-            {
-                // Mark the result queue as completed to prevent further additions
-                _resultQueue.CompleteAdding();
-            }
-            catch (Exception ex)
-            {
-                activity?.AddException(ex, [new("error.context", "cloudfetch.complete_with_error_failed")]);
-            }
+            // Mark the result queue as completed to prevent further additions and unblock waiting readers
+            _resultQueue.Writer.TryComplete();
         }
 
         // Helper method to sanitize URLs for logging (to avoid exposing sensitive information)

@@ -22,10 +22,10 @@
 */
 
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using Apache.Arrow.Adbc.Tracing;
 
@@ -38,7 +38,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
     internal abstract class CloudFetchResultFetcher : ICloudFetchResultFetcher
     {
         protected readonly ICloudFetchMemoryBufferManager _memoryManager;
-        protected readonly BlockingCollection<IDownloadResult> _downloadQueue;
+        protected readonly Channel<IDownloadResult> _downloadQueue;
         protected volatile bool _hasMoreResults;
         protected volatile bool _isCompleted;
         private Task? _fetchTask;
@@ -52,7 +52,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
         /// <param name="downloadQueue">The queue to add download tasks to.</param>
         protected CloudFetchResultFetcher(
             ICloudFetchMemoryBufferManager memoryManager,
-            BlockingCollection<IDownloadResult> downloadQueue)
+            Channel<IDownloadResult> downloadQueue)
         {
             _memoryManager = memoryManager ?? throw new ArgumentNullException(nameof(memoryManager));
             _downloadQueue = downloadQueue ?? throw new ArgumentNullException(nameof(downloadQueue));
@@ -73,7 +73,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
         public Exception? Error => _error;
 
         /// <inheritdoc />
-        public async Task StartAsync(CancellationToken cancellationToken)
+        public Task StartAsync(CancellationToken cancellationToken)
         {
             if (_fetchTask != null)
             {
@@ -89,7 +89,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
             _cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             _fetchTask = FetchResultsAsync(_cancellationTokenSource.Token);
 
-            await Task.Yield();
+            return Task.CompletedTask;
         }
 
         /// <inheritdoc />
@@ -152,7 +152,8 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
         /// It should also update _hasMoreResults based on whether there are more results available.
         /// </summary>
         /// <param name="cancellationToken">The cancellation token.</param>
-        protected abstract void ProcessInitialResultsAsync(CancellationToken cancellationToken);
+        /// <returns>A task representing the asynchronous operation.</returns>
+        protected abstract Task ProcessInitialResultsAsync(CancellationToken cancellationToken);
 
         /// <summary>
         /// Fetches the next batch of results from the protocol.
@@ -178,12 +179,14 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
         {
             try
             {
+                // Yield execution immediately so StartAsync returns synchronously without blocking
+                // the caller or stalling before the downloader starts.
+                await Task.Yield();
+
                 // Process direct results first, if available
-                if (await HasInitialResultsAsync(cancellationToken))
+                if (await HasInitialResultsAsync(cancellationToken).ConfigureAwait(false))
                 {
-                    // Yield execution so the download queue doesn't get blocked before downloader is started
-                    await Task.Yield();
-                    ProcessInitialResultsAsync(cancellationToken);
+                    await ProcessInitialResultsAsync(cancellationToken).ConfigureAwait(false);
                 }
 
                 // Continue fetching as needed
@@ -211,6 +214,10 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                     }
                 }
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // Expected when cancellation is requested during initial results processing
+            }
             catch (Exception ex)
             {
                 Activity.Current?.AddEvent("cloudfetch.fetcher_unhandled_error", [
@@ -233,10 +240,10 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                     new("error_type", _error?.GetType().Name ?? "(none)")
                 ]);
                 // Always add the end of results guard to signal completion to the downloader.
-                // Use Add with cancellation token to exit promptly when cancelled.
+                // Use WriteAsync with cancellation token to exit promptly when cancelled without blocking a thread.
                 try
                 {
-                    _downloadQueue.Add(EndOfResultsGuard.Instance, cancellationToken);
+                    await _downloadQueue.Writer.WriteAsync(EndOfResultsGuard.Instance, cancellationToken).ConfigureAwait(false);
                     Activity.Current?.AddEvent("cloudfetch.end_of_results_guard_added");
                 }
                 catch (OperationCanceledException)
@@ -250,7 +257,11 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                         new("error_type", ex.GetType().Name)
                     ]);
                 }
-                _isCompleted = true;
+                finally
+                {
+                    _downloadQueue.Writer.TryComplete();
+                    _isCompleted = true;
+                }
             }
         }
     }

@@ -15,11 +15,11 @@
 */
 
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Net.Http;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using AdbcDrivers.Databricks.Reader.CloudFetch;
 using AdbcDrivers.HiveServer2.Hive2;
@@ -61,8 +61,8 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
             var memoryManager = new Mock<ICloudFetchMemoryBufferManager>();
             memoryManager.Setup(m => m.AcquireMemoryAsync(It.IsAny<long>(), It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
 
-            using var downloadQueue = new BlockingCollection<IDownloadResult>(new ConcurrentQueue<IDownloadResult>(), 10);
-            using var resultQueue = new BlockingCollection<IDownloadResult>(new ConcurrentQueue<IDownloadResult>(), 10);
+            var downloadQueue = Channel.CreateBounded<IDownloadResult>(10);
+            var resultQueue = Channel.CreateBounded<IDownloadResult>(10);
             var downloader = new CloudFetchDownloader(
                 statement.Object,
                 downloadQueue,
@@ -77,8 +77,8 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
                 retryDelayMs: 10);
 
             await downloader.StartAsync(CancellationToken.None);
-            downloadQueue.Add(downloadResult.Object);
-            downloadQueue.Add(EndOfResultsGuard.Instance);
+            await downloadQueue.Writer.WriteAsync(downloadResult.Object);
+            await downloadQueue.Writer.WriteAsync(EndOfResultsGuard.Instance);
             await WithTimeout(requestStarted.Task);
 
             var stopwatch = Stopwatch.StartNew();

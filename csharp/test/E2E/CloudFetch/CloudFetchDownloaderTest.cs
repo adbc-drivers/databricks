@@ -22,13 +22,13 @@
 */
 
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using AdbcDrivers.Databricks.Reader.CloudFetch;
 using Apache.Arrow.Adbc;
@@ -43,8 +43,8 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
 {
     public class CloudFetchDownloaderTest : IDisposable
     {
-        private readonly BlockingCollection<IDownloadResult> _downloadQueue;
-        private readonly BlockingCollection<IDownloadResult> _resultQueue;
+        private readonly Channel<IDownloadResult> _downloadQueue;
+        private readonly Channel<IDownloadResult> _resultQueue;
         private readonly Mock<ICloudFetchMemoryBufferManager> _mockMemoryManager;
         private readonly Mock<IHiveServer2Statement> _mockStatement;
         private readonly Mock<ICloudFetchResultFetcher> _mockResultFetcher;
@@ -52,8 +52,8 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
 
         public CloudFetchDownloaderTest()
         {
-            _downloadQueue = new BlockingCollection<IDownloadResult>(new ConcurrentQueue<IDownloadResult>(), 10);
-            _resultQueue = new BlockingCollection<IDownloadResult>(new ConcurrentQueue<IDownloadResult>(), 10);
+            _downloadQueue = Channel.CreateBounded<IDownloadResult>(10);
+            _resultQueue = Channel.CreateBounded<IDownloadResult>(10);
             _mockMemoryManager = new Mock<ICloudFetchMemoryBufferManager>();
             _mockStatement = new Mock<IHiveServer2Statement>();
             _mockResultFetcher = new Mock<ICloudFetchResultFetcher>();
@@ -120,7 +120,7 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
                 false); // isLz4Compressed
 
             // Add the end of results guard to the result queue
-            _resultQueue.Add(EndOfResultsGuard.Instance);
+            _resultQueue.Writer.TryWrite(EndOfResultsGuard.Instance);
 
             // Act
             await downloader.StartAsync(CancellationToken.None);
@@ -184,13 +184,13 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
 
             // Act
             await downloader.StartAsync(CancellationToken.None);
-            _downloadQueue.Add(mockDownloadResult.Object);
+            _downloadQueue.Writer.TryWrite(mockDownloadResult.Object);
 
             // Wait for the download to be processed
             await Task.Delay(100);
 
             // Add the end of results guard to complete the downloader
-            _downloadQueue.Add(EndOfResultsGuard.Instance);
+            _downloadQueue.Writer.TryWrite(EndOfResultsGuard.Instance);
 
             // Wait for the result to be available
             var result = await downloader.GetNextDownloadedFileAsync(CancellationToken.None);
@@ -269,10 +269,10 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
 
             // Act
             await downloader.StartAsync(CancellationToken.None);
-            _downloadQueue.Add(mockDownloadResult.Object);
+            _downloadQueue.Writer.TryWrite(mockDownloadResult.Object);
 
             // Add the end of results guard to complete the downloader
-            _downloadQueue.Add(EndOfResultsGuard.Instance);
+            _downloadQueue.Writer.TryWrite(EndOfResultsGuard.Instance);
 
             // Wait for the download to fail - poll deterministically instead of fixed delay
             int maxWaitMs = 5000;
@@ -366,11 +366,11 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
             // Act
             await downloader.StartAsync(CancellationToken.None);
             Console.WriteLine("Downloader started");
-            _downloadQueue.Add(mockDownloadResult.Object);
+            _downloadQueue.Writer.TryWrite(mockDownloadResult.Object);
             Console.WriteLine("Added download result to queue");
 
             // Add the end of results guard immediately
-            _downloadQueue.Add(EndOfResultsGuard.Instance);
+            _downloadQueue.Writer.TryWrite(EndOfResultsGuard.Instance);
             Console.WriteLine("Added end guard");
 
             // Wait for the download to fail - use a timeout to avoid hanging
@@ -467,7 +467,7 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
 
             // Act
             await downloader.StartAsync(CancellationToken.None);
-            _downloadQueue.Add(mockDownloadResult.Object);
+            _downloadQueue.Writer.TryWrite(mockDownloadResult.Object);
 
             // Wait for the download to start
             await downloadStarted.Task;
@@ -567,7 +567,7 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
             // Add all downloads to the queue
             foreach (var result in downloadResults)
             {
-                _downloadQueue.Add(result);
+                _downloadQueue.Writer.TryWrite(result);
             }
 
             // Wait for the first two downloads to start
@@ -593,7 +593,7 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
             downloadCompletedEvents[2].SetResult(true);
 
             // Add the end of results guard to complete the downloader
-            _downloadQueue.Add(EndOfResultsGuard.Instance);
+            _downloadQueue.Writer.TryWrite(EndOfResultsGuard.Instance);
 
             // Cleanup
             await downloader.StopAsync();
@@ -699,10 +699,10 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
 
             // Act
             await downloader.StartAsync(CancellationToken.None);
-            _downloadQueue.Add(mockDownloadResult.Object);
+            _downloadQueue.Writer.TryWrite(mockDownloadResult.Object);
 
             // Add the end of results guard to complete the downloader
-            _downloadQueue.Add(EndOfResultsGuard.Instance);
+            _downloadQueue.Writer.TryWrite(EndOfResultsGuard.Instance);
 
             // Wait for the download to actually complete
             var result = await downloader.GetNextDownloadedFileAsync(CancellationToken.None);
@@ -820,10 +820,10 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
             await downloader.StartAsync(CancellationToken.None);
 
             // Add all three downloads to the queue
-            _downloadQueue.Add(downloadResult1);
-            _downloadQueue.Add(downloadResult2);
-            _downloadQueue.Add(downloadResult3);
-            _downloadQueue.Add(EndOfResultsGuard.Instance);
+            _downloadQueue.Writer.TryWrite(downloadResult1);
+            _downloadQueue.Writer.TryWrite(downloadResult2);
+            _downloadQueue.Writer.TryWrite(downloadResult3);
+            _downloadQueue.Writer.TryWrite(EndOfResultsGuard.Instance);
 
             // Wait for all downloads to complete
             // Each download takes: 10ms (memory acquisition) + 20ms (HTTP download) = 30ms
@@ -833,7 +833,7 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
             // Verify items appear in resultQueue in FIFO order
             // Note: resultQueue is populated at CloudFetchDownloader.cs:324 immediately after memory acquisition
             var queueItems = new List<long>();
-            foreach (var item in _resultQueue)
+            while (_resultQueue.Reader.TryRead(out var item))
             {
                 if (item != EndOfResultsGuard.Instance)
                 {
@@ -932,8 +932,6 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
         public void Dispose()
         {
             _activityTrace?.Dispose();
-            _downloadQueue?.Dispose();
-            _resultQueue?.Dispose();
         }
     }
 }

@@ -15,10 +15,10 @@
 */
 
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using AdbcDrivers.Databricks.Reader.CloudFetch;
 using AdbcDrivers.Databricks.StatementExecution;
@@ -34,14 +34,14 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
     {
         private readonly Mock<IStatementExecutionClient> _mockClient;
         private readonly Mock<ICloudFetchMemoryBufferManager> _mockMemoryManager;
-        private readonly BlockingCollection<IDownloadResult> _downloadQueue;
+        private readonly Channel<IDownloadResult> _downloadQueue;
         private readonly string _testStatementId = "test-statement-123";
 
         public StatementExecutionResultFetcherTest()
         {
             _mockClient = new Mock<IStatementExecutionClient>();
             _mockMemoryManager = new Mock<ICloudFetchMemoryBufferManager>();
-            _downloadQueue = new BlockingCollection<IDownloadResult>(new ConcurrentQueue<IDownloadResult>(), 10);
+            _downloadQueue = Channel.CreateBounded<IDownloadResult>(10);
         }
 
         #region Manifest-Based Fetching Tests
@@ -113,7 +113,7 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
             // Assert
             // The download queue should contain our result links
             var downloadResults = new List<IDownloadResult>();
-            while (_downloadQueue.TryTake(out var result))
+            while (_downloadQueue.Reader.TryRead(out var result))
             {
                 if (result == EndOfResultsGuard.Instance)
                 {
@@ -199,7 +199,7 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
 
             // Capacity-1 queue: chunk 0's link fills it, so enqueueing chunk 1 blocks until a
             // consumer takes something (there is none until the assertion below passes).
-            using var boundedQueue = new BlockingCollection<IDownloadResult>(new ConcurrentQueue<IDownloadResult>(), 1);
+            var boundedQueue = Channel.CreateBounded<IDownloadResult>(1);
             var fetcher = new StatementExecutionResultFetcher(
                 _mockClient.Object,
                 _testStatementId,
@@ -218,8 +218,14 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
                 winner == chunk2Fetched.Task,
                 "next-chunk fetch should be pipelined (issued before the current batch is consumed)");
 
-            // Cleanup: drain so the blocked enqueue can complete, then stop.
-            _ = Task.Run(() => { while (boundedQueue.TryTake(out _, 100)) { } });
+            // Cleanup: drain so the waiting enqueue can complete, then stop.
+            _ = Task.Run(async () =>
+            {
+                while (await boundedQueue.Reader.WaitToReadAsync())
+                {
+                    while (boundedQueue.Reader.TryRead(out _)) { }
+                }
+            });
             await fetcher.StopAsync();
         }
 
@@ -275,7 +281,7 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
 
             // Assert
             var downloadResults = new List<IDownloadResult>();
-            while (_downloadQueue.TryTake(out var result))
+            while (_downloadQueue.Reader.TryRead(out var result))
             {
                 if (result != EndOfResultsGuard.Instance)
                 {
@@ -375,7 +381,7 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
             _mockClient.Verify(c => c.GetResultChunkAsync(_testStatementId, 1, It.IsAny<CancellationToken>()), Times.Once);
 
             var downloadResults = new List<IDownloadResult>();
-            while (_downloadQueue.TryTake(out var result))
+            while (_downloadQueue.Reader.TryRead(out var result))
             {
                 if (result != EndOfResultsGuard.Instance)
                 {
@@ -555,7 +561,7 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
 
             // Assert
             var nonGuardItems = new List<IDownloadResult>();
-            while (_downloadQueue.TryTake(out var result))
+            while (_downloadQueue.Reader.TryRead(out var result))
             {
                 if (result != EndOfResultsGuard.Instance)
                 {
@@ -688,7 +694,6 @@ namespace AdbcDrivers.Databricks.Tests.CloudFetch
 
         public void Dispose()
         {
-            _downloadQueue?.Dispose();
             GC.SuppressFinalize(this);
         }
 
