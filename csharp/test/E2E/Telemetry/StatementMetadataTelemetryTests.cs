@@ -33,7 +33,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.Telemetry
     /// E2E tests for statement-level metadata command telemetry.
     /// Validates that metadata commands executed via DatabricksStatement.ExecuteQuery
     /// (e.g., SqlQuery = "getcatalogs") emit telemetry with correct StatementType.Metadata
-    /// and the appropriate OperationType, rather than StatementType.Query/OperationType.ExecuteStatement.
+    /// and the appropriate OperationType, rather than StatementType.Sql/OperationType.ExecuteStatement.
     /// </summary>
     public class StatementMetadataTelemetryTests : TestBase<DatabricksTestConfiguration, DatabricksTestEnvironment>
     {
@@ -231,7 +231,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.Telemetry
 
                 var protoLog = TelemetryTestHelpers.GetProtoLog(log);
 
-                // Verify statement type is METADATA (not QUERY)
+                // Verify statement type is METADATA (not SQL)
                 Assert.Equal(StatementType.Metadata, protoLog.SqlOperation.StatementType);
 
                 // Verify operation type matches the metadata command

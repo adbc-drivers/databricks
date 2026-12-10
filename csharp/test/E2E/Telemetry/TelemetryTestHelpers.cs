@@ -221,7 +221,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.Telemetry
                 "operation_type should not be UNSPECIFIED");
 
             // Result latency should be present for queries
-            if (sqlOp.StatementType == Statement.Types.Type.Query)
+            if (sqlOp.StatementType == Statement.Types.Type.Sql)
             {
                 Assert.NotNull(sqlOp.ResultLatency);
                 Assert.True(sqlOp.ResultLatency.ResultSetReadyLatencyMillis >= 0,

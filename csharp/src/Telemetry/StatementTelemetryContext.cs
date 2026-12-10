@@ -76,7 +76,7 @@ namespace AdbcDrivers.Databricks.Telemetry
         public string? StatementId { get; set; }
 
         /// <summary>
-        /// Gets or sets the type of statement (QUERY, UPDATE, METADATA, etc.).
+        /// Gets or sets the type of statement (SQL, UPDATE, METADATA, etc.).
         /// </summary>
         public StatementType StatementType { get; set; }
 
