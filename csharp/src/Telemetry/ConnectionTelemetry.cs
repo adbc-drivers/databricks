@@ -40,6 +40,8 @@ namespace AdbcDrivers.Databricks.Telemetry
     /// </summary>
     internal sealed class ConnectionTelemetry : IConnectionTelemetry
     {
+        internal static readonly TimeSpan DisposeWaitTimeout = TimeSpan.FromSeconds(5);
+
         private readonly string _host;
         private ITelemetryClient? _telemetryClient;
 
@@ -346,23 +348,8 @@ namespace AdbcDrivers.Databricks.Telemetry
 
                     try
                     {
-                        await _telemetryClient.FlushAsync(CancellationToken.None).ConfigureAwait(false);
-                        Activity.Current?.AddEvent(new ActivityEvent("telemetry.dispose.flushed"));
-                    }
-                    catch (Exception ex)
-                    {
-                        Activity.Current?.AddEvent(new ActivityEvent("telemetry.dispose.flush_error",
-                            tags: new ActivityTagsCollection
-                            {
-                                { "error.type", ex.GetType().Name },
-                                { "error.message", ex.Message }
-                            }));
-                    }
-
-                    try
-                    {
                         await TelemetryClientManager.GetInstance()
-                            .ReleaseClientAsync(_host)
+                            .ReleaseClientAsync(_host, _telemetryClient)
                             .ConfigureAwait(false);
                         Activity.Current?.AddEvent(new ActivityEvent("telemetry.dispose.client_released"));
                     }
