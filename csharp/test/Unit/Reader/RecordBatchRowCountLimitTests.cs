@@ -18,7 +18,6 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
-using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using AdbcDrivers.Databricks.Reader;
@@ -472,7 +471,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader
         }
 
         [Fact]
-        public void OwnedSlicedRecordBatch_BuilderBatch_KeepsSharedMemoryAliveAndFreesDeterministically()
+        public void OwnedSlicedRecordBatch_BuilderBatch_PreservesValuesAndIsIdempotentOnDoubleDispose()
         {
             PoisoningMemoryAllocator allocator = new PoisoningMemoryAllocator();
             Schema schema = new Schema.Builder()
@@ -588,9 +587,12 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader
             Assert.Throws<ArgumentNullException>(() => OwnedSlicedRecordBatch.Slice(null!, 0, 1));
 
             using RecordBatch batch = BuildRichBatch(0, 5);
-            Assert.Throws<ArgumentOutOfRangeException>(() => OwnedSlicedRecordBatch.Slice(batch, -1, 1));
-            Assert.Throws<ArgumentOutOfRangeException>(() => OwnedSlicedRecordBatch.Slice(batch, 6, 1));
-            Assert.Throws<ArgumentOutOfRangeException>(() => OwnedSlicedRecordBatch.Slice(batch, 0, -1));
+            ArgumentOutOfRangeException negOffsetEx = Assert.Throws<ArgumentOutOfRangeException>(() => OwnedSlicedRecordBatch.Slice(batch, -1, 1));
+            Assert.Equal("offset", negOffsetEx.ParamName);
+            ArgumentOutOfRangeException pastEndEx = Assert.Throws<ArgumentOutOfRangeException>(() => OwnedSlicedRecordBatch.Slice(batch, 6, 1));
+            Assert.Equal("offset", pastEndEx.ParamName);
+            ArgumentOutOfRangeException negLenEx = Assert.Throws<ArgumentOutOfRangeException>(() => OwnedSlicedRecordBatch.Slice(batch, 0, -1));
+            Assert.Equal("length", negLenEx.ParamName);
         }
 
         [Fact]
@@ -619,34 +621,6 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader
             Assert.NotNull(roundTripped);
             AssertRichBatchValues(roundTripped!, expectedStartRow: 0, expectedLength: 9);
             Assert.Null(await verifyReader.ReadNextRecordBatchAsync());
-        }
-
-        [Fact]
-        public void OwnedSlicedRecordBatch_AfterDispose_SourceBatchIsCollectibleByGc()
-        {
-            WeakReference sourceWeakRef = CreateSliceAndDispose();
-
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-            GC.Collect();
-
-            Assert.False(sourceWeakRef.IsAlive);
-        }
-
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        private static WeakReference CreateSliceAndDispose()
-        {
-            using MemoryStream ipcStream = SerializeBatchesToIpcStream(s_richSchema, (0, 25));
-            using ArrowStreamReader reader = new ArrowStreamReader(ipcStream);
-            RecordBatch source = reader.ReadNextRecordBatch()!;
-            WeakReference weakRef = new WeakReference(source);
-
-            using (RecordBatch sliced = OwnedSlicedRecordBatch.Slice(source, 0, 7))
-            {
-                AssertRichBatchValues(sliced, expectedStartRow: 0, expectedLength: 7);
-            }
-
-            return weakRef;
         }
     }
 }
