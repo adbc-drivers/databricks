@@ -63,6 +63,106 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
             Assert.Equal(normalizeEmptyTableType ? 1 : 0, filtered.Count);
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task NativeTables_SortAcrossBatchesByTypeCatalogSchemaAndName(bool filterTypes)
+        {
+            var schema = new Schema(MetadataSchemaFactory.CreateTablesSchema().FieldsList.Reverse(), null);
+            (string? Catalog, string? Schema, string? Table, string? Type, string Id)[] tables =
+            {
+                ("b", "a", "a", "TABLE", "table_b"),
+                ("a", "b", "z", "", "empty_type"),
+                ("a", "b", "a", null, "null_type"),
+                ("a", "a", "z", "TABLE", "schema_a"),
+                ("a", "a", "A", "TABLE", "upper_name"),
+                ("a", "a", "a", "TABLE", "lower_name"),
+                ("a", "a", null, "TABLE", "null_name"),
+                ("a", null, "a", "TABLE", "null_schema"),
+                (null, "a", "a", "TABLE", "fallback_catalog"),
+                ("a", "a", "a", "VIEW", "view"),
+                ("A", "a", "a", "TABLE", "upper_catalog"),
+                ("a", "A", "a", "TABLE", "upper_schema"),
+                ("a", "a", "😀", "TABLE", "unicode"),
+                (null, null, null, null, "all_null"),
+            };
+            RecordBatch BuildBatch(int offset, int count) => new(schema, schema.FieldsList.Select(field =>
+            {
+                StringArray.Builder builder = new StringArray.Builder();
+                foreach (var table in tables.Skip(offset).Take(count))
+                {
+                    string? value = field.Name switch
+                    {
+                        "TABLE_CAT" => table.Catalog,
+                        "TABLE_SCHEM" => table.Schema,
+                        "TABLE_NAME" => table.Table,
+                        "TABLE_TYPE" => table.Type,
+                        _ => field.Name + table.Id,
+                    };
+                    if (value == null) builder.AppendNull(); else builder.Append(value);
+                }
+                return (IArrowArray)builder.Build();
+            }).ToArray(), count);
+            using RecordBatch first = BuildBatch(0, 7);
+            using RecordBatch second = BuildBatch(7, 7);
+            MetadataBatches response = new MetadataBatches(new List<RecordBatch> { first, second }, true, "c");
+            string[]? tableTypes = filterTypes ? new[] { "TABLE" } : null;
+            string[] expected =
+            {
+                "upper_catalog", "null_schema", "upper_schema", "null_name", "upper_name", "lower_name",
+                "schema_a", "unicode", "null_type", "empty_type", "table_b", "all_null", "fallback_catalog",
+            };
+            if (!filterTypes) expected = expected.Concat(new[] { "view" }).ToArray();
+
+            var result = NativeMetadataResultBuilder.Build(response, schema,
+                MetadataOperation.GetTables, tableTypes);
+            using var stream = result.Stream!;
+            using RecordBatch output = (await stream.ReadNextRecordBatchAsync())!;
+            Assert.Equal(expected.Where(id => id is not ("null_schema" or "null_name" or "all_null"))
+                .Select(id => "REMARKS" + id),
+                MetadataRowReader.Tables(response, tableTypes).Select(row => row.Remarks));
+            Assert.Equal(expected.Length, output.Length);
+            for (int row = 0; row < expected.Length; row++)
+            {
+                var table = tables.Single(value => value.Id == expected[row]);
+                foreach (var field in schema.FieldsList)
+                {
+                    string? value = field.Name switch
+                    {
+                        "TABLE_CAT" => table.Catalog ?? "c",
+                        "TABLE_SCHEM" => table.Schema,
+                        "TABLE_NAME" => table.Table,
+                        "TABLE_TYPE" => string.IsNullOrEmpty(table.Type) ? "TABLE" : table.Type,
+                        _ => field.Name + table.Id,
+                    };
+                    Assert.Equal(value, ((StringArray)output.Column(field.Name)).GetString(row));
+                }
+            }
+        }
+
+#if NET8_0_OR_GREATER
+        [Fact]
+        public void NativeTables_SortKeyAllocationScalesWithRowsNotComparisons()
+        {
+            const int count = 1000;
+            var schema = MetadataSchemaFactory.CreateTablesSchema();
+            string[] values = Enumerable.Range(0, count).Select(index => $"table_{count - index:D6}").ToArray();
+            using RecordBatch batch = Strings(schema.FieldsList.Select(field => (field.Name,
+                field.Name == "TABLE_TYPE" ? Enumerable.Repeat<string?>("TABLE", count).ToArray()
+                    : values.Cast<string?>().ToArray())).ToArray());
+            MetadataBatches[] results = { new MetadataBatches(new List<RecordBatch> { batch }, true) };
+            MetadataRowReader.NativeRows(results, schema, MetadataOperation.GetTables);
+
+            long allocated = System.GC.GetAllocatedBytesForCurrentThread();
+            var rows = MetadataRowReader.NativeRows(results, schema, MetadataOperation.GetTables);
+            allocated = System.GC.GetAllocatedBytesForCurrentThread() - allocated;
+
+            Assert.Equal(count, rows.Count);
+            Assert.Equal("table_000001", rows[0].String("TABLE_NAME"));
+            Assert.InRange(allocated, 0, 512 * 1024);
+        }
+#endif
+
         [Fact]
         public void ShowColumns_OrdinalsContinueAcrossBatchesPerTable()
         {
