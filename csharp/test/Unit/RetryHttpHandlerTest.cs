@@ -50,7 +50,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
     {
         public static IEnumerable<object[]> ReplayCases()
         {
-            foreach (string contentKind in new[] { "bytes", "string", "seekable", "nonseekable", "derived", "empty", "null"
+            foreach (string contentKind in new[] { "bytes", "string", "seekable", "offset", "moved", "nonseekable", "derived", "derived-string", "derived-stream", "empty", "null"
 #if NET8_0_OR_GREATER
                 , "memory"
 #endif
@@ -74,8 +74,20 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 case "bytes": content = new ByteArrayContent(expected); break;
                 case "string": content = new StringContent(Encoding.UTF8.GetString(expected), Encoding.UTF8); break;
                 case "seekable": content = new StreamContent(new MemoryStream(expected)); break;
+                case "offset":
+                    MemoryStream offset = new MemoryStream(new byte[] { 0, 1, 2 }.Concat(expected).ToArray());
+                    offset.Position = 3;
+                    content = new StreamContent(offset);
+                    break;
                 case "nonseekable": content = new StreamContent(new NonSeekableStream(expected)); break;
+                case "moved":
+                    MemoryStream moved = new MemoryStream(new byte[] { 0, 1, 2 }.Concat(expected).ToArray());
+                    content = new StreamContent(moved);
+                    moved.Position = 3;
+                    break;
                 case "derived": content = new SingleUseContent(expected); break;
+                case "derived-string": content = new SingleUseStringContent(Encoding.UTF8.GetString(expected)); break;
+                case "derived-stream": content = new SingleUseStreamContent(expected); break;
 #if NET8_0_OR_GREATER
                 case "memory": content = new ReadOnlyMemoryContent(expected); break;
 #endif
@@ -91,7 +103,6 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             int attempts = 0;
             using CallbackHandler transport = new CallbackHandler(async (request, cancellationToken) =>
             {
-                Assert.Same(content, request.Content);
                 Assert.Equal(HttpMethod.Post, request.Method);
                 Assert.Equal("https://example.com/statements", request.RequestUri!.AbsoluteUri);
                 Assert.Equal(new[] { "one", "two" }, request.Headers.GetValues("X-Request-Values"));
@@ -124,6 +135,8 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             Assert.Equal(status == 500 ? HttpStatusCode.InternalServerError : HttpStatusCode.OK, response.StatusCode);
             Assert.Equal(status == 500 ? 1 : 3, attempts);
             if (content is SingleUseContent singleUse) Assert.Equal(1, singleUse.Serializations);
+            if (content is SingleUseStringContent singleUseString) Assert.Equal(1, singleUseString.Serializations);
+            if (content is SingleUseStreamContent singleUseStream) Assert.Equal(1, singleUseStream.Serializations);
         }
 
 #if NET8_0_OR_GREATER
@@ -131,6 +144,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         [InlineData("bytes")]
         [InlineData("string")]
         [InlineData("memory")]
+        [InlineData("stream")]
         public async Task BufferedContentDoesNotAllocateAnotherPayloadOnSuccess(string contentKind)
         {
             byte[] payload = new byte[551000];
@@ -138,13 +152,51 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 new CallbackHandler((request, cancellationToken) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK))),
                 new MockActivityTracer(), 10, 10));
             using HttpResponseMessage warmup = await client.GetAsync("https://example.com");
-            HttpContent content = contentKind == "string" ? new StringContent(new string('x', payload.Length))
+            HttpContent content = contentKind == "stream" ? new StreamContent(new MemoryStream(payload))
+                : contentKind == "string" ? new StringContent(new string('x', payload.Length))
                 : contentKind == "memory" ? new ReadOnlyMemoryContent(payload) : new ByteArrayContent(payload);
             using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, "https://example.com") { Content = content };
             long before = GC.GetAllocatedBytesForCurrentThread();
             using HttpResponseMessage response = await client.SendAsync(request);
             long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
             Assert.InRange(allocated, 0, payload.Length / 2);
+        }
+
+        [Fact]
+        public async Task SeekableContentSerializationReceivesCancellation()
+        {
+            using CancellationTokenSource cancellation = new CancellationTokenSource();
+            CancellationCheckingStream source = new CancellationCheckingStream(cancellation);
+            using HttpClient client = new HttpClient(new RetryHttpHandler(new CallbackHandler(async (request, token) =>
+            {
+                await request.Content!.CopyToAsync(Stream.Null, token);
+                return new HttpResponseMessage(HttpStatusCode.OK);
+            }), new MockActivityTracer(), 10, 10));
+            using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, "https://example.com")
+            {
+                Content = new StreamContent(source)
+            };
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.SendAsync(request, cancellation.Token));
+            Assert.True(source.CopyCalled);
+        }
+
+        private sealed class CancellationCheckingStream : MemoryStream
+        {
+            private readonly CancellationTokenSource _cancellation;
+            public bool CopyCalled { get; private set; }
+
+            public CancellationCheckingStream(CancellationTokenSource cancellation) : base(new byte[] { 1, 2, 3 })
+            {
+                _cancellation = cancellation;
+            }
+
+            public override Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
+            {
+                CopyCalled = true;
+                Assert.True(cancellationToken.CanBeCanceled);
+                _cancellation.Cancel();
+                return Task.FromCanceled(cancellationToken);
+            }
         }
 #endif
 
@@ -173,9 +225,10 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         }
 
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task HttpClientHandlerReplaysContentWithoutDisposingItBetweenAttempts(bool streaming)
+        [InlineData("bytes")]
+        [InlineData("seekable")]
+        [InlineData("nonseekable")]
+        public async Task HttpClientHandlerReplaysContentWithoutDisposingItBetweenAttempts(string contentKind)
         {
             byte[] payload = Encoding.UTF8.GetBytes("SELECT '雪\0é' /*" + new string('x', 100000) + "*/");
             TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
@@ -221,7 +274,8 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 };
                 using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, "http://127.0.0.1:" + port)
                 {
-                    Content = streaming ? new StreamContent(new NonSeekableStream(payload)) : new ByteArrayContent(payload)
+                    Content = contentKind == "bytes" ? new ByteArrayContent(payload)
+                        : new StreamContent(contentKind == "seekable" ? new MemoryStream(payload) : new NonSeekableStream(payload))
                 };
                 using HttpResponseMessage response = await client.SendAsync(request);
                 Assert.Equal(HttpStatusCode.OK, response.StatusCode);
@@ -247,6 +301,32 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             public int Serializations { get; private set; }
 
             public SingleUseContent(byte[] payload) : base(payload) { }
+
+            protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+            {
+                if (++Serializations != 1) throw new InvalidOperationException("Content serialized twice");
+                return base.SerializeToStreamAsync(stream, context);
+            }
+        }
+
+        private sealed class SingleUseStringContent : StringContent
+        {
+            public int Serializations { get; private set; }
+
+            public SingleUseStringContent(string payload) : base(payload, Encoding.UTF8) { }
+
+            protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+            {
+                if (++Serializations != 1) throw new InvalidOperationException("Content serialized twice");
+                return base.SerializeToStreamAsync(stream, context);
+            }
+        }
+
+        private sealed class SingleUseStreamContent : StreamContent
+        {
+            public int Serializations { get; private set; }
+
+            public SingleUseStreamContent(byte[] payload) : base(new MemoryStream(payload)) { }
 
             protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
             {

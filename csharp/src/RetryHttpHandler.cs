@@ -105,7 +105,17 @@ namespace AdbcDrivers.Databricks
 #endif
                     )
                 {
-                    await requestContent.LoadIntoBufferAsync();
+                    Stream? source = contentType == typeof(StreamContent)
+                        ? await requestContent.ReadAsStreamAsync()
+                        : null;
+                    if (source != null && source.CanSeek)
+                    {
+                        request.Content = new ReplayableStreamContent(requestContent, source);
+                    }
+                    else
+                    {
+                        await requestContent.LoadIntoBufferAsync();
+                    }
                 }
             }
 
@@ -415,5 +425,53 @@ namespace AdbcDrivers.Databricks
             return false;
         }
 
+        private sealed class ReplayableStreamContent : HttpContent
+        {
+            private readonly HttpContent _original;
+            private readonly Stream _source;
+            private readonly long _startPosition;
+            private readonly int _bufferSize;
+
+            public ReplayableStreamContent(HttpContent original, Stream source)
+            {
+                _original = original;
+                _source = source;
+                _startPosition = source.Position;
+                _bufferSize = (int)Math.Max(1, Math.Min(81920, source.Length - _startPosition));
+                foreach (KeyValuePair<string, IEnumerable<string>> header in original.Headers)
+                {
+                    Headers.TryAddWithoutValidation(header.Key, header.Value);
+                }
+            }
+
+            protected override bool TryComputeLength(out long length)
+            {
+                length = _source.Length - _startPosition;
+                return true;
+            }
+
+            protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+            {
+                _source.Position = _startPosition;
+                return _source.CopyToAsync(stream, _bufferSize);
+            }
+
+#if NET8_0_OR_GREATER
+            protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
+            {
+                _source.Position = _startPosition;
+                return _source.CopyToAsync(stream, _bufferSize, cancellationToken);
+            }
+#endif
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing)
+                {
+                    _original.Dispose();
+                }
+                base.Dispose(disposing);
+            }
+        }
     }
 }
