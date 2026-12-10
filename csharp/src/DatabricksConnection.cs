@@ -497,8 +497,8 @@ namespace AdbcDrivers.Databricks
 
         protected override HttpMessageHandler CreateHttpHandler()
         {
-            HttpMessageHandler baseHandler = base.CreateHttpHandler();
-            HttpMessageHandler baseAuthHandler = HiveServer2TlsImpl.NewHttpClientHandler(TlsOptions, _proxyConfigurator);
+            HttpMessageHandler baseHandler = HttpClientFactory.CreateHandler(Properties);
+            HttpMessageHandler baseAuthHandler = HttpClientFactory.CreateHandler(Properties);
 
             var config = new HttpHandlerFactory.HandlerConfig
             {

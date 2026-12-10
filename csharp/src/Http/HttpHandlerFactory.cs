@@ -306,13 +306,21 @@ namespace AdbcDrivers.Databricks.Http
         public static HandlerCreationResult CreateHandlersWithTokenProvider(HandlerConfig config)
         {
             HttpMessageHandler handler = config.BaseHandler;
-            HttpMessageHandler authHandler = config.BaseAuthHandler;
+            bool isOAuth = IsOAuthEnabled(config.Properties);
+            HttpMessageHandler? authHandler = isOAuth ? config.BaseAuthHandler : null;
+            if (!isOAuth)
+            {
+                config.BaseAuthHandler?.Dispose();
+            }
 
             // Add tracing handler (INNERMOST - closest to network) if enabled
             if (config.TracePropagationEnabled)
             {
                 handler = new TracingDelegatingHandler(handler, config.ActivityTracer, config.TraceParentHeaderName, config.TraceStateEnabled);
-                authHandler = new TracingDelegatingHandler(authHandler, config.ActivityTracer, config.TraceParentHeaderName, config.TraceStateEnabled);
+                if (authHandler != null)
+                {
+                    authHandler = new TracingDelegatingHandler(authHandler, config.ActivityTracer, config.TraceParentHeaderName, config.TraceStateEnabled);
+                }
             }
 
             // Add retry handler (OUTSIDE tracing) if any retry type is enabled
@@ -327,28 +335,34 @@ namespace AdbcDrivers.Databricks.Http
                     config.RateLimitRetry,
                     transportErrorRetryEnabled: config.TransportErrorRetry,
                     httpRequestTimeoutSeconds: config.HttpRequestTimeout);
-                authHandler = new RetryHttpHandler(
-                    authHandler,
-                    config.ActivityTracer,
-                    config.TemporarilyUnavailableRetryTimeout,
-                    config.RateLimitRetryTimeout,
-                    config.TemporarilyUnavailableRetry,
-                    config.RateLimitRetry,
-                    transportErrorRetryEnabled: config.TransportErrorRetry,
-                    httpRequestTimeoutSeconds: config.HttpRequestTimeout);
+                if (authHandler != null)
+                {
+                    authHandler = new RetryHttpHandler(
+                        authHandler,
+                        config.ActivityTracer,
+                        config.TemporarilyUnavailableRetryTimeout,
+                        config.RateLimitRetryTimeout,
+                        config.TemporarilyUnavailableRetry,
+                        config.RateLimitRetry,
+                        transportErrorRetryEnabled: config.TransportErrorRetry,
+                        httpRequestTimeoutSeconds: config.HttpRequestTimeout);
+                }
             }
 
             // Add Thrift error handler if requested (for Thrift connections only)
             if (config.AddThriftErrorHandler)
             {
                 handler = new ThriftErrorMessageHandler(handler);
-                authHandler = new ThriftErrorMessageHandler(authHandler);
+                if (authHandler != null)
+                {
+                    authHandler = new ThriftErrorMessageHandler(authHandler);
+                }
             }
 
             // Create auth HTTP client and token provider for OAuth if needed
             HttpClient? authHttpClient = null;
             OAuthClientCredentialsProvider? tokenProvider = null;
-            if (IsOAuthEnabled(config.Properties))
+            if (isOAuth && authHandler != null)
             {
                 // Note: x-databricks-org-id is intentionally NOT set on the auth client.
                 // Token requests go to the account-level OAuth endpoint (/oidc/v1/token),

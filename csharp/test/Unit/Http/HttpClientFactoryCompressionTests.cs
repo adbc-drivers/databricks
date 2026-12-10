@@ -41,24 +41,24 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Http
         public void CreateHandler_DefaultsToGzipEnabled()
         {
             // Existing callers (CloudFetch, feature-flag, Thrift) must keep negotiating gzip.
-            using var handler = HttpClientFactory.CreateHandler(EmptyProps);
-            Assert.Equal(DecompressionMethods.GZip | DecompressionMethods.Deflate, handler.AutomaticDecompression);
+            using HttpMessageHandler handler = HttpClientFactory.CreateHandler(EmptyProps);
+            Assert.IsType<DecompressionDelegatingHandler>(handler);
         }
 
         [Fact]
         public void CreateHandler_CompressionEnabled_NegotiatesGzip()
         {
-            using var handler = HttpClientFactory.CreateHandler(EmptyProps, enableResponseCompression: true);
-            Assert.Equal(DecompressionMethods.GZip | DecompressionMethods.Deflate, handler.AutomaticDecompression);
+            using HttpMessageHandler handler = HttpClientFactory.CreateHandler(EmptyProps, enableResponseCompression: true);
+            Assert.IsType<DecompressionDelegatingHandler>(handler);
         }
 
         [Fact]
         public void CreateHandler_CompressionDisabled_SendsNoAcceptEncoding()
         {
-            // No AutomaticDecompression => the handler adds no Accept-Encoding of its own; the SEA
+            // No decompression wrapper => the handler adds no Accept-Encoding of its own; the SEA
             // statements client sends Accept-Encoding: identity on top (see the tests below).
-            using var handler = HttpClientFactory.CreateHandler(EmptyProps, enableResponseCompression: false);
-            Assert.Equal(DecompressionMethods.None, handler.AutomaticDecompression);
+            using HttpMessageHandler handler = HttpClientFactory.CreateHandler(EmptyProps, enableResponseCompression: false);
+            Assert.IsType<PooledHttpHandlerCache.PooledHandlerLease>(handler);
         }
 
         [Fact]

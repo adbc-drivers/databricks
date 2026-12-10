@@ -17,10 +17,6 @@
 using System;
 using System.Collections.Generic;
 using System.Net.Http;
-using AdbcDrivers.HiveServer2;
-using AdbcDrivers.HiveServer2.Hive2;
-using AdbcDrivers.HiveServer2.Spark;
-using Apache.Arrow.Adbc;
 
 namespace AdbcDrivers.Databricks.Http
 {
@@ -31,32 +27,21 @@ namespace AdbcDrivers.Databricks.Http
     internal static class HttpClientFactory
     {
         /// <summary>
-        /// Creates an HttpClientHandler with TLS and proxy settings from connection properties.
-        /// This is the base handler used by all HttpClient instances.
+        /// Acquires a pooled HTTP transport handler configured with TLS and proxy settings from
+        /// connection properties. Disposing the returned handler releases its lease without tearing
+        /// down the shared underlying TCP/TLS connection pool.
         /// </summary>
         /// <param name="properties">Connection properties containing TLS and proxy configuration.</param>
         /// <param name="enableResponseCompression">
-        /// Whether the handler negotiates response compression (gzip) via Accept-Encoding.
+        /// Whether the handler negotiates response compression (gzip/deflate) via Accept-Encoding.
         /// Defaults to true, preserving behavior for CloudFetch, feature-flag, and Thrift clients.
         /// The SEA statements client passes false to skip the wasteful gzip of its already-LZ4
         /// base64-Arrow-in-JSON body (see <see cref="DatabricksParameters.SeaResponseCompressionEnabled"/>).
         /// </param>
-        /// <returns>Configured HttpClientHandler.</returns>
-        public static HttpClientHandler CreateHandler(IReadOnlyDictionary<string, string> properties, bool enableResponseCompression = true)
+        /// <returns>Configured HttpMessageHandler lease.</returns>
+        public static HttpMessageHandler CreateHandler(IReadOnlyDictionary<string, string> properties, bool enableResponseCompression = true)
         {
-            var tlsOptions = HiveServer2TlsImpl.GetHttpTlsOptions(properties);
-            var proxyConfigurator = HiveServer2ProxyConfigurator.FromProperties(properties);
-            var handler = HiveServer2TlsImpl.NewHttpClientHandler(tlsOptions, proxyConfigurator);
-            if (!enableResponseCompression)
-            {
-                // The handler neither negotiates nor decompresses gzip; the SEA statements client also
-                // sends Accept-Encoding: identity so the server returns the body uncompressed. For the SEA
-                // inline path this avoids gzip-ing base64-of-LZ4-Arrow (double compression), which
-                // costs ~40ms server-side for multi-MB results and nets a larger wire than Thrift's
-                // raw binary. See DatabricksParameters.SeaResponseCompressionEnabled.
-                handler.AutomaticDecompression = System.Net.DecompressionMethods.None;
-            }
-            return handler;
+            return PooledHttpHandlerCache.Shared.AcquireHandler(properties, enableResponseCompression);
         }
 
         /// <summary>

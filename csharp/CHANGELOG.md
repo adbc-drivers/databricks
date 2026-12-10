@@ -30,6 +30,11 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 - Fail CloudFetch downloads promptly when the connection is closed mid-stream, instead of
   retrying against the disposed HTTP client for the whole retry budget (#659)
 
+### Performance
+
+- Reuse pooled HTTP transport handlers across feature-flag fetches and SEA/Thrift connections
+  with matching TLS and proxy settings to avoid redundant TLS handshakes on connect
+
 ## [1.1.11] - 2026-10-06
 
 ### Fixed
