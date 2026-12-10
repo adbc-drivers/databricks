@@ -162,6 +162,8 @@ namespace AdbcDrivers.Databricks
 
         internal bool HasRetainedUtf8Writer => _utf8Writer != null;
 
+        internal int MapKeyCacheCount => _mapKeyCache?.Count ?? 0;
+
         private void ReleaseScratchBuffers()
         {
             _utf8Writer = null;
@@ -1333,6 +1335,8 @@ namespace AdbcDrivers.Databricks
 
             public CachedMapKey[] Slots => _slots;
 
+            public int Count => _count;
+
             public void EnsureCulture(CompareInfo compareInfo)
             {
                 if (!ReferenceEquals(_compareInfo, compareInfo))
@@ -1356,7 +1360,7 @@ namespace AdbcDrivers.Databricks
 
                 int hash = ComputeHash(utf8Key);
                 int idx = hash & TableMask;
-                while (true)
+                for (int probes = 0; probes < TableCapacity; probes++)
                 {
                     ref CachedMapKey entry = ref _slots[idx];
                     if (entry.HashCode == 0)
@@ -1386,6 +1390,9 @@ namespace AdbcDrivers.Databricks
 
                     idx = (idx + 1) & TableMask;
                 }
+
+                slotIndex = -1;
+                return false;
             }
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]

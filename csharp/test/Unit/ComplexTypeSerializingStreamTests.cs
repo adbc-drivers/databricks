@@ -876,6 +876,57 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             Assert.False(stream.HasRetainedScratchState);
         }
 
+        [Fact]
+        public async Task MapKeyCache_EnforcesKeyLengthAndEntryCountBounds()
+        {
+            MapType mapType = new MapType(StringType.Default, Int32Type.Default);
+            Schema schema = new Schema(new[]
+            {
+                new Field("m", mapType, true, new Dictionary<string, string> { ["Spark:DataType:SqlName"] = "MAP<STRING,INT>" })
+            }, null);
+
+            // Batch 0: one <=64-byte key (cached) and one >64-byte key (must not be cached).
+            MapArray.Builder b0 = new MapArray.Builder(mapType);
+            StringArray.Builder k0 = (StringArray.Builder)b0.KeyBuilder;
+            Int32Array.Builder v0 = (Int32Array.Builder)b0.ValueBuilder;
+            b0.Append(); k0.Append("short"); v0.Append(1);
+            b0.Append(); k0.Append(new string('a', 65)); v0.Append(2);
+            RecordBatch batch0 = new RecordBatch(schema, new IArrowArray[] { b0.Build() }, 2);
+
+            // Batch 1: >2048 distinct keys (>TableCapacity) must cap cache at 1024 without hanging.
+            MapArray.Builder b1 = new MapArray.Builder(mapType);
+            StringArray.Builder k1 = (StringArray.Builder)b1.KeyBuilder;
+            Int32Array.Builder v1 = (Int32Array.Builder)b1.ValueBuilder;
+            b1.Append();
+            for (int i = 0; i < 2100; i++)
+            {
+                k1.Append("k_" + i);
+                v1.Append(i);
+            }
+            RecordBatch batch1 = new RecordBatch(schema, new IArrowArray[] { b1.Build() }, 1);
+
+            using StubArrowArrayStream inner = new StubArrowArrayStream(schema, new[] { batch0, batch1 });
+            using ComplexTypeSerializingStream stream = new ComplexTypeSerializingStream(inner);
+
+            using (RecordBatch? first = await stream.ReadNextRecordBatchAsync())
+            {
+                Assert.NotNull(first);
+                Assert.Equal(1, stream.MapKeyCacheCount);
+            }
+
+            Task<RecordBatch?> readSecond = Task.Run(async () => await stream.ReadNextRecordBatchAsync());
+            Task completed = await Task.WhenAny(readSecond, Task.Delay(TimeSpan.FromSeconds(5)));
+            Assert.Same(readSecond, completed);
+            using (RecordBatch? second = await readSecond)
+            {
+                Assert.NotNull(second);
+                Assert.Equal(1024, stream.MapKeyCacheCount);
+            }
+
+            Assert.Null(await stream.ReadNextRecordBatchAsync());
+            Assert.Equal(0, stream.MapKeyCacheCount);
+        }
+
         [Theory]
         [InlineData("INT", false)]
         [InlineData("INT", true)]
