@@ -1,0 +1,278 @@
+/*
+ * Copyright (c) 2026 ADBC Drivers Contributors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+using System;
+using System.Buffers;
+using System.Collections.Concurrent;
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using AdbcDrivers.Databricks.Reader.CloudFetch;
+using AdbcDrivers.HiveServer2.Hive2;
+using Apache.Arrow.Adbc.Tracing;
+using K4os.Compression.LZ4.Streams;
+using Microsoft.IO;
+using Moq;
+using Xunit;
+
+namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
+{
+    public class CloudFetchDownloaderBufferTests
+    {
+        [Theory]
+        [InlineData(null, true)]
+        [InlineData(0L, true)]
+        [InlineData(1L, true)]
+        [InlineData(10_000_000L, true)]
+        [InlineData(null, false)]
+        public async Task Download_PreservesEveryByteRegardlessOfContentLength(long? contentLength, bool compressed)
+        {
+            byte[] expected = Payload(300_000);
+            byte[] body = compressed ? Compress(expected) : expected;
+            using var fixture = new DownloadFixture(_ => new BodyStream(body), contentLength, compressed);
+            using DownloadResult result = fixture.CreateResult();
+
+            await fixture.DownloadAsync(result);
+
+            Assert.Equal(expected, ReadAll(result.DataStream));
+            Assert.Equal(1, fixture.RequestCount);
+            if (compressed) Assert.True(fixture.Manager.SmallPoolFreeSize >= body.Length);
+            result.Dispose();
+            Assert.Equal(0, fixture.Manager.SmallPoolInUseSize);
+        }
+
+        [Fact]
+        public async Task Download_RetryDiscardsLongerPartialResponse()
+        {
+            byte[] expected = Payload(9_000);
+            byte[] body = Compress(expected);
+            using var fixture = new DownloadFixture(
+                attempt => attempt == 1 ? new BodyStream(Payload(300_000), failAfter: 200_000) : new BodyStream(body));
+            using DownloadResult result = fixture.CreateResult();
+
+            await fixture.DownloadAsync(result);
+
+            Assert.Equal(2, fixture.RequestCount);
+            Assert.Equal(expected, ReadAll(result.DataStream));
+            result.Dispose();
+            Assert.Equal(0, fixture.Manager.SmallPoolInUseSize);
+        }
+
+        [Fact]
+        public async Task Download_InvalidCompressedDataDoesNotRetryOrLeakBuffers()
+        {
+            using var fixture = new DownloadFixture(_ => new BodyStream(Payload(200_000)));
+            using DownloadResult result = fixture.CreateResult();
+
+            InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() => fixture.DownloadAsync(result));
+
+            Assert.Contains("Error decompressing data", error.Message);
+            Assert.Equal(1, fixture.RequestCount);
+            Assert.Equal(0, fixture.Manager.SmallPoolInUseSize);
+        }
+
+        [Fact]
+        public async Task Download_CancelDuringBodyReadReturnsStagingBuffers()
+        {
+            using var cancellation = new CancellationTokenSource();
+            using var fixture = new DownloadFixture(_ => new BodyStream(Payload(300_000), cancelAfter: 150_000, cancellation: cancellation));
+            using DownloadResult result = fixture.CreateResult();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => fixture.DownloadAsync(result, cancellation.Token));
+
+            Assert.Equal(1, fixture.RequestCount);
+            Assert.Equal(0, fixture.Manager.SmallPoolInUseSize);
+        }
+
+        [Fact]
+        public async Task Download_DisposedResultDoesNotRetainAnyBuffers()
+        {
+            byte[] body = Compress(Payload(300_000));
+            using var fixture = new DownloadFixture(_ => new BodyStream(body));
+            DownloadResult result = fixture.CreateResult();
+            result.Dispose();
+
+            await fixture.DownloadAsync(result);
+
+            Assert.Equal(0, fixture.Manager.SmallPoolInUseSize);
+        }
+
+        [Fact]
+        public async Task Download_ConcurrentReadersKeepSeparateResponseBuffers()
+        {
+            byte[] expected = Payload(300_000);
+            byte[] body = Compress(expected);
+            using var fixture = new DownloadFixture(_ => new BodyStream(body));
+            Task[] reads = new Task[10];
+            for (int index = 0; index < reads.Length; index++)
+            {
+                reads[index] = Task.Run(async () =>
+                {
+                    using DownloadResult result = fixture.CreateResult();
+                    await fixture.DownloadAsync(result);
+                    Assert.Equal(expected, ReadAll(result.DataStream));
+                });
+            }
+
+            await Task.WhenAll(reads);
+
+            Assert.Equal(10, fixture.RequestCount);
+            Assert.Equal(0, fixture.Manager.SmallPoolInUseSize);
+        }
+
+        private static byte[] Payload(int length)
+        {
+            byte[] payload = new byte[length];
+            new Random(42).NextBytes(payload);
+            return payload;
+        }
+
+        private static byte[] Compress(byte[] payload)
+        {
+            using var output = new MemoryStream();
+            int[] frameSizes = { 0, 81_920, 0, 131_072, payload.Length - 81_920 - 131_072, 0 };
+            int offset = 0;
+            foreach (int frameSize in payload.Length > 212_992 ? frameSizes : new[] { payload.Length })
+            {
+                using (Stream compressor = LZ4Stream.Encode(output, leaveOpen: true))
+                {
+                    compressor.Write(payload, offset, frameSize);
+                }
+                offset += frameSize;
+            }
+            return output.ToArray();
+        }
+
+        private static byte[] ReadAll(Stream source)
+        {
+            using var output = new MemoryStream();
+            source.CopyTo(output);
+            return output.ToArray();
+        }
+
+        private sealed class DownloadFixture : HttpMessageHandler
+        {
+            private readonly Func<int, Stream> _response;
+            private readonly long? _contentLength;
+            private readonly HttpClient _client;
+            private readonly BlockingCollection<IDownloadResult> _downloads = new();
+            private readonly BlockingCollection<IDownloadResult> _results = new();
+            private readonly CloudFetchDownloader _downloader;
+            private readonly Mock<ICloudFetchMemoryBufferManager> _memory = new();
+            private int _requestCount;
+
+            public DownloadFixture(Func<int, Stream> response, long? contentLength = null, bool compressed = true)
+            {
+                _response = response;
+                _contentLength = contentLength;
+                _client = new HttpClient(this, disposeHandler: false);
+                var tracer = new Mock<IHiveServer2Statement>();
+                tracer.Setup(statement => statement.Trace).Returns(new ActivityTrace("CloudFetchBufferTests"));
+                _downloader = new CloudFetchDownloader(tracer.Object, _downloads, _results, _memory.Object,
+                    _client, new Mock<ICloudFetchResultFetcher>().Object, new CloudFetchConfiguration
+                    {
+                        IsLz4Compressed = compressed,
+                        ParallelDownloads = 3,
+                        MaxRetries = 2,
+                        RetryDelayMs = 1,
+                        MemoryStreamManager = Manager,
+                        Lz4BufferPool = ArrayPool<byte>.Create(4 * 1024 * 1024, 10)
+                    });
+            }
+
+            public RecyclableMemoryStreamManager Manager { get; } = new();
+            public int RequestCount => _requestCount;
+
+            public DownloadResult CreateResult() => new(0, "https://test.invalid/chunk", 0, 1, 300_000,
+                DateTime.UtcNow.AddHours(1), _memory.Object);
+
+            public async Task DownloadAsync(DownloadResult result, CancellationToken cancellationToken = default)
+            {
+                MethodInfo method = typeof(CloudFetchDownloader).GetMethod("DownloadFileAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                Task task = (Task)method.Invoke(_downloader, new object[] { result, cancellationToken })!;
+                Assert.Same(task, await Task.WhenAny(task, Task.Delay(TimeSpan.FromSeconds(10))));
+                await task;
+            }
+
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                var response = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StreamContent(_response(Interlocked.Increment(ref _requestCount)))
+                };
+                response.Content.Headers.ContentLength = _contentLength;
+                return Task.FromResult(response);
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing)
+                {
+                    _client.Dispose();
+                    _downloads.Dispose();
+                    _results.Dispose();
+                }
+                base.Dispose(disposing);
+            }
+        }
+
+        private sealed class BodyStream : Stream
+        {
+            private readonly MemoryStream _source;
+            private readonly int _failAfter;
+            private readonly int _cancelAfter;
+            private readonly CancellationTokenSource? _cancellation;
+
+            public BodyStream(byte[] data, int failAfter = int.MaxValue, int cancelAfter = int.MaxValue, CancellationTokenSource? cancellation = null)
+            {
+                _source = new MemoryStream(data);
+                _failAfter = failAfter;
+                _cancelAfter = cancelAfter;
+                _cancellation = cancellation;
+            }
+
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => false;
+            public override long Length => throw new NotSupportedException();
+            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (_source.Position >= _failAfter) throw new IOException("Connection lost during body read");
+                if (_source.Position >= _cancelAfter)
+                {
+                    _cancellation!.Cancel();
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+                return _source.ReadAsync(buffer, offset, Math.Min(count, 8191), cancellationToken);
+            }
+            public override void Flush() => throw new NotSupportedException();
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing) _source.Dispose();
+                base.Dispose(disposing);
+            }
+        }
+    }
+}

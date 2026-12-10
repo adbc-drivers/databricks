@@ -554,6 +554,9 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                 string url = downloadResult.FileUrl;
                 string sanitizedUrl = SanitizeUrl(downloadResult.FileUrl);
                 byte[]? fileData = null;
+                var memoryStreamManager = _isLz4Compressed ? _memoryStreamManager ?? new RecyclableMemoryStreamManager() : null;
+                using var compressedData = memoryStreamManager?.GetStream();
+                bool downloaded = false;
 
                 // Use the size directly from the download result
                 long size = downloadResult.Size;
@@ -707,11 +710,18 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                             bodyTimeoutCts.CancelAfter(TimeSpan.FromMinutes(_timeoutMinutes));
                             using (var contentStream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false))
                             {
-                                // Read the body into a single right-sized buffer. When Content-Length is
-                                // known (CloudFetch presigned-URL responses always provide it) this avoids the
-                                // previous MemoryStream-grow + ToArray approach, which allocated and copied the
-                                // whole payload twice.
-                                fileData = await ReadResponseBodyAsync(contentStream, contentLength, bodyTimeoutCts.Token).ConfigureAwait(false);
+                                if (compressedData != null)
+                                {
+                                    compressedData.SetLength(0);
+                                    compressedData.Position = 0;
+                                    await contentStream.CopyToAsync(compressedData, 81920, bodyTimeoutCts.Token).ConfigureAwait(false);
+                                    compressedData.Position = 0;
+                                }
+                                else
+                                {
+                                    fileData = await ReadResponseBodyAsync(contentStream, contentLength, bodyTimeoutCts.Token).ConfigureAwait(false);
+                                }
+                                downloaded = true;
                             }
                         }
                         break; // Success, exit retry loop
@@ -720,7 +730,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                         effectiveToken.IsCancellationRequested
                         && !cancellationToken.IsCancellationRequested)
                     {
-                        if (fileData != null)
+                        if (downloaded)
                         {
                             activity?.AddEvent("cloudfetch.straggler_cancelled_but_completed", [
                                 new("offset", downloadResult.StartRowOffset),
@@ -808,7 +818,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                     }
                 }
 
-                if (fileData == null)
+                if (!downloaded)
                 {
                     stopwatch.Stop();
                     activity?.AddEvent("cloudfetch.download_failed_all_retries", [
@@ -830,7 +840,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
 
                 // Process the downloaded file data
                 Stream dataStream;
-                long actualSize = fileData.Length;
+                long actualSize = compressedData?.Length ?? fileData!.Length;
 
                 // If the data is LZ4 compressed, decompress it
                 if (_isLz4Compressed)
@@ -843,11 +853,11 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                         // The returned stream must be disposed by Arrow after reading
                         // Protocol-agnostic: use resources from config (populated by caller from connection)
                         // Falls back to creating new instances if not provided (less efficient but works)
-                        var memoryStreamManager = _memoryStreamManager ?? new RecyclableMemoryStreamManager();
                         var lz4BufferPool = _lz4BufferPool ?? ArrayPool<byte>.Shared;
                         dataStream = await Lz4Utilities.DecompressLz4Async(
-                            fileData,
-                            memoryStreamManager,
+                            compressedData!,
+                            81920,
+                            memoryStreamManager!,
                             lz4BufferPool,
                             cancellationToken).ConfigureAwait(false);
 
@@ -886,7 +896,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                 }
                 else
                 {
-                    dataStream = new MemoryStream(fileData);
+                    dataStream = new MemoryStream(fileData!);
                 }
 
                 // Stop the stopwatch and log download completion
