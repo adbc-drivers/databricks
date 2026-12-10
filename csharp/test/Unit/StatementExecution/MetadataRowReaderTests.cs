@@ -141,25 +141,32 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
         }
 
 #if NET8_0_OR_GREATER
-        [Fact]
-        public void NativeTables_SortKeyAllocationScalesWithRowsNotComparisons()
+        [Theory]
+        [InlineData(0)]
+        [InlineData(1)]
+        [InlineData(1000)]
+        public void NativeTables_SortKeyAllocationScalesWithRowsNotComparisons(int count)
         {
-            const int count = 1000;
             var schema = MetadataSchemaFactory.CreateTablesSchema();
             string[] values = Enumerable.Range(0, count).Select(index => $"table_{count - index:D6}").ToArray();
             using RecordBatch batch = Strings(schema.FieldsList.Select(field => (field.Name,
                 field.Name == "TABLE_TYPE" ? Enumerable.Repeat<string?>("TABLE", count).ToArray()
                     : values.Cast<string?>().ToArray())).ToArray());
             MetadataBatches[] results = { new MetadataBatches(new List<RecordBatch> { batch }, true) };
+            MetadataRowReader.NativeRows(results, schema, MetadataOperation.GetCatalogs);
             MetadataRowReader.NativeRows(results, schema, MetadataOperation.GetTables);
 
             long allocated = System.GC.GetAllocatedBytesForCurrentThread();
+            MetadataRowReader.NativeRows(results, schema, MetadataOperation.GetCatalogs);
+            long unsortedAllocated = System.GC.GetAllocatedBytesForCurrentThread() - allocated;
+            allocated = System.GC.GetAllocatedBytesForCurrentThread();
             var rows = MetadataRowReader.NativeRows(results, schema, MetadataOperation.GetTables);
             allocated = System.GC.GetAllocatedBytesForCurrentThread() - allocated;
 
             Assert.Equal(count, rows.Count);
-            Assert.Equal("table_000001", rows[0].String("TABLE_NAME"));
+            if (count > 0) Assert.Equal("table_000001", rows[0].String("TABLE_NAME"));
             Assert.InRange(allocated, 0, 512 * 1024);
+            if (count < 2) Assert.Equal(unsortedAllocated, allocated);
         }
 #endif
 
