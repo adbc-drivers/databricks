@@ -126,8 +126,10 @@ namespace AdbcDrivers.Databricks.StatementExecution
         internal const string ArrowMetadataKey = "Spark:DataType:SqlName";
 
         internal static int? GetColumnSizeDefault(string typeName)
+            => GetColumnSizeDefault(typeName, GetBaseTypeName(typeName));
+
+        private static int? GetColumnSizeDefault(string typeName, string baseName)
         {
-            string baseName = GetBaseTypeName(typeName);
             switch (baseName)
             {
                 case "BOOLEAN":
@@ -216,15 +218,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 return new ResolvedColumnType(baseNameUtf8, precision, scale);
             }
             if (s_charBaseTypes.Contains(baseName))
-            {
-                int columnSize = baseName switch
-                {
-                    "STRING" => int.MaxValue,
-                    "CHAR" or "NCHAR" => GetParsedColumnSize(typeName) ?? 255,
-                    _ => GetParsedColumnSize(typeName) ?? SqlVarcharTypeParser.VarcharColumnSizeDefault,
-                };
-                return new ResolvedColumnType(baseNameUtf8, columnSize, null);
-            }
+                return new ResolvedColumnType(baseNameUtf8, GetColumnSizeDefault(typeName, baseName), null);
             return new ResolvedColumnType(baseNameUtf8, null, null);
         }
 
@@ -233,14 +227,9 @@ namespace AdbcDrivers.Databricks.StatementExecution
         {
             if (typeName != null)
             {
-                string baseName = GetBaseTypeName(typeName);
-                if (baseName is "DECIMAL" or "NUMERIC")
-                {
-                    columnSize = GetColumnSizeDefault(typeName);
-                    decimalDigits = GetDecimalDigitsDefault(typeName);
-                }
-                else if (s_charBaseTypes.Contains(baseName))
-                    columnSize = GetColumnSizeDefault(typeName);
+                ResolvedColumnType resolved = ResolveColumnType(typeName);
+                columnSize = resolved.ColumnSizeOverride ?? columnSize;
+                decimalDigits = resolved.DecimalDigitsOverride ?? decimalDigits;
             }
             // Thrift defaults null sizes and digits to zero before type-specific overrides.
             return (columnSize ?? 0, decimalDigits ?? 0);

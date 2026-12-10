@@ -32,7 +32,7 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 
 ### Performance
 
-- Avoid redundant row decoding and per-cell string transcoding when building native SEA column metadata results.
+- Avoid redundant row decoding and per-cell string transcoding when building native SEA column metadata results (#829).
 
 ## [1.1.11] - 2026-10-06
 
