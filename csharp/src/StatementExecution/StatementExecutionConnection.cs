@@ -1066,6 +1066,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 try
                 {
                     using var stmt = (StatementExecutionStatement)CreateStatement();
+                    stmt.IsInternalCall = true;
                     stmt.SqlQuery = query;
                     await stmt.ExecuteUpdateAsync(cancellationToken).ConfigureAwait(false);
                 }
