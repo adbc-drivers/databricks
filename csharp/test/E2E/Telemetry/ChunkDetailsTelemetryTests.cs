@@ -41,7 +41,6 @@ namespace AdbcDrivers.Databricks.Tests.E2E.Telemetry
             : base(outputHelper, new DatabricksTestEnvironment.Factory())
         {
             Skip.IfNot(Utils.CanExecuteTestConfig(TestConfigVariable));
-            Skip.If(TestConfiguration.Protocol == "rest", "CloudFetch telemetry tests are Thrift-only");
         }
 
         /// <summary>
@@ -596,7 +595,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.Telemetry
 
         /// <summary>
         /// PECO-2988: For CloudFetch results, is_compressed should reflect the actual LZ4
-        /// compression state of the downloaded chunks (from <c>metadataResp.Lz4Compressed</c>),
+        /// compression state of the downloaded chunks (from Thrift's <c>metadataResp.Lz4Compressed</c> or the SEA manifest's <c>result_compression</c>),
         /// which maps to the LZ4 capability flag on the connection. When LZ4 is enabled and the
         /// server returns compressed chunks, is_compressed should be true.
         /// </summary>

@@ -420,6 +420,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
             Assert.Equal(AdbcStatusCode.InternalError, exception.Status);
             Assert.Equal("22001", exception.SqlState);
             Assert.Equal(12345, exception.NativeError);
+            Assert.Equal("stmt-failed", exception.StatementId);
             Assert.Contains("value too long for VARCHAR", exception.Message);
         }
 

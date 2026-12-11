@@ -60,7 +60,7 @@ namespace AdbcDrivers.Databricks.Telemetry
             Exception? error);
 
         /// <summary>
-        /// Flushes pending events and releases the telemetry client.
+        /// Releases this connection's telemetry client; the host's last connection drains pending events.
         /// Safe to call multiple times.
         /// </summary>
         Task DisposeAsync();

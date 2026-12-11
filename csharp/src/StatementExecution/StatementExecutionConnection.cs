@@ -1066,6 +1066,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 try
                 {
                     using var stmt = (StatementExecutionStatement)CreateStatement();
+                    stmt.IsInternalCall = true;
                     stmt.SqlQuery = query;
                     await stmt.ExecuteUpdateAsync(cancellationToken).ConfigureAwait(false);
                 }
@@ -1133,7 +1134,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
                             Proto.Operation.Types.Type.DeleteSession,
                             Proto.Statement.Types.Type.Unspecified,
                             null, stopwatch.ElapsedMilliseconds, closeError);
-                        if (!_telemetry.DisposeAsync().Wait(TimeSpan.FromSeconds(5)))
+                        if (!_telemetry.DisposeAsync().Wait(ConnectionTelemetry.DisposeWaitTimeout))
                         {
                             activity?.AddEvent(new System.Diagnostics.ActivityEvent("telemetry.dispose.timeout"));
                         }

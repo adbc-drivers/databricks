@@ -79,7 +79,7 @@ namespace AdbcDrivers.Databricks.Telemetry
         /// Increments the reference count if the client already exists.
         /// </summary>
         /// <param name="host">The host identifier (e.g., "databricks-workspace.cloud.databricks.com").</param>
-        /// <param name="httpClient">HTTP client to use for telemetry export. Called only if a new client needs to be created.</param>
+        /// <param name="httpClient">HTTP client whose ownership is transferred here. Disposed if unused or initialization fails.</param>
         /// <param name="isAuthenticated">Whether the connection is authenticated (determines telemetry endpoint).</param>
         /// <param name="config">Telemetry configuration for the client.</param>
         /// <returns>The telemetry client for the specified host.</returns>
@@ -94,8 +94,8 @@ namespace AdbcDrivers.Databricks.Telemetry
         /// for the same host return the existing client and increment the reference count.
         /// </para>
         /// <para>
-        /// The httpClient is only used when creating a new client, not when returning
-        /// an existing client. This avoids unnecessary object creation.
+        /// A new client adopts httpClient; an existing client retains its original transport.
+        /// The unused httpClient is disposed before returning the existing client.
         /// </para>
         /// </remarks>
         public ITelemetryClient GetOrCreateClient(
@@ -104,40 +104,46 @@ namespace AdbcDrivers.Databricks.Telemetry
             bool isAuthenticated,
             TelemetryConfiguration config)
         {
-            if (string.IsNullOrWhiteSpace(host))
-            {
-                throw new System.ArgumentException("Host cannot be null or whitespace.", nameof(host));
-            }
-
             if (httpClient == null)
             {
                 throw new System.ArgumentNullException(nameof(httpClient));
             }
 
-            if (config == null)
+            try
             {
-                throw new System.ArgumentNullException(nameof(config));
-            }
-
-            // When ExporterOverride is set (testing), bypass the cache to ensure the test's
-            // capturing exporter is used even if another concurrent connection already created
-            // a client for this host with the real exporter.
-            if (ExporterOverride != null)
-            {
-                return new TelemetryClient(host, httpClient, isAuthenticated, config, ExporterOverride);
-            }
-
-            lock (_lock)
-            {
-                if (_clients.TryGetValue(host, out TelemetryClientHolder? existing))
+                if (string.IsNullOrWhiteSpace(host))
                 {
-                    existing.AddRef();
-                    return existing.Client;
+                    throw new System.ArgumentException("Host cannot be null or whitespace.", nameof(host));
+                }
+                if (config == null)
+                {
+                    throw new System.ArgumentNullException(nameof(config));
                 }
 
-                TelemetryClientHolder holder = new TelemetryClientHolder(new TelemetryClient(host, httpClient, isAuthenticated, config));
-                _clients[host] = holder;
-                return holder.Client;
+                // Override clients are independent of the host's shared client.
+                if (ExporterOverride != null)
+                {
+                    return new TelemetryClient(host, httpClient, isAuthenticated, config, ExporterOverride);
+                }
+
+                lock (_lock)
+                {
+                    if (_clients.TryGetValue(host, out TelemetryClientHolder? existing))
+                    {
+                        httpClient.Dispose();
+                        existing.AddRef();
+                        return existing.Client;
+                    }
+
+                    TelemetryClientHolder holder = new TelemetryClientHolder(new TelemetryClient(host, httpClient, isAuthenticated, config));
+                    _clients[host] = holder;
+                    return holder.Client;
+                }
+            }
+            catch
+            {
+                httpClient.Dispose();
+                throw;
             }
         }
 
@@ -146,6 +152,7 @@ namespace AdbcDrivers.Databricks.Telemetry
         /// Closes and removes the client when the reference count reaches zero.
         /// </summary>
         /// <param name="host">The host identifier.</param>
+        /// <param name="client">The client held by the releasing connection.</param>
         /// <returns>A task that completes when the operation finishes.</returns>
         /// <remarks>
         /// <para>
@@ -159,30 +166,37 @@ namespace AdbcDrivers.Databricks.Telemetry
         /// any pending telemetry events and dispose resources.
         /// </para>
         /// <para>
-        /// If the host is not found in the dictionary (e.g., already removed by another thread),
-        /// this method returns immediately without error.
+        /// An unregistered client is closed directly without changing a shared client's reference count.
         /// </para>
         /// </remarks>
-        public async Task ReleaseClientAsync(string host)
+        public async Task ReleaseClientAsync(string host, ITelemetryClient client)
         {
-            TelemetryClientHolder? toClose = null;
+            bool removedSharedClient = false;
             lock (_lock)
             {
-                if (_clients.TryGetValue(host, out TelemetryClientHolder? holder))
+                if (_clients.TryGetValue(host, out TelemetryClientHolder? holder) &&
+                    ReferenceEquals(holder.Client, client))
                 {
-                    int newCount = holder.Release();
-                    if (newCount <= 0)
+                    if (holder.Release() > 0)
                     {
-                        _clients.Remove(host);
-                        toClose = holder;
+                        return;
                     }
+                    _clients.Remove(host);
+                    removedSharedClient = true;
                 }
             }
 
-            if (toClose != null)
+            await client.CloseAsync().ConfigureAwait(false);
+            if (removedSharedClient)
             {
-                await toClose.Client.CloseAsync().ConfigureAwait(false);
-                CircuitBreakerManager.GetInstance().RemoveCircuitBreaker(host);
+                // A client registered during the drain shares this host's breaker.
+                lock (_lock)
+                {
+                    if (!_clients.ContainsKey(host))
+                    {
+                        CircuitBreakerManager.GetInstance().RemoveCircuitBreaker(host);
+                    }
+                }
             }
         }
     }

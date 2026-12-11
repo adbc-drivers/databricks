@@ -1194,8 +1194,8 @@ namespace AdbcDrivers.Databricks
                 // 1. base.Dispose runs the TCloseSessionReq RPC (in HiveServer2Connection.DisposeClient);
                 //    time it so DELETE_SESSION can report real operation_latency_ms.
                 // 2. Emit DELETE_SESSION with the captured latency (telemetry client is still alive).
-                // 3. Flush + release the telemetry client via DisposeTelemetryAsync so the
-                //    queued event is exported before we return.
+                // 3. Release telemetry with a bounded wait; the host's last connection drains it.
+                //    A remaining final drain completes in the background with the telemetry client's own HttpClient.
                 long closeSessionElapsedMs = 0;
                 Exception? closeSessionError = null;
                 var closeStopwatch = Stopwatch.StartNew();
@@ -1214,10 +1214,18 @@ namespace AdbcDrivers.Databricks
                     closeSessionElapsedMs = closeStopwatch.ElapsedMilliseconds;
                     EmitDeleteSessionTelemetry(closeSessionElapsedMs, closeSessionError);
 
-                    // Clean up telemetry client.
-                    // This is synchronous because Dispose() cannot be async; we block on
-                    // GetAwaiter().GetResult(), which is acceptable in Dispose.
-                    DisposeTelemetryAsync().GetAwaiter().GetResult();
+                    try
+                    {
+                        if (!DisposeTelemetryAsync().Wait(ConnectionTelemetry.DisposeWaitTimeout))
+                        {
+                            Activity.Current?.AddEvent(new ActivityEvent("telemetry.dispose.timeout"));
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Activity.Current?.AddEvent(new ActivityEvent("telemetry.dispose.error",
+                            tags: new ActivityTagsCollection { { "error", ex.GetType().Name } }));
+                    }
                 }
                 return;
             }
