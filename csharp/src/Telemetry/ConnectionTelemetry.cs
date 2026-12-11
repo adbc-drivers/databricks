@@ -262,7 +262,8 @@ namespace AdbcDrivers.Databricks.Telemetry
             Proto.Statement.Types.Type statementType,
             string? statementId,
             long elapsedMs,
-            Exception? error)
+            Exception? error,
+            bool isInternalCall = false)
         {
             // Defensive: never throw into driver paths. Every step is wrapped because the
             // session context could be partially populated (e.g. CREATE_SESSION fires before
@@ -285,6 +286,7 @@ namespace AdbcDrivers.Databricks.Telemetry
                         StatementId = statementId,
                         ResultFormat = Proto.ExecutionResult.Types.Format.InlineArrow,
                         IsCompressed = false,
+                        IsInternalCall = isInternalCall,
                     };
                 }
                 catch
