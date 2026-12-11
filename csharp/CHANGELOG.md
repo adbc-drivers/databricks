@@ -20,6 +20,10 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 
 ## [Unreleased]
 
+### Performance
+
+- Reuse pooled buffers for compressed CloudFetch downloads to cut allocations and peak memory (#824).
+
 ### Added
 
 - Add opt-in GeoArrow WKB results for `GEOMETRY` and `GEOGRAPHY`, including

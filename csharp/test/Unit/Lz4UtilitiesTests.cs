@@ -62,7 +62,8 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         public async Task DecompressLz4Async_ValidData_Success()
         {
             var compressed = Compress("async test");
-            using var result = await Lz4Utilities.DecompressLz4Async(compressed, _memoryManager, _bufferPool);
+            using var input = new MemoryStream(compressed);
+            using var result = await Lz4Utilities.DecompressLz4Async(input, _memoryManager, _bufferPool);
             Assert.Equal("async test", Encoding.UTF8.GetString(result.ToArray()));
             Assert.Equal(0, result.Position); // Stream positioned at start
         }
@@ -71,8 +72,38 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         public async Task DecompressLz4Async_InvalidData_ThrowsAdbcException()
         {
             var invalid = new byte[] { 0xFF, 0xFE };
+            using var input = new MemoryStream(invalid);
             await Assert.ThrowsAsync<AdbcException>(() =>
-                Lz4Utilities.DecompressLz4Async(invalid, _memoryManager, _bufferPool));
+                Lz4Utilities.DecompressLz4Async(input, _memoryManager, _bufferPool));
+        }
+
+        [Fact]
+        public async Task DecompressLz4Async_NullInputIsRejectedBeforeAllocatingOutput()
+        {
+            bool outputCreated = false;
+            _memoryManager.StreamCreated += (_, _) => outputCreated = true;
+
+            ArgumentNullException error = await Assert.ThrowsAsync<ArgumentNullException>(() =>
+                Lz4Utilities.DecompressLz4Async(null!, _memoryManager, _bufferPool));
+
+            Assert.Equal("inputStream", error.ParamName);
+            Assert.False(outputCreated);
+        }
+
+        [Fact]
+        public async Task DecompressLz4Async_NonSeekableInputIsRejectedBeforeAllocatingOutput()
+        {
+            var input = new Mock<Stream>();
+            input.Setup(stream => stream.CanSeek).Returns(false);
+            bool outputCreated = false;
+            _memoryManager.StreamCreated += (_, _) => outputCreated = true;
+
+            ArgumentException error = await Assert.ThrowsAsync<ArgumentException>(() =>
+                Lz4Utilities.DecompressLz4Async(input.Object, _memoryManager, _bufferPool));
+
+            Assert.Equal("inputStream", error.ParamName);
+            Assert.False(outputCreated);
+            input.Verify(stream => stream.Close(), Times.Never);
         }
 
         // ES-2356918: a CloudFetch file can be many concatenated LZ4 frames. K4os returns 0 from a read
@@ -140,8 +171,40 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         {
             var (compressed, expected) = MultiFrame(0, 81_920, 0, 131_072, 70_000, 0);
             Assert.Equal(expected, Lz4Utilities.DecompressLz4(compressed, _memoryManager, _bufferPool).ToArray());
-            using var asyncResult = await Lz4Utilities.DecompressLz4Async(compressed, _memoryManager, _bufferPool);
+            using var input = new MemoryStream(compressed);
+            using var asyncResult = await Lz4Utilities.DecompressLz4Async(input, _memoryManager, _bufferPool);
             Assert.Equal(expected, asyncResult.ToArray());
+        }
+
+        [Theory]
+        [InlineData(81_920)]
+        [InlineData(131_072)]
+        public async Task DecompressLz4Async_PooledInputPreservesFramesAndCallerOwnership(int bufferSize)
+        {
+            var (compressed, expected) = MultiFrame(0, 81_920, 0, 131_072, 70_000, 0);
+            using var input = _memoryManager.GetStream();
+            input.Write(compressed, 0, compressed.Length);
+            input.Position = 0;
+
+            using var result = await Lz4Utilities.DecompressLz4Async(input, bufferSize, _memoryManager, _bufferPool);
+
+            Assert.Equal(expected, result.ToArray());
+            Assert.Equal(0, result.Position);
+            Assert.True(input.CanRead);
+        }
+
+        [Fact]
+        public async Task DecompressLz4Async_InvalidPooledInputReturnsOutputBuffersAndLeavesInputOpen()
+        {
+            using var input = _memoryManager.GetStream();
+            input.Write(new byte[] { 0xFF, 0xFE }, 0, 2);
+            input.Position = 0;
+            long inputBytes = _memoryManager.SmallPoolInUseSize;
+
+            await Assert.ThrowsAsync<AdbcException>(() => Lz4Utilities.DecompressLz4Async(input, 81_920, _memoryManager, _bufferPool));
+
+            Assert.True(input.CanRead);
+            Assert.Equal(inputBytes, _memoryManager.SmallPoolInUseSize);
         }
     }
 }
