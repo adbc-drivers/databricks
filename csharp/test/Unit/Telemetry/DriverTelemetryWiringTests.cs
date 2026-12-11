@@ -46,7 +46,8 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
         /// </summary>
         private sealed class StubTelemetryClient : ITelemetryClient
         {
-            public void Enqueue(TelemetryFrontendLog log) { }
+            public List<TelemetryFrontendLog> Logs { get; } = new();
+            public void Enqueue(TelemetryFrontendLog log) => Logs.Add(log);
             public Task FlushAsync(CancellationToken ct = default) => Task.CompletedTask;
             public Task CloseAsync() => Task.CompletedTask;
             public ValueTask DisposeAsync() => default;
@@ -217,6 +218,34 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
                 if (call == OperationType.DeleteSession) deleteCount++;
             }
             Assert.Equal(1, deleteCount);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ExecuteQuery_ReportsSqlStatementType(bool async)
+        {
+            using var connection = CreateConnection();
+            var fake = new RecordingTelemetry();
+            connection.TelemetryForTesting = fake;
+            using var statement = new DatabricksStatement(connection) { SqlQuery = "SELECT 1" };
+
+            // The connection is never opened, so execution fails after the telemetry context is
+            // created and the error path emits the event.
+            await Assert.ThrowsAnyAsync<Exception>(async () =>
+            {
+                if (async)
+                {
+                    await statement.ExecuteQueryAsync();
+                }
+                else
+                {
+                    statement.ExecuteQuery();
+                }
+            });
+
+            var log = Assert.Single(((StubTelemetryClient)fake.Session!.TelemetryClient!).Logs);
+            Assert.Equal(StatementType.Sql, log.Entry!.SqlDriverLog!.SqlOperation.StatementType);
         }
 
         [Fact]
