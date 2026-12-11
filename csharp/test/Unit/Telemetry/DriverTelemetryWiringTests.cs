@@ -61,6 +61,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
             public List<OperationType> Calls { get; } = new();
             public List<Exception?> Errors { get; } = new();
             public List<string?> StatementIds { get; } = new();
+            public List<bool> InternalCalls { get; } = new();
             public Dictionary<OperationType, long> LatenciesByOp { get; } = new();
             public TelemetrySessionContext? Session { get; }
                 = new TelemetrySessionContext
@@ -81,11 +82,13 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
                 StatementType statementType,
                 string? statementId,
                 long elapsedMs,
-                Exception? error)
+                Exception? error,
+                bool isInternalCall = false)
             {
                 Calls.Add(operationType);
                 Errors.Add(error);
                 StatementIds.Add(statementId);
+                InternalCalls.Add(isInternalCall);
                 LatenciesByOp[operationType] = elapsedMs;
             }
 
@@ -284,6 +287,23 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
                 if (call == OperationType.CloseStatement) closeCount++;
             }
             Assert.Equal(1, closeCount);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void StatementCancelAndClose_CarryInternalCall(bool internalCall)
+        {
+            using var connection = CreateConnection();
+            var fake = new RecordingTelemetry();
+            connection.TelemetryForTesting = fake;
+
+            var statement = new DatabricksStatement(connection) { IsInternalCall = internalCall };
+            statement.Cancel();
+            statement.Dispose();
+
+            Assert.Equal(new[] { OperationType.CancelStatement, OperationType.CloseStatement }, fake.Calls);
+            Assert.Equal(new[] { internalCall, internalCall }, fake.InternalCalls);
         }
 
         [Fact]
