@@ -16,6 +16,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Text.Json;
@@ -142,6 +143,301 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
                     StatementId = StatementId,
                     Status = new StatementStatus { State = "RUNNING" }
                 });
+        }
+
+        [Theory]
+        [InlineData("PENDING", false)]
+        [InlineData("RUNNING", false)]
+        [InlineData("PENDING", true)]
+        [InlineData("RUNNING", true)]
+        public async Task Execution_PollsBeforeWaitingForInterval(string initialState, bool update)
+        {
+            var pollStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _mockClient
+                .Setup(client => client.ExecuteStatementAsync(It.IsAny<ExecuteStatementRequest>(), It.IsAny<CancellationToken>()))
+                .Returns(async () =>
+                {
+                    await Task.Yield();
+                    return new ExecuteStatementResponse
+                    {
+                        StatementId = StatementId,
+                        Status = new StatementStatus { State = initialState }
+                    };
+                });
+            _mockClient
+                .Setup(client => client.GetStatementAsync(StatementId, It.IsAny<CancellationToken>()))
+                .Callback(() => pollStarted.TrySetResult(true))
+                .ReturnsAsync(new GetStatementResponse
+                {
+                    StatementId = StatementId,
+                    Status = new StatementStatus { State = "SUCCEEDED" },
+                    Manifest = new ResultManifest { Format = "ARROW_STREAM", Chunks = new List<ResultChunk>() }
+                });
+
+            using var statement = CreateStatement(queryTimeoutSeconds: 1, pollingIntervalMs: 10000);
+            using var cancellation = new CancellationTokenSource();
+            Task execution = update
+                ? statement.ExecuteUpdateAsync(cancellation.Token)
+                : statement.ExecuteQueryAsync(cancellation.Token);
+            try
+            {
+                Assert.Same(pollStarted.Task, await Task.WhenAny(pollStarted.Task, Task.Delay(5000)));
+                _mockClient.Verify(client => client.GetStatementAsync(StatementId, It.IsAny<CancellationToken>()), Times.Once);
+                await execution;
+            }
+            finally
+            {
+                cancellation.Cancel();
+                try { await execution; }
+                catch (OperationCanceledException) { }
+            }
+        }
+
+        [Theory]
+        [InlineData("PENDING")]
+        [InlineData("RUNNING")]
+        public async Task Execution_WaitsBetweenIncompletePolls(string state)
+        {
+            var pollStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var secondPollStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _mockClient
+                .Setup(client => client.ExecuteStatementAsync(It.IsAny<ExecuteStatementRequest>(), It.IsAny<CancellationToken>()))
+                .Returns(async () =>
+                {
+                    await Task.Yield();
+                    return new ExecuteStatementResponse
+                    {
+                        StatementId = StatementId,
+                        Status = new StatementStatus { State = "RUNNING" }
+                    };
+                });
+            _mockClient
+                .SetupSequence(client => client.GetStatementAsync(StatementId, It.IsAny<CancellationToken>()))
+                .Returns(() =>
+                {
+                    pollStarted.TrySetResult(true);
+                    return Task.FromResult(new GetStatementResponse { StatementId = StatementId, Status = new StatementStatus { State = state } });
+                })
+                .Returns(() =>
+                {
+                    secondPollStarted.TrySetResult(true);
+                    return Task.FromResult(new GetStatementResponse
+                    {
+                        StatementId = StatementId,
+                        Status = new StatementStatus { State = "SUCCEEDED" },
+                        Manifest = new ResultManifest { Format = "ARROW_STREAM", Chunks = new List<ResultChunk>() }
+                    });
+                });
+
+            using var statement = CreateStatement(queryTimeoutSeconds: 0, pollingIntervalMs: 10000);
+            using var cancellation = new CancellationTokenSource();
+            var execution = statement.ExecuteQueryAsync(cancellation.Token);
+            try
+            {
+                Assert.Same(pollStarted.Task, await Task.WhenAny(pollStarted.Task, Task.Delay(5000)));
+                Task observation = Task.Delay(100);
+                Assert.Same(observation, await Task.WhenAny(secondPollStarted.Task, observation));
+                _mockClient.Verify(client => client.GetStatementAsync(StatementId, It.IsAny<CancellationToken>()), Times.Once);
+                Assert.False(execution.IsCompleted);
+                cancellation.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => execution);
+                _mockClient.Verify(client => client.GetStatementAsync(StatementId, It.IsAny<CancellationToken>()), Times.Once);
+                _mockClient.Verify(client => client.CancelStatementAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+            }
+            finally
+            {
+                cancellation.Cancel();
+                try { await execution; }
+                catch (OperationCanceledException) { }
+            }
+        }
+
+        [Theory]
+        [InlineData(800)]
+        [InlineData(1200)]
+        public async Task Execution_PollDurationCountsTowardInterval(int pollDurationMs)
+        {
+            SetupExecuteReturnsRunning();
+            Stopwatch sinceResponse = new Stopwatch();
+            double remainingDelayMs = -1;
+            int polls = 0;
+            _mockClient
+                .Setup(client => client.GetStatementAsync(StatementId, It.IsAny<CancellationToken>()))
+                .Returns(async (string statementId, CancellationToken token) =>
+                {
+                    if (++polls == 1)
+                    {
+                        await Task.Delay(pollDurationMs, token);
+                        sinceResponse.Start();
+                        return new GetStatementResponse { StatementId = statementId, Status = new StatementStatus { State = "RUNNING" } };
+                    }
+                    remainingDelayMs = sinceResponse.Elapsed.TotalMilliseconds;
+                    return new GetStatementResponse
+                    {
+                        StatementId = statementId,
+                        Status = new StatementStatus { State = "SUCCEEDED" },
+                        Manifest = new ResultManifest { Format = "ARROW_STREAM", Chunks = new List<ResultChunk>() }
+                    };
+                });
+
+            using var statement = CreateStatement(queryTimeoutSeconds: 0, pollingIntervalMs: 1000);
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            QueryResult result = await statement.ExecuteQueryAsync(cancellation.Token);
+            using var stream = result.Stream;
+
+            int expectedDelayMs = Math.Max(0, 1000 - pollDurationMs);
+            Assert.InRange(remainingDelayMs, 0, expectedDelayMs + 600);
+            Assert.Equal(2, polls);
+        }
+
+        [Fact]
+        public async Task Execution_WaitsBetweenEveryIncompletePoll()
+        {
+            SetupExecuteReturnsRunning();
+            Stopwatch polling = Stopwatch.StartNew();
+            List<double> pollStartTimes = new List<double>();
+            _mockClient
+                .Setup(client => client.GetStatementAsync(StatementId, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(() =>
+                {
+                    pollStartTimes.Add(polling.Elapsed.TotalMilliseconds);
+                    return new GetStatementResponse
+                    {
+                        StatementId = StatementId,
+                        Status = new StatementStatus { State = pollStartTimes.Count <= 3 ? "RUNNING" : "SUCCEEDED" },
+                        Manifest = new ResultManifest { Format = "ARROW_STREAM", Chunks = new List<ResultChunk>() }
+                    };
+                });
+
+            using var statement = CreateStatement(queryTimeoutSeconds: 0, pollingIntervalMs: 300);
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            QueryResult result = await statement.ExecuteQueryAsync(cancellation.Token);
+            using (result.Stream)
+            {
+                Assert.Equal(4, pollStartTimes.Count);
+                for (int pollIndex = 1; pollIndex < pollStartTimes.Count; pollIndex++)
+                {
+                    Assert.InRange(pollStartTimes[pollIndex] - pollStartTimes[pollIndex - 1], 250, double.MaxValue);
+                }
+            }
+        }
+
+        private static Dictionary<string, string> PollingConnectionProperties(int queryTimeoutSeconds, int pollingIntervalMs)
+        {
+            return new Dictionary<string, string>
+            {
+                { SparkParameters.HostName, "test.databricks.com" },
+                { DatabricksParameters.WarehouseId, "wh-1" },
+                { SparkParameters.AccessToken, "token" },
+                { DatabricksParameters.EnableDirectResults, "false" },
+                { ApacheParameters.QueryTimeoutSeconds, queryTimeoutSeconds.ToString() },
+                { ApacheParameters.PollTimeMilliseconds, pollingIntervalMs.ToString() }
+            };
+        }
+
+        private static HttpClient PollingHttpClient(Func<CancellationToken, Task<string>> poll)
+        {
+            var handler = new Mock<HttpMessageHandler>();
+            handler.Protected()
+                .Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+                .Returns(async (HttpRequestMessage request, CancellationToken token) =>
+                {
+                    string body = "{}";
+                    string path = request.RequestUri?.AbsolutePath ?? string.Empty;
+                    if (request.Method == HttpMethod.Post && path.EndsWith("/sessions"))
+                    {
+                        body = "{\"session_id\":\"session-1\"}";
+                    }
+                    else if (request.Method == HttpMethod.Post && path.EndsWith("/statements"))
+                    {
+                        using JsonDocument document = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+                        Assert.Equal("0s", document.RootElement.GetProperty("wait_timeout").GetString());
+                        body = "{\"statement_id\":\"" + StatementId + "\",\"status\":{\"state\":\"RUNNING\"}}";
+                    }
+                    else if (request.Method == HttpMethod.Get && path.EndsWith("/" + StatementId))
+                    {
+                        body = await poll(token);
+                    }
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body) };
+                });
+            return new HttpClient(handler.Object);
+        }
+
+        [Fact]
+        public async Task ConnectionProperty_PollIntervalControlsStatementCadence()
+        {
+            Stopwatch sinceFirstPoll = new Stopwatch();
+            double pollIntervalMs = -1;
+            int polls = 0;
+            using HttpClient http = PollingHttpClient(async token =>
+            {
+                if (++polls == 1)
+                {
+                    sinceFirstPoll.Start();
+                    await Task.Yield();
+                    return "{\"status\":{\"state\":\"RUNNING\"}}";
+                }
+                pollIntervalMs = sinceFirstPoll.Elapsed.TotalMilliseconds;
+                return "{\"status\":{\"state\":\"SUCCEEDED\"}}";
+            });
+            using var connection = new StatementExecutionConnection(PollingConnectionProperties(0, 2000), http);
+            using var statement = (StatementExecutionStatement)connection.CreateStatement();
+            statement.SqlQuery = "SELECT 1";
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            QueryResult result = await statement.ExecuteQueryAsync(cancellation.Token);
+            using var stream = result.Stream;
+
+            Assert.Equal(2, polls);
+            Assert.InRange(pollIntervalMs, 1750, double.MaxValue);
+        }
+
+        [Fact]
+        public async Task OpenAsync_NonDirectResultsCanCompleteWithinOneSecondQueryTimeout()
+        {
+            int polls = 0;
+            using HttpClient http = PollingHttpClient(async token =>
+            {
+                await Task.Yield();
+                Interlocked.Increment(ref polls);
+                return "{\"status\":{\"state\":\"SUCCEEDED\"}}";
+            });
+            using var connection = new StatementExecutionConnection(PollingConnectionProperties(1, 1000), http);
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+            await connection.OpenAsync(cancellation.Token);
+            Assert.Equal(1, polls);
+
+            using var statement = (StatementExecutionStatement)connection.CreateStatement();
+            statement.SqlQuery = "SELECT 1";
+            QueryResult result = await statement.ExecuteQueryAsync(cancellation.Token);
+            using var stream = result.Stream;
+
+            Assert.Equal(2, polls);
+            Assert.Equal(0, result.RowCount);
+        }
+
+        [Fact]
+        public async Task Execution_ConfiguredPollIntervalCanExceedQueryTimeout()
+        {
+            SetupExecuteReturnsRunning();
+            _mockClient
+                .SetupSequence(client => client.GetStatementAsync(StatementId, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new GetStatementResponse { StatementId = StatementId, Status = new StatementStatus { State = "RUNNING" } })
+                .ReturnsAsync(new GetStatementResponse
+                {
+                    StatementId = StatementId,
+                    Status = new StatementStatus { State = "SUCCEEDED" },
+                    Manifest = new ResultManifest { Format = "ARROW_STREAM", Chunks = new List<ResultChunk>() }
+                });
+            _mockClient
+                .Setup(client => client.CancelStatementAsync(StatementId, It.IsAny<CancellationToken>()))
+                .Returns(Task.CompletedTask);
+
+            using var statement = CreateStatement(queryTimeoutSeconds: 2, pollingIntervalMs: 10000);
+            await Assert.ThrowsAsync<TimeoutException>(() => statement.ExecuteQueryAsync(CancellationToken.None));
+
+            _mockClient.Verify(client => client.GetStatementAsync(StatementId, It.IsAny<CancellationToken>()), Times.Once);
+            _mockClient.Verify(client => client.CancelStatementAsync(StatementId, It.IsAny<CancellationToken>()), Times.Once);
         }
 
         [Fact]
