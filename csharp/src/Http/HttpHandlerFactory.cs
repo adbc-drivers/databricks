@@ -409,14 +409,16 @@ namespace AdbcDrivers.Databricks.Http
         /// <param name="host">The Databricks host (without protocol).</param>
         /// <param name="timeoutSeconds">HTTP client timeout in seconds.</param>
         /// <param name="existingTokenProvider">Optional existing OAuthClientCredentialsProvider to reuse for token caching.</param>
+        /// <param name="baseHandler">Optional owned transport handler for this chain.</param>
         /// <returns>Configured HttpMessageHandler.</returns>
         public static HttpMessageHandler CreateFeatureFlagHandler(
             IReadOnlyDictionary<string, string> properties,
             string host,
             int timeoutSeconds,
-            OAuthClientCredentialsProvider? existingTokenProvider = null)
+            OAuthClientCredentialsProvider? existingTokenProvider = null,
+            HttpMessageHandler? baseHandler = null)
         {
-            HttpMessageHandler baseHandler = HttpClientFactory.CreateHandler(properties);
+            baseHandler ??= HttpClientFactory.CreateHandler(properties);
 
             // Create auth HTTP client for OAuth if needed
             // Always create when OAuth is enabled - even with an existing token provider,

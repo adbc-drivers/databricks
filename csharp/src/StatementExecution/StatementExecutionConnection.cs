@@ -51,6 +51,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
         private string? _catalog;
         private string? _schema;
         private readonly HttpClient _httpClient;
+        private SharedHttpMessageHandler? _sharedHttpHandler;
         private readonly HttpClient _cloudFetchHttpClient; // Separate HttpClient without auth headers for CloudFetch downloads
         private readonly IReadOnlyDictionary<string, string> _properties;
         private readonly bool _ownsHttpClient;
@@ -260,7 +261,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
         /// 2. MandatoryTokenExchangeDelegatingHandler (if OAuth) - workload identity federation
         /// 3. RetryHttpHandler - retries 408, 429, 502, 503, 504 with Retry-After support
         /// 4. TracingDelegatingHandler - propagates W3C trace context (closest to network)
-        /// 5. HttpClientHandler - actual network communication
+        /// 5. Shared transport lease - pool retained until SEA and telemetry release it
         /// </summary>
         private HttpClient CreateHttpClient(IReadOnlyDictionary<string, string> properties)
         {
@@ -275,52 +276,66 @@ namespace AdbcDrivers.Databricks.StatementExecution
             // SEA inline results are base64-of-LZ4-Arrow wrapped in JSON; the API proxy gzips that
             // JSON envelope, which is wasteful (double compression on already-compressed data) and
             // ~40ms slower in-region for multi-MB results. Default to not requesting gzip on the SEA
-            // statements client; a bandwidth-constrained client can re-enable it. Scoped to this
-            // client only — CloudFetch (S3) and the Thrift path are unaffected.
+            // statements client; a bandwidth-constrained client can re-enable it. Telemetry shares
+            // this pool but does not read response bodies; CloudFetch and Thrift use separate handlers.
             bool seaResponseCompression = PropertyHelper.GetBooleanPropertyWithValidation(properties, DatabricksParameters.SeaResponseCompressionEnabled, false);
 
-            var config = new HttpHandlerFactory.HandlerConfig
+            _sharedHttpHandler = new SharedHttpMessageHandler(HttpClientFactory.CreateHandler(properties, seaResponseCompression));
+            HttpMessageHandler handler = _sharedHttpHandler.TryAcquire()!;
+            HttpMessageHandler? authHandler = null;
+            HttpClient? httpClient = null;
+            try
             {
-                BaseHandler = HttpClientFactory.CreateHandler(properties, seaResponseCompression),
                 // OAuth token responses are tiny, so the auth client keeps default compression.
-                BaseAuthHandler = HttpClientFactory.CreateHandler(properties),
-                Properties = properties,
-                Host = GetHost(properties),
-                ActivityTracer = this,
-                TracePropagationEnabled = _tracePropagationEnabled,
-                TraceParentHeaderName = _traceParentHeaderName,
-                TraceStateEnabled = _traceStateEnabled,
-                IdentityFederationClientId = _identityFederationClientId,
-                TemporarilyUnavailableRetry = temporarilyUnavailableRetry,
-                TemporarilyUnavailableRetryTimeout = temporarilyUnavailableRetryTimeout,
-                RateLimitRetry = rateLimitRetry,
-                RateLimitRetryTimeout = rateLimitRetryTimeout,
-                TransportErrorRetry = transportErrorRetry,
-                TimeoutMinutes = timeoutMinutes,
-                AddThriftErrorHandler = false
-            };
+                authHandler = HttpClientFactory.CreateHandler(properties);
+                var config = new HttpHandlerFactory.HandlerConfig
+                {
+                    BaseHandler = handler,
+                    BaseAuthHandler = authHandler,
+                    Properties = properties,
+                    Host = GetHost(properties),
+                    ActivityTracer = this,
+                    TracePropagationEnabled = _tracePropagationEnabled,
+                    TraceParentHeaderName = _traceParentHeaderName,
+                    TraceStateEnabled = _traceStateEnabled,
+                    IdentityFederationClientId = _identityFederationClientId,
+                    TemporarilyUnavailableRetry = temporarilyUnavailableRetry,
+                    TemporarilyUnavailableRetryTimeout = temporarilyUnavailableRetryTimeout,
+                    RateLimitRetry = rateLimitRetry,
+                    RateLimitRetryTimeout = rateLimitRetryTimeout,
+                    TransportErrorRetry = transportErrorRetry,
+                    TimeoutMinutes = timeoutMinutes,
+                    AddThriftErrorHandler = false
+                };
 
-            HttpHandlerFactory.HandlerCreationResult result = HttpHandlerFactory.CreateHandlersWithTokenProvider(config);
-            _oauthTokenProvider = result.TokenProvider;
+                HttpHandlerFactory.HandlerCreationResult result = HttpHandlerFactory.CreateHandlersWithTokenProvider(config);
+                handler = result.Handler;
+                _oauthTokenProvider = result.TokenProvider;
 
-            var httpClient = new HttpClient(result.Handler)
+                httpClient = new HttpClient(handler);
+                httpClient.Timeout = TimeSpan.FromMinutes(timeoutMinutes);
+
+                // Set user agent
+                string userAgent = GetUserAgent(properties);
+                httpClient.DefaultRequestHeaders.UserAgent.ParseAdd(userAgent);
+
+                // A request with no Accept-Encoding lets the server pick any coding (RFC 9110 §12.5.3),
+                // and the handler above won't decompress, so ask for an uncompressed body explicitly.
+                if (!seaResponseCompression)
+                    httpClient.DefaultRequestHeaders.AcceptEncoding.Add(new System.Net.Http.Headers.StringWithQualityHeaderValue("identity"));
+
+                if (!string.IsNullOrEmpty(_orgId))
+                    httpClient.DefaultRequestHeaders.TryAddWithoutValidation(DatabricksConstants.OrgIdHeader, _orgId);
+
+                return httpClient;
+            }
+            catch
             {
-                Timeout = TimeSpan.FromMinutes(timeoutMinutes)
-            };
-
-            // Set user agent
-            string userAgent = GetUserAgent(properties);
-            httpClient.DefaultRequestHeaders.UserAgent.ParseAdd(userAgent);
-
-            // A request with no Accept-Encoding lets the server pick any coding (RFC 9110 §12.5.3),
-            // and the handler above won't decompress, so ask for an uncompressed body explicitly.
-            if (!seaResponseCompression)
-                httpClient.DefaultRequestHeaders.AcceptEncoding.Add(new System.Net.Http.Headers.StringWithQualityHeaderValue("identity"));
-
-            if (!string.IsNullOrEmpty(_orgId))
-                httpClient.DefaultRequestHeaders.TryAddWithoutValidation(DatabricksConstants.OrgIdHeader, _orgId);
-
-            return httpClient;
+                if (httpClient != null) httpClient.Dispose();
+                else handler.Dispose();
+                authHandler?.Dispose();
+                throw;
+            }
         }
 
         /// <summary>
@@ -1092,7 +1107,8 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 connectTimeoutMilliseconds: _connectTimeoutMilliseconds,
                 activity: Activity.Current,
                 enableGeospatialSupport: _enableGeospatialSupport,
-                asyncPollIntervalMillis: _pollingIntervalMs);
+                asyncPollIntervalMillis: _pollingIntervalMs,
+                sharedHttpHandler: _sharedHttpHandler);
         }
 
         /// <summary>
