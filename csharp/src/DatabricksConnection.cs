@@ -1282,14 +1282,16 @@ namespace AdbcDrivers.Databricks
             Telemetry.Proto.Statement.Types.Type statementType,
             string? statementId,
             long elapsedMs,
-            Exception? error)
+            Exception? error,
+            bool isInternalCall)
         {
             _telemetry.EmitOperationTelemetry(
                 operationType,
                 statementType,
                 statementId,
                 elapsedMs,
-                error);
+                error,
+                isInternalCall);
         }
 
         /// <summary>

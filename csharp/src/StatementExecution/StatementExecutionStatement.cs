@@ -1001,7 +1001,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 {
                     closeStopwatch.Stop();
                     _connection.Telemetry.EmitOperationTelemetry(OperationType.CloseStatement, StatementType.Unspecified,
-                        _currentStatementId, closeStopwatch.ElapsedMilliseconds, closeError);
+                        _currentStatementId, closeStopwatch.ElapsedMilliseconds, closeError, IsInternalCall);
                     _currentStatementId = null;
                 }
             }, activityName: nameof(StatementExecutionStatement) + "." + nameof(Dispose));
@@ -1029,7 +1029,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 }
             }
             _connection.Telemetry.EmitOperationTelemetry(OperationType.CancelStatement, StatementType.Unspecified,
-                statementId, cancelStopwatch.ElapsedMilliseconds, cancelError);
+                statementId, cancelStopwatch.ElapsedMilliseconds, cancelError, IsInternalCall);
         }
 
         /// <summary>
