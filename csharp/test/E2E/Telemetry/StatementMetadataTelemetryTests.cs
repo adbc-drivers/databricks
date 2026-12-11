@@ -43,12 +43,10 @@ namespace AdbcDrivers.Databricks.Tests.E2E.Telemetry
         private const string TestSchema = DatabricksTestEnvironment.FixtureSchema;
         private const string TestTable = "all_column_types";
 
-        // TODO: PECO-3010 - telemetry not wired for SEA protocol; these tests fail for rest protocol
         public StatementMetadataTelemetryTests(ITestOutputHelper? outputHelper)
             : base(outputHelper, new DatabricksTestEnvironment.Factory())
         {
             Skip.IfNot(Utils.CanExecuteTestConfig(TestConfigVariable));
-            Skip.If(TestConfiguration.Protocol == "rest", "Telemetry not wired for SEA protocol (PECO-3010)");
         }
 
         [SkippableFact]
@@ -152,10 +150,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.Telemetry
                     }
 
                     // Flush telemetry after statement disposal
-                    if (connection is DatabricksConnection dbConn && dbConn.TelemetrySession?.TelemetryClient != null)
-                    {
-                        await dbConn.TelemetrySession.TelemetryClient.FlushAsync(default);
-                    }
+                    await TelemetryTestHelpers.FlushTelemetryAsync(connection);
 
                     var logs = await TelemetryTestHelpers.WaitForTelemetryEvents(exporter, expectedCount: 1, timeoutMs: 5000);
                     Assert.NotEmpty(logs);
@@ -213,10 +208,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.Telemetry
                 }
 
                 // Flush telemetry after statement disposal
-                if (connection is DatabricksConnection dbConn && dbConn.TelemetrySession?.TelemetryClient != null)
-                {
-                    await dbConn.TelemetrySession.TelemetryClient.FlushAsync(default);
-                }
+                await TelemetryTestHelpers.FlushTelemetryAsync(connection);
 
                 // Wait for telemetry events
                 var logs = await TelemetryTestHelpers.WaitForTelemetryEvents(exporter, expectedCount: 1, timeoutMs: 5000);
