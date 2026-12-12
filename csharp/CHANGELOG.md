@@ -25,6 +25,10 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 - Add opt-in GeoArrow WKB results for `GEOMETRY` and `GEOGRAPHY`, including
   nested values; WKT/EWKT strings remain the default for backward compatibility.
 
+### Performance
+
+- Reduce CPU use and allocations when returning complex values as JSON strings.
+
 ### Fixed
 
 - Fail CloudFetch downloads promptly when the connection is closed mid-stream, instead of
