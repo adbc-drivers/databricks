@@ -33,12 +33,10 @@ namespace AdbcDrivers.Databricks.Tests.E2E.Telemetry
     /// </summary>
     public class MetadataOperationTests : TestBase<DatabricksTestConfiguration, DatabricksTestEnvironment>
     {
-        // TODO: PECO-3010 - telemetry not wired for SEA protocol; these tests fail for rest protocol
         public MetadataOperationTests(ITestOutputHelper? outputHelper)
             : base(outputHelper, new DatabricksTestEnvironment.Factory())
         {
             Skip.IfNot(Utils.CanExecuteTestConfig(TestConfigVariable));
-            Skip.If(TestConfiguration.Protocol == "rest", "Telemetry not wired for SEA protocol (PECO-3010)");
         }
 
         [SkippableFact]
@@ -271,6 +269,8 @@ namespace AdbcDrivers.Databricks.Tests.E2E.Telemetry
                 // Consume the stream
                 while (await stream.ReadNextRecordBatchAsync() != null) { }
 
+                await TelemetryTestHelpers.FlushTelemetryAsync(connection);
+
                 // Wait for telemetry events
                 var logs = await TelemetryTestHelpers.WaitForTelemetryEvents(exporter, expectedCount: 1, timeoutMs: 5000);
 
@@ -342,10 +342,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.Telemetry
                     while (await stream.ReadNextRecordBatchAsync() != null) { }
 
                     // Flush telemetry
-                    if (connection is DatabricksConnection dbConn && dbConn.TelemetrySession?.TelemetryClient != null)
-                    {
-                        await dbConn.TelemetrySession.TelemetryClient.FlushAsync(default);
-                    }
+                    await TelemetryTestHelpers.FlushTelemetryAsync(connection);
 
                     // Wait for telemetry events
                     var logs = await TelemetryTestHelpers.WaitForTelemetryEvents(exporter, expectedCount: 1, timeoutMs: 5000);
@@ -361,6 +358,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.Telemetry
 
                     // Verify statement type is METADATA for all
                     Assert.Equal(StatementType.Metadata, protoLog.SqlOperation.StatementType);
+                    Assert.DoesNotContain(logs, captured => captured.Entry?.SqlDriverLog?.SqlOperation?.OperationDetail?.OperationType == OperationType.ExecuteStatement);
                 }
             }
             finally

@@ -81,6 +81,8 @@ namespace AdbcDrivers.Databricks.StatementExecution
         // Statement state
         private string? _currentStatementId;
         private IStatementOperationObserver? _observer;
+        private bool _isMetadataChild;
+        private IStatementOperationObserver? _metadataParent;
         // Set when the server returns state=CLOSED (direct-result delivery): the result is already
         // in-hand and the statement is closed server-side, so Dispose must NOT re-close it.
         private bool _statementClosedByServer;
@@ -326,7 +328,9 @@ namespace AdbcDrivers.Databricks.StatementExecution
             IStatementOperationObserver? observer = null;
             if (_isMetadataCommand)
             {
-                return await ExecuteMetadataCommandAsync(cancellationToken).ConfigureAwait(false);
+                return await _connection.RunMetadataOperationAsync(
+                    DatabricksStatement.GetMetadataOperationType(_sqlQuery) ?? OperationType.Unspecified,
+                    () => ExecuteMetadataCommandAsync(cancellationToken)).ConfigureAwait(false);
             }
 
             if (string.IsNullOrEmpty(_sqlQuery))
@@ -346,7 +350,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 await EnsureCatalogScopedAsync(cts.Token).ConfigureAwait(false);
                 // Telemetry starts after scoping: the internal USE CATALOG reports its own event,
                 // so its latency and failures are not attributed to this statement.
-                observer = TelemetryObserver.TryCreate(
+                observer = _isMetadataChild ? null : TelemetryObserver.TryCreate(
                     _connection.TelemetrySession, StatementType.Sql, OperationType.ExecuteStatement, IsInternalCall);
                 Interlocked.Exchange(ref _observer, observer);
                 return await ExecuteQueryInternalAsync(cts.Token, isMetadataExecution, observer, metadataOperation).ConfigureAwait(false);
@@ -413,6 +417,10 @@ namespace AdbcDrivers.Databricks.StatementExecution
             using var useStatement = (StatementExecutionStatement)_connection.CreateStatement();
             useStatement.SqlQuery = $"USE CATALOG `{catalog!.Replace("`", "``")}`";
             useStatement.IsInternalCall = true;
+            if (_isMetadataChild)
+            {
+                useStatement.MarkAsMetadataChild(_metadataParent);
+            }
             await useStatement.ExecuteUpdateAsync(cancellationToken).ConfigureAwait(false);
 
             // Record the change only after the server confirmed it, so a later statement doesn't
@@ -423,6 +431,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
         private async Task<QueryResult> ExecuteQueryInternalAsync(
             CancellationToken cancellationToken, bool isMetadataExecution, IStatementOperationObserver? observer, MetadataOperation? metadataOperation = null)
         {
+            IStatementOperationObserver? progress = observer ?? _metadataParent;
             // Build the execute statement request
             // Note: warehouse_id is always required by the Databricks Statement Execution API
             // Note: catalog/schema cannot be set when session_id is provided (session has context)
@@ -444,7 +453,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
             };
 
             // Execute the statement
-            ExecuteStatementResponse response = await SubmitAsync(request, observer, cancellationToken).ConfigureAwait(false);
+            ExecuteStatementResponse response = await SubmitAsync(request, progress, cancellationToken).ConfigureAwait(false);
             bool? initialNativeMetadata = response.Manifest?.IsNativeMetadataResult;
             _currentStatementId = response.StatementId;
             // Reset per-execution: statements are reusable, so this must reflect the CURRENT
@@ -462,7 +471,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
             var state = response.Status?.State;
             if (state == "PENDING" || state == "RUNNING")
             {
-                response = await PollWithTimeoutAsync(response.StatementId, observer, cancellationToken).ConfigureAwait(false);
+                response = await PollWithTimeoutAsync(response.StatementId, progress, cancellationToken).ConfigureAwait(false);
                 state = response.Status?.State;
             }
 
@@ -826,7 +835,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 // DML statement with a bare 2-level `schema`.`table` name resolves against it too.
                 await EnsureCatalogScopedAsync(cts.Token).ConfigureAwait(false);
                 // Telemetry starts after scoping, as in ExecuteQueryAsync.
-                observer = TelemetryObserver.TryCreate(
+                observer = _isMetadataChild ? null : TelemetryObserver.TryCreate(
                     _connection.TelemetrySession, StatementType.Update, OperationType.ExecuteStatement, IsInternalCall);
                 Interlocked.Exchange(ref _observer, observer);
                 return await ExecuteUpdateInternalAsync(cts.Token, observer).ConfigureAwait(false);
@@ -853,6 +862,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
         private async Task<UpdateResult> ExecuteUpdateInternalAsync(CancellationToken cancellationToken, IStatementOperationObserver? observer)
         {
+            IStatementOperationObserver? progress = observer ?? _metadataParent;
             // Build the execute statement request
             // Note: catalog/schema cannot be set when session_id is provided (session has context)
             var request = new ExecuteStatementRequest
@@ -872,7 +882,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
             };
 
             // Execute the statement
-            ExecuteStatementResponse response = await SubmitAsync(request, observer, cancellationToken).ConfigureAwait(false);
+            ExecuteStatementResponse response = await SubmitAsync(request, progress, cancellationToken).ConfigureAwait(false);
             _currentStatementId = response.StatementId;
             // Reset per-execution (see ExecuteQueryInternalAsync): must reflect the CURRENT
             // execution so a reused statement doesn't inherit a prior CLOSED flag.
@@ -882,7 +892,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
             var state = response.Status?.State;
             if (state == "PENDING" || state == "RUNNING")
             {
-                response = await PollWithTimeoutAsync(response.StatementId, observer, cancellationToken).ConfigureAwait(false);
+                response = await PollWithTimeoutAsync(response.StatementId, progress, cancellationToken).ConfigureAwait(false);
                 state = response.Status?.State;
             }
 
@@ -1000,8 +1010,11 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 finally
                 {
                     closeStopwatch.Stop();
-                    _connection.Telemetry.EmitOperationTelemetry(OperationType.CloseStatement, StatementType.Unspecified,
-                        _currentStatementId, closeStopwatch.ElapsedMilliseconds, closeError);
+                    if (!_isMetadataChild)
+                    {
+                        _connection.Telemetry.EmitOperationTelemetry(OperationType.CloseStatement, StatementType.Unspecified,
+                            _currentStatementId, closeStopwatch.ElapsedMilliseconds, closeError);
+                    }
                     _currentStatementId = null;
                 }
             }, activityName: nameof(StatementExecutionStatement) + "." + nameof(Dispose));
@@ -1030,6 +1043,12 @@ namespace AdbcDrivers.Databricks.StatementExecution
             }
             _connection.Telemetry.EmitOperationTelemetry(OperationType.CancelStatement, StatementType.Unspecified,
                 statementId, cancelStopwatch.ElapsedMilliseconds, cancelError);
+        }
+
+        internal void MarkAsMetadataChild(IStatementOperationObserver? parent)
+        {
+            _isMetadataChild = true;
+            _metadataParent = parent;
         }
 
         /// <summary>
