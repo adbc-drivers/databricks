@@ -1477,7 +1477,8 @@ namespace AdbcDrivers.Databricks
                                 Telemetry.Proto.Statement.Types.Type.Unspecified,
                                 StatementId,
                                 elapsedMs: CloseStatementRpcLatencyMs ?? 0,
-                                error: CloseStatementRpcError);
+                                error: CloseStatementRpcError,
+                                isInternalCall: IsInternalCall);
                         }
                     }
                 }
@@ -1528,7 +1529,8 @@ namespace AdbcDrivers.Databricks
                             Telemetry.Proto.Statement.Types.Type.Unspecified,
                             StatementId,
                             elapsedMs,
-                            error);
+                            error,
+                            IsInternalCall);
                     }
                 }
                 catch (Exception ex)
