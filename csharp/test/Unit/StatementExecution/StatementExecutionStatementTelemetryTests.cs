@@ -286,6 +286,22 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
                 state == "CLOSED" ? Times.Never() : Times.Once());
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task CancelAndClose_CarryInternalCall(bool internalCall)
+        {
+            using StatementExecutionStatement statement = await OpenAsync();
+            statement.IsInternalCall = internalCall;
+            SetupSuccess();
+            using IArrowArrayStream reader = (await statement.ExecuteQueryAsync()).Stream;
+            statement.Cancel();
+            statement.Dispose();
+            Assert.Equal(internalCall, Assert.Single(await LogsAsync()).SqlOperation.OperationDetail.IsInternalCall);
+            Assert.Equal(internalCall, Assert.Single(await LogsAsync(OperationType.CancelStatement)).SqlOperation.OperationDetail.IsInternalCall);
+            Assert.Equal(internalCall, Assert.Single(await LogsAsync(OperationType.CloseStatement)).SqlOperation.OperationDetail.IsInternalCall);
+        }
+
         [Fact]
         public async Task TelemetryDisabled_DoesNotWrapOrEmit()
         {
