@@ -75,12 +75,11 @@ namespace AdbcDrivers.Databricks.Telemetry
         /// <returns>A task that completes when all pending events have been flushed.</returns>
         /// <remarks>
         /// <para>
-        /// This method blocks until all queued events are exported to the backend service.
-        /// It is called when a connection closes to ensure no events are lost.
+        /// Exports queued events to the backend service.
         /// </para>
         /// <para>
-        /// If a flush is already in progress, this method waits for it to complete rather
-        /// than starting a new flush operation.
+        /// If a flush is already in progress, this method returns immediately.
+        /// Final close waits for that export and drains the remaining events.
         /// </para>
         /// <para>
         /// This method never throws exceptions related to telemetry failures. Export errors

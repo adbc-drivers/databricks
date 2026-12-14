@@ -25,6 +25,7 @@ using AdbcDrivers.Databricks;
 using AdbcDrivers.Databricks.Reader.CloudFetch;
 using AdbcDrivers.Databricks.StatementExecution.MetadataCommands;
 using AdbcDrivers.Databricks.Result;
+using AdbcDrivers.Databricks.Telemetry;
 using AdbcDrivers.Databricks.Telemetry.TagDefinitions;
 using AdbcDrivers.HiveServer2;
 using AdbcDrivers.HiveServer2.Hive2;
@@ -33,6 +34,9 @@ using Apache.Arrow.Adbc;
 using Apache.Arrow.Adbc.Tracing;
 using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
+using ExecutionResultFormat = AdbcDrivers.Databricks.Telemetry.Proto.ExecutionResult.Types.Format;
+using OperationType = AdbcDrivers.Databricks.Telemetry.Proto.Operation.Types.Type;
+using StatementType = AdbcDrivers.Databricks.Telemetry.Proto.Statement.Types.Type;
 
 namespace AdbcDrivers.Databricks.StatementExecution
 {
@@ -77,6 +81,9 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
         // Statement state
         private string? _currentStatementId;
+        private IStatementOperationObserver? _observer;
+        private bool _isMetadataChild;
+        private IStatementOperationObserver? _metadataParent;
         // Set when the server returns state=CLOSED (direct-result delivery): the result is already
         // in-hand and the statement is closed server-side, so Dispose must NOT re-close it.
         private bool _statementClosedByServer;
@@ -318,9 +325,13 @@ namespace AdbcDrivers.Databricks.StatementExecution
             CancellationToken cancellationToken, bool isMetadataExecution, MetadataOperation? metadataOperation)
         {
             IsNativeMetadataResult = false;
+            Interlocked.Exchange(ref _observer, null)?.OnFinalized();
+            IStatementOperationObserver? observer = null;
             if (_isMetadataCommand)
             {
-                return await ExecuteMetadataCommandAsync(cancellationToken).ConfigureAwait(false);
+                return await _connection.RunMetadataOperationAsync(
+                    DatabricksStatement.GetMetadataOperationType(_sqlQuery) ?? OperationType.Unspecified,
+                    () => ExecuteMetadataCommandAsync(cancellationToken)).ConfigureAwait(false);
             }
 
             if (string.IsNullOrEmpty(_sqlQuery))
@@ -333,12 +344,31 @@ namespace AdbcDrivers.Databricks.StatementExecution
             lock (_cancelLock) { _executeCts = cts; }
             try
             {
-                return await ExecuteQueryInternalAsync(cts.Token, isMetadataExecution, metadataOperation).ConfigureAwait(false);
+                // If the caller explicitly scoped this statement to a catalog, set the session's
+                // current catalog first via USE CATALOG so a 2-level `schema`.`table` name
+                // resolves. The server rejects catalog+session_id together, and SEA always uses a
+                // session, so per-request Catalog can't be used here. See ES-2115589.
+                await EnsureCatalogScopedAsync(cts.Token).ConfigureAwait(false);
+                // Telemetry starts after scoping: the internal USE CATALOG reports its own event,
+                // so its latency and failures are not attributed to this statement.
+                observer = _isMetadataChild ? null : TelemetryObserver.TryCreate(
+                    _connection.TelemetrySession, StatementType.Sql, OperationType.ExecuteStatement, IsInternalCall);
+                Interlocked.Exchange(ref _observer, observer);
+                return await ExecuteQueryInternalAsync(cts.Token, isMetadataExecution, observer, metadataOperation).ConfigureAwait(false);
             }
             catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
             {
                 // Cancel() was called (not an external caller token) — surface as TimeoutException to match Thrift behavior.
-                throw new TimeoutException("The query execution timed out or was cancelled. Consider increasing the query timeout value.", ex);
+                TimeoutException error = new TimeoutException("The query execution timed out or was cancelled. Consider increasing the query timeout value.", ex);
+                observer?.OnError(error);
+                observer?.OnFinalized();
+                throw error;
+            }
+            catch (Exception error)
+            {
+                observer?.OnError(error);
+                observer?.OnFinalized();
+                throw;
             }
             finally
             {
@@ -388,6 +418,10 @@ namespace AdbcDrivers.Databricks.StatementExecution
             using var useStatement = (StatementExecutionStatement)_connection.CreateStatement();
             useStatement.SqlQuery = $"USE CATALOG `{catalog!.Replace("`", "``")}`";
             useStatement.IsInternalCall = true;
+            if (_isMetadataChild)
+            {
+                useStatement.MarkAsMetadataChild(_metadataParent);
+            }
             await useStatement.ExecuteUpdateAsync(cancellationToken).ConfigureAwait(false);
 
             // Record the change only after the server confirmed it, so a later statement doesn't
@@ -396,25 +430,20 @@ namespace AdbcDrivers.Databricks.StatementExecution
         }
 
         private Task<QueryResult> ExecuteQueryInternalAsync(
-            CancellationToken cancellationToken, bool isMetadataExecution, MetadataOperation? metadataOperation = null)
+            CancellationToken cancellationToken, bool isMetadataExecution, IStatementOperationObserver? observer, MetadataOperation? metadataOperation = null)
         {
             // Named span so the SEA execute path is traced like Thrift's ExecuteQueryAsyncInternal.
             // Task.Run: TraceActivityAsync awaits without ConfigureAwait(false), which would deadlock the
             // blocking ExecuteQuery() under a single-threaded SynchronizationContext.
             return Task.Run(() => this.TraceActivityAsync(
-                activity => ExecuteQueryInternalCoreAsync(activity, cancellationToken, isMetadataExecution, metadataOperation),
+                activity => ExecuteQueryInternalCoreAsync(activity, cancellationToken, isMetadataExecution, observer, metadataOperation),
                 activityName: nameof(StatementExecutionStatement) + "." + nameof(ExecuteQueryInternalAsync)));
         }
 
         private async Task<QueryResult> ExecuteQueryInternalCoreAsync(
-            Activity? activity, CancellationToken cancellationToken, bool isMetadataExecution, MetadataOperation? metadataOperation)
+            Activity? activity, CancellationToken cancellationToken, bool isMetadataExecution, IStatementOperationObserver? observer, MetadataOperation? metadataOperation)
         {
-            // If the caller explicitly scoped this statement to a catalog, set the session's
-            // current catalog first via USE CATALOG so a 2-level `schema`.`table` name
-            // resolves. The server rejects catalog+session_id together, and SEA always uses a
-            // session, so per-request Catalog can't be used here. See ES-2115589.
-            await EnsureCatalogScopedAsync(cancellationToken).ConfigureAwait(false);
-
+            IStatementOperationObserver? progress = observer ?? _metadataParent;
             // Build the execute statement request
             // Note: warehouse_id is always required by the Databricks Statement Execution API
             // Note: catalog/schema cannot be set when session_id is provided (session has context)
@@ -436,7 +465,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
             };
 
             // Execute the statement
-            var response = await _client.ExecuteStatementAsync(request, cancellationToken).ConfigureAwait(false);
+            ExecuteStatementResponse response = await SubmitAsync(request, progress, cancellationToken).ConfigureAwait(false);
             TraceExecuteSubmitted(activity, response);
             bool? initialNativeMetadata = response.Manifest?.IsNativeMetadataResult;
             _currentStatementId = response.StatementId;
@@ -455,7 +484,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
             var state = response.Status?.State;
             if (state == "PENDING" || state == "RUNNING")
             {
-                response = await PollWithTimeoutAsync(response.StatementId, cancellationToken).ConfigureAwait(false);
+                response = await PollWithTimeoutAsync(response.StatementId, progress, cancellationToken).ConfigureAwait(false);
                 state = response.Status?.State;
             }
 
@@ -507,7 +536,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
             // All paths (inline, CloudFetch, empty) expose the manifest schema so that
             // IntervalSerializingStream and ComplexTypeSerializingStream can detect columns
             // uniformly via Spark:DataType:SqlName metadata rather than Arrow IPC types.
-            IArrowArrayStream reader = CreateReader(response, cancellationToken);
+            IArrowArrayStream reader = CreateReader(response, observer, cancellationToken);
 
             // An untyped-NULL column (SQL type VOID, e.g. `SELECT NULL`) arrives as an Arrow
             // NullArray but the manifest schema declares it as StringType (to match Thrift, which
@@ -540,6 +569,11 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
             // Return query result - use 0 if row count is not available
             long rowCount = response.Manifest?.TotalRowCount ?? 0;
+            if (observer != null)
+            {
+                // Keep telemetry outermost so execute-time prefetch does not count as consumer progress.
+                reader = new ObservingArrowReader(reader, observer);
+            }
             activity?.AddEvent(new ActivityEvent("statement.execute.completed",
                 tags: new ActivityTagsCollection { { "operation_state", response.Status?.State } }));
             return new QueryResult(rowCount, reader);
@@ -554,15 +588,33 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 tags: new ActivityTagsCollection { { "operation_state", response.Status?.State } }));
         }
 
+        private async Task<ExecuteStatementResponse> SubmitAsync(
+            ExecuteStatementRequest request, IStatementOperationObserver? progress, CancellationToken cancellationToken)
+        {
+            try
+            {
+                ExecuteStatementResponse response = await _client.ExecuteStatementAsync(request, cancellationToken).ConfigureAwait(false);
+                progress?.OnStatementSubmitted(response.StatementId);
+                return response;
+            }
+            catch (DatabricksException error) when (error.StatementId != null)
+            {
+                _currentStatementId = error.StatementId;
+                _statementClosedByServer = false;
+                progress?.OnStatementSubmitted(error.StatementId);
+                throw;
+            }
+        }
+
         /// <summary>
         /// Wraps PollUntilCompleteAsync with query timeout enforcement.
         /// If _queryTimeoutSeconds > 0, cancels the server-side statement and throws on timeout.
         /// </summary>
-        private async Task<ExecuteStatementResponse> PollWithTimeoutAsync(string statementId, CancellationToken cancellationToken)
+        private async Task<ExecuteStatementResponse> PollWithTimeoutAsync(string statementId, IStatementOperationObserver? progress, CancellationToken cancellationToken)
         {
             if (_queryTimeoutSeconds <= 0)
             {
-                return await PollUntilCompleteAsync(statementId, cancellationToken).ConfigureAwait(false);
+                return await PollUntilCompleteAsync(statementId, progress, cancellationToken).ConfigureAwait(false);
             }
 
             using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(_queryTimeoutSeconds));
@@ -570,7 +622,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
             try
             {
-                return await PollUntilCompleteAsync(statementId, linkedCts.Token).ConfigureAwait(false);
+                return await PollUntilCompleteAsync(statementId, progress, linkedCts.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
             {
@@ -594,7 +646,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
         /// Terminal states: SUCCEEDED, FAILED, CANCELED, CLOSED
         /// Non-terminal states: PENDING, RUNNING
         /// </summary>
-        private async Task<ExecuteStatementResponse> PollUntilCompleteAsync(string statementId, CancellationToken cancellationToken)
+        private async Task<ExecuteStatementResponse> PollUntilCompleteAsync(string statementId, IStatementOperationObserver? progress, CancellationToken cancellationToken)
         {
             int pollCount = 0;
             while (true)
@@ -613,8 +665,10 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 {
                     var pollStopwatch = Stopwatch.StartNew();
                     var r = await _client.GetStatementAsync(statementId, cancellationToken).ConfigureAwait(false);
+                    long pollLatencyMs = pollStopwatch.ElapsedMilliseconds;
+                    progress?.OnPollCompleted(pollLatencyMs);
                     pollActivity?.SetTag(StatementExecutionEvent.PollCount, ++pollCount);
-                    pollActivity?.SetTag(StatementExecutionEvent.PollLatencyMs, pollStopwatch.ElapsedMilliseconds);
+                    pollActivity?.SetTag(StatementExecutionEvent.PollLatencyMs, pollLatencyMs);
                     pollActivity?.AddEvent(new ActivityEvent("operation_status_poller.poll_success",
                         tags: new ActivityTagsCollection
                         {
@@ -650,7 +704,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
         /// <summary>
         /// Creates an appropriate reader based on the result disposition.
         /// </summary>
-        private IArrowArrayStream CreateReader(ExecuteStatementResponse response, CancellationToken cancellationToken)
+        private IArrowArrayStream CreateReader(ExecuteStatementResponse response, IStatementOperationObserver? observer, CancellationToken cancellationToken)
         {
             if (response.Manifest == null)
             {
@@ -668,15 +722,17 @@ namespace AdbcDrivers.Databricks.StatementExecution
                                   response.Result.ExternalLinks.Count > 0;
             bool hasExternalLinks = hasExternalLinksInChunks || hasExternalLinksInResult;
 
+            bool isLz4Compressed = response.Manifest.ResultCompression?.ToUpperInvariant() == "LZ4_FRAME";
             if (hasExternalLinks)
             {
                 // Use CloudFetch for external links
-                return CreateCloudFetchReader(response, GetSchemaFromManifest(response.Manifest));
+                CloudFetchReader reader = CreateCloudFetchReader(response, GetSchemaFromManifest(response.Manifest));
+                observer?.OnResultMetadata(ExecutionResultFormat.ExternalLinks, isLz4Compressed, reader.GetChunkMetrics);
+                return reader;
             }
             else if (response.Result != null && response.Result.Attachment != null && response.Result.Attachment.Length > 0)
             {
-                // Check if data is LZ4 compressed
-                bool isLz4Compressed = response.Manifest?.ResultCompression?.ToUpperInvariant() == "LZ4_FRAME";
+                observer?.OnResultMetadata(ExecutionResultFormat.InlineArrow, isLz4Compressed, null);
 
                 // Inline results - may be split across multiple chunks.
                 // Pass the manifest schema so the reader reports it instead of the IPC-embedded schema,
@@ -692,6 +748,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
             }
             else
             {
+                observer?.OnResultMetadata(ExecutionResultFormat.InlineArrow, isLz4Compressed, null);
                 // No data rows (e.g. DDL): manifest may have columns_count=0.
                 // Fall back to an empty schema rather than throwing so DDL statements succeed.
                 Schema schema = TryGetSchemaFromManifest(response.Manifest) ?? new Schema.Builder().Build();
@@ -702,7 +759,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
         /// <summary>
         /// Creates a CloudFetch reader for external link results.
         /// </summary>
-        private IArrowArrayStream CreateCloudFetchReader(ExecuteStatementResponse response, Schema manifestSchema)
+        private CloudFetchReader CreateCloudFetchReader(ExecuteStatementResponse response, Schema manifestSchema)
         {
             var manifest = response.Manifest!;
             var schema = manifestSchema;
@@ -806,6 +863,8 @@ namespace AdbcDrivers.Databricks.StatementExecution
         /// </summary>
         public async Task<UpdateResult> ExecuteUpdateAsync(CancellationToken cancellationToken = default)
         {
+            Interlocked.Exchange(ref _observer, null)?.OnFinalized();
+            IStatementOperationObserver? observer = null;
             if (string.IsNullOrEmpty(_sqlQuery))
             {
                 throw new InvalidOperationException("SQL query is required");
@@ -815,11 +874,27 @@ namespace AdbcDrivers.Databricks.StatementExecution
             lock (_cancelLock) { _executeCts = cts; }
             try
             {
-                return await ExecuteUpdateInternalAsync(cts.Token).ConfigureAwait(false);
+                // Scope the session to the caller's catalog first (see ExecuteQueryAsync), so a
+                // DML statement with a bare 2-level `schema`.`table` name resolves against it too.
+                await EnsureCatalogScopedAsync(cts.Token).ConfigureAwait(false);
+                // Telemetry starts after scoping, as in ExecuteQueryAsync.
+                observer = _isMetadataChild ? null : TelemetryObserver.TryCreate(
+                    _connection.TelemetrySession, StatementType.Update, OperationType.ExecuteStatement, IsInternalCall);
+                Interlocked.Exchange(ref _observer, observer);
+                return await ExecuteUpdateInternalAsync(cts.Token, observer).ConfigureAwait(false);
             }
             catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
             {
-                throw new TimeoutException("The query execution timed out or was cancelled. Consider increasing the query timeout value.", ex);
+                TimeoutException error = new TimeoutException("The query execution timed out or was cancelled. Consider increasing the query timeout value.", ex);
+                observer?.OnError(error);
+                observer?.OnFinalized();
+                throw error;
+            }
+            catch (Exception error)
+            {
+                observer?.OnError(error);
+                observer?.OnFinalized();
+                throw;
             }
             finally
             {
@@ -828,20 +903,17 @@ namespace AdbcDrivers.Databricks.StatementExecution
             }
         }
 
-        private Task<UpdateResult> ExecuteUpdateInternalAsync(CancellationToken cancellationToken)
+        private Task<UpdateResult> ExecuteUpdateInternalAsync(CancellationToken cancellationToken, IStatementOperationObserver? observer)
         {
             // Named span so the SEA update path is traced like the query path above (Task.Run: see there).
             return Task.Run(() => this.TraceActivityAsync(
-                activity => ExecuteUpdateInternalCoreAsync(activity, cancellationToken),
+                activity => ExecuteUpdateInternalCoreAsync(activity, cancellationToken, observer),
                 activityName: nameof(StatementExecutionStatement) + "." + nameof(ExecuteUpdateInternalAsync)));
         }
 
-        private async Task<UpdateResult> ExecuteUpdateInternalCoreAsync(Activity? activity, CancellationToken cancellationToken)
+        private async Task<UpdateResult> ExecuteUpdateInternalCoreAsync(Activity? activity, CancellationToken cancellationToken, IStatementOperationObserver? observer)
         {
-            // Scope the session to the caller's catalog first (see ExecuteQueryInternalAsync), so a
-            // DML statement with a bare 2-level `schema`.`table` name resolves against it too.
-            await EnsureCatalogScopedAsync(cancellationToken).ConfigureAwait(false);
-
+            IStatementOperationObserver? progress = observer ?? _metadataParent;
             // Build the execute statement request
             // Note: catalog/schema cannot be set when session_id is provided (session has context)
             var request = new ExecuteStatementRequest
@@ -861,7 +933,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
             };
 
             // Execute the statement
-            var response = await _client.ExecuteStatementAsync(request, cancellationToken).ConfigureAwait(false);
+            ExecuteStatementResponse response = await SubmitAsync(request, progress, cancellationToken).ConfigureAwait(false);
             TraceExecuteSubmitted(activity, response);
             _currentStatementId = response.StatementId;
             // Reset per-execution (see ExecuteQueryInternalAsync): must reflect the CURRENT
@@ -872,7 +944,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
             var state = response.Status?.State;
             if (state == "PENDING" || state == "RUNNING")
             {
-                response = await PollWithTimeoutAsync(response.StatementId, cancellationToken).ConfigureAwait(false);
+                response = await PollWithTimeoutAsync(response.StatementId, progress, cancellationToken).ConfigureAwait(false);
                 state = response.Status?.State;
             }
 
@@ -907,11 +979,12 @@ namespace AdbcDrivers.Databricks.StatementExecution
             // exactly one place (CreateReader). DDL (CREATE TABLE, DROP TABLE, CTAS, etc.)
             // yields no batch; return -1 per the ADBC convention for "unknown or not
             // applicable", matching what the Thrift path does.
-            using var reader = CreateReader(response, cancellationToken);
-            var updateResult = new UpdateResult(await ReadNumAffectedRowsAsync(reader, cancellationToken).ConfigureAwait(false));
+            using IArrowArrayStream reader = CreateReader(response, observer, cancellationToken);
+            long affectedRows = await ReadNumAffectedRowsAsync(reader, cancellationToken).ConfigureAwait(false);
+            observer?.OnFinalized();
             activity?.AddEvent(new ActivityEvent("statement.execute.completed",
                 tags: new ActivityTagsCollection { { "operation_state", response.Status?.State } }));
-            return updateResult;
+            return new UpdateResult(affectedRows);
         }
 
         private static async Task<long> ReadNumAffectedRowsAsync(IArrowArrayStream reader, CancellationToken cancellationToken)
@@ -943,6 +1016,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
         /// </summary>
         public override void Dispose()
         {
+            Interlocked.Exchange(ref _observer, null)?.OnFinalized();
             if (_currentStatementId == null)
             {
                 return;
@@ -955,6 +1029,8 @@ namespace AdbcDrivers.Databricks.StatementExecution
             // its own span so the close is always traced regardless of caller context.
             this.TraceActivity(activity =>
             {
+                Stopwatch closeStopwatch = new Stopwatch();
+                Exception? closeError = null;
                 try
                 {
                     // Direct-result CLOSED: the server already closed the statement, so there is
@@ -970,12 +1046,14 @@ namespace AdbcDrivers.Databricks.StatementExecution
                         }));
                     if (!alreadyClosed)
                     {
+                        closeStopwatch.Start();
                         // Close statement synchronously during dispose
                         _client.CloseStatementAsync(_currentStatementId, CancellationToken.None).GetAwaiter().GetResult();
                     }
                 }
                 catch (Exception ex)
                 {
+                    closeError = ex;
                     // Best effort - ignore errors during dispose
                     activity?.AddEvent(new ActivityEvent("statement.dispose.error",
                         tags: new ActivityTagsCollection
@@ -985,6 +1063,12 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 }
                 finally
                 {
+                    closeStopwatch.Stop();
+                    if (!_isMetadataChild)
+                    {
+                        _connection.Telemetry.EmitOperationTelemetry(OperationType.CloseStatement, StatementType.Unspecified,
+                            _currentStatementId, closeStopwatch.ElapsedMilliseconds, closeError);
+                    }
                     _currentStatementId = null;
                 }
             }, activityName: nameof(StatementExecutionStatement) + "." + nameof(Dispose));
@@ -994,6 +1078,8 @@ namespace AdbcDrivers.Databricks.StatementExecution
         {
             this.TraceActivity(activity =>
             {
+                Stopwatch cancelStopwatch = Stopwatch.StartNew();
+                Exception? cancelError = null;
                 string? statementId;
                 lock (_cancelLock)
                 {
@@ -1003,10 +1089,25 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 activity?.SetTag(StatementExecutionEvent.StatementId, statementId);
                 if (statementId != null)
                 {
-                    try { _client.CancelStatementAsync(statementId, CancellationToken.None).GetAwaiter().GetResult(); }
-                    catch (Exception ex) { activity?.AddException(ex); /* best-effort */ }
+                    try
+                    {
+                        _client.CancelStatementAsync(statementId, CancellationToken.None).GetAwaiter().GetResult();
+                    }
+                    catch (Exception error)
+                    {
+                        cancelError = error;
+                        activity?.AddException(error);
+                    }
                 }
+                _connection.Telemetry.EmitOperationTelemetry(OperationType.CancelStatement, StatementType.Unspecified,
+                    statementId, cancelStopwatch.ElapsedMilliseconds, cancelError);
             }, activityName: nameof(StatementExecutionStatement) + "." + nameof(Cancel));
+        }
+
+        internal void MarkAsMetadataChild(IStatementOperationObserver? parent)
+        {
+            _isMetadataChild = true;
+            _metadataParent = parent;
         }
 
         /// <summary>

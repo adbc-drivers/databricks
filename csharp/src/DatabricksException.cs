@@ -30,6 +30,7 @@ namespace AdbcDrivers.Databricks
     {
         private string? _sqlState;
         private int _nativeError;
+        internal string? StatementId { get; private set; }
 
         public DatabricksException()
         {
@@ -64,6 +65,12 @@ namespace AdbcDrivers.Databricks
         internal DatabricksException SetSqlState(string sqlState)
         {
             _sqlState = sqlState;
+            return this;
+        }
+
+        internal DatabricksException SetStatementId(string statementId)
+        {
+            StatementId = statementId;
             return this;
         }
 

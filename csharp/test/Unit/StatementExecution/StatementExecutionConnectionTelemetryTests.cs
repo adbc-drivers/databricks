@@ -85,34 +85,21 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
         public async Task OpenAsync_TelemetryEnabled_EmitsOneCreateSessionWithSeaMode()
         {
             using StatementExecutionConnection connection = CreateConnection();
-            ITelemetryClient? client = null;
-            try
-            {
-                await connection.OpenAsync();
-                await connection.OpenAsync();
-                TelemetrySessionContext session = Assert.IsType<TelemetrySessionContext>(connection.TelemetrySession);
-                client = session.TelemetryClient;
-                await client.FlushAsync();
+            await connection.OpenAsync();
+            await connection.OpenAsync();
+            TelemetrySessionContext session = Assert.IsType<TelemetrySessionContext>(connection.TelemetrySession);
+            await session.TelemetryClient.FlushAsync();
 
-                OssSqlDriverTelemetryLog log = Assert.Single(_exporter.ExportedLogs).Entry!.SqlDriverLog!;
-                Assert.Equal(Operation.Types.Type.CreateSession, log.SqlOperation.OperationDetail.OperationType);
-                Assert.Equal("session-1", log.SessionId);
-                Assert.Equal(DriverMode.Types.Type.Sea, log.DriverConnectionParams.Mode);
-                Assert.Equal(1000, log.DriverConnectionParams.AsyncPollIntervalMillis);
-                Assert.True(log.DriverConnectionParams.EnableDirectResults);
-                Assert.Equal("test.databricks.com", log.DriverConnectionParams.HostInfo.HostUrl);
-                Assert.Same(session.SystemConfiguration, log.SystemConfiguration);
-                Assert.False(string.IsNullOrWhiteSpace(log.SystemConfiguration.DriverVersion));
-                Assert.Equal("pat", log.AuthType);
-            }
-            finally
-            {
-                connection.Dispose();
-                if (client != null)
-                {
-                    await client.CloseAsync();
-                }
-            }
+            OssSqlDriverTelemetryLog log = Assert.Single(_exporter.ExportedLogs).Entry!.SqlDriverLog!;
+            Assert.Equal(Operation.Types.Type.CreateSession, log.SqlOperation.OperationDetail.OperationType);
+            Assert.Equal("session-1", log.SessionId);
+            Assert.Equal(DriverMode.Types.Type.Sea, log.DriverConnectionParams.Mode);
+            Assert.Equal(1000, log.DriverConnectionParams.AsyncPollIntervalMillis);
+            Assert.True(log.DriverConnectionParams.EnableDirectResults);
+            Assert.Equal("test.databricks.com", log.DriverConnectionParams.HostInfo.HostUrl);
+            Assert.Same(session.SystemConfiguration, log.SystemConfiguration);
+            Assert.False(string.IsNullOrWhiteSpace(log.SystemConfiguration.DriverVersion));
+            Assert.Equal("pat", log.AuthType);
         }
 
         [Fact]
@@ -120,29 +107,20 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
         {
             using StatementExecutionConnection connection = CreateConnection();
             await connection.OpenAsync();
-            ITelemetryClient client = connection.TelemetrySession!.TelemetryClient;
-            try
-            {
-                Assert.Empty(_exporter.ExportedLogs);
-                connection.Dispose();
+            Assert.Empty(_exporter.ExportedLogs);
+            connection.Dispose();
 
-                Assert.Equal(2, _exporter.ExportedLogs.Count);
-                OssSqlDriverTelemetryLog log = Assert.Single(_exporter.ExportedLogs,
-                    entry => entry.Entry!.SqlDriverLog!.SqlOperation.OperationDetail.OperationType == Operation.Types.Type.DeleteSession)
-                    .Entry!.SqlDriverLog!;
-                Assert.Equal("session-1", log.SessionId);
-                Assert.True(log.HasOperationLatencyMs);
-                Assert.True(log.OperationLatencyMs >= 0);
-                Assert.Null(connection.TelemetrySession);
+            Assert.Equal(2, _exporter.ExportedLogs.Count);
+            OssSqlDriverTelemetryLog log = Assert.Single(_exporter.ExportedLogs,
+                entry => entry.Entry!.SqlDriverLog!.SqlOperation.OperationDetail.OperationType == Operation.Types.Type.DeleteSession)
+                .Entry!.SqlDriverLog!;
+            Assert.Equal("session-1", log.SessionId);
+            Assert.True(log.HasOperationLatencyMs);
+            Assert.True(log.OperationLatencyMs >= 0);
+            Assert.Null(connection.TelemetrySession);
 
-                connection.Dispose();
-                Assert.Equal(2, _exporter.ExportedLogs.Count);
-            }
-            finally
-            {
-                connection.Dispose();
-                await client.CloseAsync();
-            }
+            connection.Dispose();
+            Assert.Equal(2, _exporter.ExportedLogs.Count);
         }
 
         [Fact]

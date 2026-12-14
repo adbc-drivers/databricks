@@ -18,6 +18,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
+using AdbcDrivers.Databricks.StatementExecution;
 using AdbcDrivers.Databricks.Telemetry;
 using AdbcDrivers.Databricks.Telemetry.Models;
 using AdbcDrivers.Databricks.Telemetry.Proto;
@@ -83,6 +84,17 @@ namespace AdbcDrivers.Databricks.Tests.E2E.Telemetry
         public static void ClearExporterOverride()
         {
             TelemetryClientManager.ExporterOverride = null;
+        }
+
+        public static Task FlushTelemetryAsync(AdbcConnection connection)
+        {
+            ITelemetryClient? client = connection switch
+            {
+                DatabricksConnection thrift => thrift.TelemetrySession?.TelemetryClient,
+                StatementExecutionConnection rest => rest.TelemetrySession?.TelemetryClient,
+                _ => null
+            };
+            return client?.FlushAsync() ?? Task.CompletedTask;
         }
 
         /// <summary>

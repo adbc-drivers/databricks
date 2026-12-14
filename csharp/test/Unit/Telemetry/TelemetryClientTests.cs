@@ -15,11 +15,14 @@
 */
 
 using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Net;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using AdbcDrivers.Databricks.Telemetry;
+using AdbcDrivers.Databricks.Telemetry.Models;
 using Moq;
 using Moq.Protected;
 using Xunit;
@@ -34,6 +37,21 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
         private readonly Mock<HttpMessageHandler> _mockHttpHandler;
         private readonly HttpClient _httpClient;
         private readonly TelemetryConfiguration _configuration;
+
+        private sealed class NonPumpingSynchronizationContext : SynchronizationContext
+        {
+            private readonly ConcurrentQueue<Action> _callbacks = new ConcurrentQueue<Action>();
+
+            public override void Post(SendOrPostCallback callback, object? state) => _callbacks.Enqueue(() => callback(state));
+
+            public void Drain()
+            {
+                while (_callbacks.TryDequeue(out Action? callback))
+                {
+                    callback();
+                }
+            }
+        }
 
         public TelemetryClientTests()
         {
@@ -223,6 +241,81 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
             await client.FlushAsync();
         }
 
+        [Fact]
+        public async Task CloseAsync_WaitsForInFlightExportAndFlushesPendingEvents()
+        {
+            TaskCompletionSource<bool> exportStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            TaskCompletionSource<bool> releaseExport = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            TaskCompletionSource<bool> exportFinished = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            TaskCompletionSource<bool> exportCancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            ConcurrentBag<string> exportedEventIds = new ConcurrentBag<string>();
+            Mock<ITelemetryExporter> exporter = new Mock<ITelemetryExporter>();
+            exporter.Setup(instance => instance.ExportAsync(
+                    It.IsAny<IReadOnlyList<TelemetryFrontendLog>>(), It.IsAny<CancellationToken>()))
+                .Returns(async (IReadOnlyList<TelemetryFrontendLog> logs, CancellationToken cancellationToken) =>
+                {
+                    if (logs[0].FrontendLogEventId == "e1")
+                    {
+                        using (cancellationToken.Register(() => exportCancelled.TrySetResult(true)))
+                        {
+                            exportStarted.TrySetResult(true);
+                            await releaseExport.Task;
+                        }
+                    }
+                    foreach (TelemetryFrontendLog log in logs)
+                    {
+                        exportedEventIds.Add(log.FrontendLogEventId);
+                    }
+                    exportFinished.TrySetResult(true);
+                    return true;
+                });
+
+            _configuration.BatchSize = 1;
+            _configuration.FlushIntervalMs = 60000;
+            TelemetryClient client = new TelemetryClient(
+                "test.databricks.com", _httpClient, true, _configuration, exporter.Object);
+            var context = new NonPumpingSynchronizationContext();
+            Task? closeTask = null;
+            try
+            {
+                SynchronizationContext? originalContext = SynchronizationContext.Current;
+                SynchronizationContext.SetSynchronizationContext(context);
+                try
+                {
+                    client.Enqueue(new TelemetryFrontendLog { FrontendLogEventId = "e1" });
+                }
+                finally
+                {
+                    SynchronizationContext.SetSynchronizationContext(originalContext);
+                }
+                Assert.Same(exportStarted.Task, await Task.WhenAny(exportStarted.Task, Task.Delay(TimeSpan.FromSeconds(5))));
+                client.Enqueue(new TelemetryFrontendLog { FrontendLogEventId = "e2" });
+
+                Task closing = client.CloseAsync();
+                closeTask = Task.Run(() => closing.GetAwaiter().GetResult());
+                releaseExport.TrySetResult(true);
+                Assert.Same(closeTask, await Task.WhenAny(closeTask, Task.Delay(TimeSpan.FromSeconds(5))));
+                await closeTask;
+                Assert.Same(exportFinished.Task, await Task.WhenAny(exportFinished.Task, Task.Delay(TimeSpan.FromSeconds(5))));
+
+                Assert.False(exportCancelled.Task.IsCompleted,
+                    $"The in-flight export was cancelled. Exported event ids: {string.Join(", ", exportedEventIds)}");
+                Assert.Contains("e1", exportedEventIds);
+                Assert.Contains("e2", exportedEventIds);
+            }
+            finally
+            {
+                releaseExport.TrySetResult(true);
+                context.Drain();
+                if (closeTask != null)
+                {
+                    Assert.Same(closeTask, await Task.WhenAny(closeTask, Task.Delay(TimeSpan.FromSeconds(5))));
+                    await closeTask;
+                }
+                await client.CloseAsync();
+            }
+        }
+
         /// <summary>
         /// Test: CloseAsync is idempotent - calling multiple times is safe.
         /// </summary>
@@ -339,8 +432,8 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
 
             // Act
             TelemetryClient client1 = new TelemetryClient(host1, _httpClient, isAuthenticated, _configuration);
-            TelemetryClient client2 = new TelemetryClient(host2, _httpClient, isAuthenticated, _configuration);
-            TelemetryClient client3 = new TelemetryClient(host3, _httpClient, isAuthenticated, _configuration);
+            TelemetryClient client2 = new TelemetryClient(host2, new HttpClient(), isAuthenticated, _configuration);
+            TelemetryClient client3 = new TelemetryClient(host3, new HttpClient(), isAuthenticated, _configuration);
 
             // Assert
             Assert.NotNull(client1);

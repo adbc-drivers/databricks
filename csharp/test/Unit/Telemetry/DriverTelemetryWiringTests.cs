@@ -16,6 +16,8 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using AdbcDrivers.Databricks.Telemetry;
@@ -67,6 +69,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
                     TelemetryClient = new StubTelemetryClient(),
                 };
             public int DisposeCount { get; private set; }
+            public Task DisposeTask { get; set; } = Task.CompletedTask;
 
             public T ExecuteWithMetadataTelemetry<T>(
                 OperationType operationType,
@@ -89,7 +92,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
             public Task DisposeAsync()
             {
                 DisposeCount++;
-                return Task.CompletedTask;
+                return DisposeTask;
             }
         }
 
@@ -117,19 +120,51 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
             Assert.Null(fake.StatementIds[0]);
         }
 
-        [Fact]
-        public void Dispose_AfterCreateSession_FiresDeleteSession()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task Dispose_AfterCreateSession_FiresDeleteSession(bool blockTelemetryDispose)
         {
             var connection = CreateConnection();
-            var fake = new RecordingTelemetry();
+            var disposeGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var fake = new RecordingTelemetry
+            {
+                DisposeTask = blockTelemetryDispose ? disposeGate.Task : Task.CompletedTask
+            };
             connection.TelemetryForTesting = fake;
 
             connection.EmitCreateSessionTelemetry();
-            connection.Dispose();
+            ActivitySource activitySource = new ActivitySource("DriverTelemetryWiringTests");
+            ActivityListener listener = new ActivityListener
+            {
+                ShouldListenTo = source => ReferenceEquals(source, activitySource),
+                Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData
+            };
+            ActivitySource.AddActivityListener(listener);
+            Task<Activity?> disposeTask = Task.Run(() =>
+            {
+                using Activity? activity = activitySource.StartActivity("connection.dispose");
+                connection.Dispose();
+                return activity;
+            });
+            try
+            {
+                Assert.Same(disposeTask, await Task.WhenAny(disposeTask, Task.Delay(TimeSpan.FromSeconds(20))));
+                Activity? activity = await disposeTask;
+                Assert.NotNull(activity);
+                Assert.Equal(blockTelemetryDispose, activity!.Events.Any(e => e.Name == "telemetry.dispose.timeout"));
 
-            Assert.Equal(
-                new[] { OperationType.CreateSession, OperationType.DeleteSession },
-                fake.Calls);
+                Assert.Equal(
+                    new[] { OperationType.CreateSession, OperationType.DeleteSession },
+                    fake.Calls);
+            }
+            finally
+            {
+                disposeGate.TrySetResult(true);
+                await Task.WhenAny(disposeTask, Task.Delay(TimeSpan.FromSeconds(20)));
+                listener.Dispose();
+                activitySource.Dispose();
+            }
         }
 
         [Fact]
