@@ -46,7 +46,8 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
         /// </summary>
         private sealed class StubTelemetryClient : ITelemetryClient
         {
-            public void Enqueue(TelemetryFrontendLog log) { }
+            public List<TelemetryFrontendLog> Logs { get; } = new();
+            public void Enqueue(TelemetryFrontendLog log) => Logs.Add(log);
             public Task FlushAsync(CancellationToken ct = default) => Task.CompletedTask;
             public Task CloseAsync() => Task.CompletedTask;
             public ValueTask DisposeAsync() => default;
@@ -61,6 +62,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
             public List<OperationType> Calls { get; } = new();
             public List<Exception?> Errors { get; } = new();
             public List<string?> StatementIds { get; } = new();
+            public List<bool> InternalCalls { get; } = new();
             public Dictionary<OperationType, long> LatenciesByOp { get; } = new();
             public TelemetrySessionContext? Session { get; }
                 = new TelemetrySessionContext
@@ -81,11 +83,13 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
                 StatementType statementType,
                 string? statementId,
                 long elapsedMs,
-                Exception? error)
+                Exception? error,
+                bool isInternalCall = false)
             {
                 Calls.Add(operationType);
                 Errors.Add(error);
                 StatementIds.Add(statementId);
+                InternalCalls.Add(isInternalCall);
                 LatenciesByOp[operationType] = elapsedMs;
             }
 
@@ -219,6 +223,34 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
             Assert.Equal(1, deleteCount);
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ExecuteQuery_ReportsSqlStatementType(bool async)
+        {
+            using var connection = CreateConnection();
+            var fake = new RecordingTelemetry();
+            connection.TelemetryForTesting = fake;
+            using var statement = new DatabricksStatement(connection) { SqlQuery = "SELECT 1" };
+
+            // The connection is never opened, so execution fails after the telemetry context is
+            // created and the error path emits the event.
+            await Assert.ThrowsAnyAsync<Exception>(async () =>
+            {
+                if (async)
+                {
+                    await statement.ExecuteQueryAsync();
+                }
+                else
+                {
+                    statement.ExecuteQuery();
+                }
+            });
+
+            var log = Assert.Single(((StubTelemetryClient)fake.Session!.TelemetryClient!).Logs);
+            Assert.Equal(StatementType.Sql, log.Entry!.SqlDriverLog!.SqlOperation.StatementType);
+        }
+
         [Fact]
         public void StatementDispose_FiresCloseStatement()
         {
@@ -284,6 +316,23 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Telemetry
                 if (call == OperationType.CloseStatement) closeCount++;
             }
             Assert.Equal(1, closeCount);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void StatementCancelAndClose_CarryInternalCall(bool internalCall)
+        {
+            using var connection = CreateConnection();
+            var fake = new RecordingTelemetry();
+            connection.TelemetryForTesting = fake;
+
+            var statement = new DatabricksStatement(connection) { IsInternalCall = internalCall };
+            statement.Cancel();
+            statement.Dispose();
+
+            Assert.Equal(new[] { OperationType.CancelStatement, OperationType.CloseStatement }, fake.Calls);
+            Assert.Equal(new[] { internalCall, internalCall }, fake.InternalCalls);
         }
 
         [Fact]

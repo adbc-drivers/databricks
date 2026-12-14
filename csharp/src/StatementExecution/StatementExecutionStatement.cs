@@ -1067,7 +1067,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
                     if (!_isMetadataChild)
                     {
                         _connection.Telemetry.EmitOperationTelemetry(OperationType.CloseStatement, StatementType.Unspecified,
-                            _currentStatementId, closeStopwatch.ElapsedMilliseconds, closeError);
+                            _currentStatementId, closeStopwatch.ElapsedMilliseconds, closeError, IsInternalCall);
                     }
                     _currentStatementId = null;
                 }
@@ -1100,7 +1100,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
                     }
                 }
                 _connection.Telemetry.EmitOperationTelemetry(OperationType.CancelStatement, StatementType.Unspecified,
-                    statementId, cancelStopwatch.ElapsedMilliseconds, cancelError);
+                    statementId, cancelStopwatch.ElapsedMilliseconds, cancelError, IsInternalCall);
             }, activityName: nameof(StatementExecutionStatement) + "." + nameof(Cancel));
         }
 
