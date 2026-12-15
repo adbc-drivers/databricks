@@ -55,6 +55,12 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 - Mark close and cancel telemetry events of driver-internal statements as internal (#844)
 - Report `statement_type=SQL` for Thrift queries in telemetry, matching the SEA path (#841)
 
+### Changed
+
+- SEA metadata calls that use catalog, schema, or table patterns, such as a broad `GetColumns`,
+  are slower than in 1.1.11 because they now use native metadata results (#692). They perform
+  like the Thrift path. Calls for a fully specified table are unaffected.
+
 ## [1.1.11] - 2026-10-06
 
 ### Fixed
