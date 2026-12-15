@@ -15,15 +15,21 @@
 */
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using AdbcDrivers.Databricks.StatementExecution;
+using AdbcDrivers.Databricks.Telemetry.TagDefinitions;
 using AdbcDrivers.HiveServer2;
 using Apache.Arrow.Adbc;
+using Apache.Arrow.Adbc.Telemetry.Traces.Listeners;
 using AdbcDrivers.HiveServer2.Spark;
 using Microsoft.IO;
 using Moq;
@@ -68,6 +74,12 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
 
         private StatementExecutionStatement CreateStatement(string queryTimeoutSeconds, int pollingIntervalMs = 50)
         {
+            return CreateStatement(queryTimeoutSeconds, pollingIntervalMs, null, out _);
+        }
+
+        private StatementExecutionStatement CreateStatement(
+            string queryTimeoutSeconds, int pollingIntervalMs, string? tracesLocation, out StatementExecutionConnection connection)
+        {
             var properties = new Dictionary<string, string>
             {
                 { SparkParameters.HostName, "test.databricks.com" },
@@ -75,8 +87,13 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
                 { SparkParameters.AccessToken, "token" },
                 { ApacheParameters.QueryTimeoutSeconds, queryTimeoutSeconds }
             };
+            if (tracesLocation != null)
+            {
+                properties[ListenersOptions.Exporter] = ListenersOptions.Exporters.AdbcFile;
+                properties[ListenersOptions.AdbcFile.Location] = tracesLocation;
+            }
 
-            var connection = new StatementExecutionConnection(properties, _httpClient);
+            connection = new StatementExecutionConnection(properties, _httpClient);
 
             var stmt = new StatementExecutionStatement(
                 _mockClient.Object,
@@ -171,6 +188,117 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
 
             Assert.NotNull(result);
             Assert.Equal(0, result.RowCount);
+        }
+
+        [Fact]
+        public async Task ExecuteQueryAsync_EmitsExecuteAndPollSpans()
+        {
+            SetupExecuteReturnsRunning();
+            var callCount = 0;
+            _mockClient
+                .Setup(c => c.GetStatementAsync(StatementId, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(() => ++callCount == 1
+                    ? new GetStatementResponse { StatementId = StatementId, Status = new StatementStatus { State = "RUNNING" } }
+                    : new GetStatementResponse
+                    {
+                        StatementId = StatementId,
+                        Status = new StatementStatus { State = "SUCCEEDED" },
+                        Manifest = new ResultManifest { Format = "ARROW_STREAM", Chunks = new List<ResultChunk>() }
+                    });
+
+            var stopped = new ConcurrentQueue<Activity>();
+            using var listener = new ActivityListener
+            {
+                ShouldListenTo = source => source.Name == "AdbcDrivers.Databricks",
+                Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+                ActivityStopped = stopped.Enqueue
+            };
+            ActivitySource.AddActivityListener(listener);
+
+            using var stmt = CreateStatement(queryTimeoutSeconds: 0);
+            await stmt.ExecuteQueryAsync(CancellationToken.None);
+
+            Activity execute = Assert.Single(stopped, a =>
+                a.OperationName.EndsWith(".ExecuteQueryInternalAsync")
+                && Equals(a.GetTagItem(StatementExecutionEvent.StatementId), StatementId));
+            Assert.Equal("inline", execute.GetTagItem(StatementExecutionEvent.ResultFormat));
+            Assert.Equal(false, execute.GetTagItem(StatementExecutionEvent.ResultCompressionEnabled));
+            Assert.Contains(execute.Events, e => e.Name == "statement.execute.submitted");
+            Assert.Contains(execute.Events, e => e.Name == "statement.execute.completed");
+
+            var polls = stopped.Where(a => a.OperationName == "PollOperationStatus" && a.ParentSpanId == execute.SpanId).ToList();
+            Assert.Equal(2, polls.Count);
+            Assert.All(polls, p => Assert.NotNull(p.GetTagItem(StatementExecutionEvent.PollLatencyMs)));
+            Assert.Contains(polls, p => Equals(p.GetTagItem(StatementExecutionEvent.PollCount), 2));
+        }
+
+        [Fact]
+        public async Task AdbcFileExporter_WritesOnlyThisConnectionsSpans()
+        {
+            SetupExecuteReturnsRunning();
+            _mockClient
+                .Setup(c => c.GetStatementAsync(StatementId, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new GetStatementResponse
+                {
+                    StatementId = StatementId,
+                    Status = new StatementStatus { State = "SUCCEEDED" },
+                    Manifest = new ResultManifest { Format = "ARROW_STREAM", Chunks = new List<ResultChunk>() }
+                });
+            string used = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "adbc-traces-" + Guid.NewGuid().ToString("N"))).FullName;
+            string idle = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "adbc-traces-" + Guid.NewGuid().ToString("N"))).FullName;
+            try
+            {
+                StatementExecutionStatement stmt = CreateStatement("0", 50, used, out StatementExecutionConnection usedConnection);
+                CreateStatement("0", 50, idle, out StatementExecutionConnection idleConnection).Dispose();
+                await stmt.ExecuteQueryAsync(CancellationToken.None);
+                stmt.Dispose();
+                usedConnection.Dispose();
+                idleConnection.Dispose();
+
+                Assert.Contains("ExecuteQueryInternalAsync", ReadTraces(used));
+                Assert.DoesNotContain("ExecuteQueryInternalAsync", ReadTraces(idle));
+            }
+            finally
+            {
+                Directory.Delete(used, recursive: true);
+                Directory.Delete(idle, recursive: true);
+            }
+        }
+
+        private static string ReadTraces(string directory) =>
+            string.Concat(Directory.GetFiles(directory, "*", SearchOption.AllDirectories).Select(File.ReadAllText));
+
+        [Fact]
+        public void ExecuteQuery_UnderBlockedSynchronizationContext_DoesNotDeadlock()
+        {
+            SetupExecuteReturnsRunning();
+            _mockClient
+                .Setup(c => c.GetStatementAsync(StatementId, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new GetStatementResponse
+                {
+                    StatementId = StatementId,
+                    Status = new StatementStatus { State = "SUCCEEDED" },
+                    Manifest = new ResultManifest { Format = "ARROW_STREAM", Chunks = new List<ResultChunk>() }
+                });
+            using var stmt = CreateStatement(queryTimeoutSeconds: 0);
+
+            Exception? error = null;
+            var thread = new Thread(() =>
+            {
+                SynchronizationContext.SetSynchronizationContext(new NeverRunsPostedWorkContext());
+                try { stmt.ExecuteQuery(); }
+                catch (Exception ex) { error = ex; }
+            }) { IsBackground = true };
+            thread.Start();
+
+            Assert.True(thread.Join(TimeSpan.FromSeconds(10)), "ExecuteQuery deadlocked on the caller's SynchronizationContext.");
+            Assert.Null(error);
+        }
+
+        // Like a UI thread blocked in ExecuteQuery(): work posted back to it never runs.
+        private sealed class NeverRunsPostedWorkContext : SynchronizationContext
+        {
+            public override void Post(SendOrPostCallback d, object? state) { }
         }
 
         [Fact]
