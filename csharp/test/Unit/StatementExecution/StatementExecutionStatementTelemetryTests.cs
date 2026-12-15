@@ -16,7 +16,9 @@
 
 using System;
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -26,6 +28,7 @@ using System.Threading.Tasks;
 using AdbcDrivers.Databricks.StatementExecution;
 using AdbcDrivers.Databricks.Telemetry;
 using AdbcDrivers.Databricks.Telemetry.Proto;
+using AdbcDrivers.Databricks.Telemetry.TagDefinitions;
 using AdbcDrivers.Databricks.Tests.E2E.Telemetry;
 using AdbcDrivers.HiveServer2;
 using AdbcDrivers.HiveServer2.Spark;
@@ -284,6 +287,34 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
             Assert.All(cancels, log => Assert.True(log.OperationLatencyMs >= 0));
             _client.Verify(source => source.CloseStatementAsync("statement", It.IsAny<CancellationToken>()),
                 state == "CLOSED" ? Times.Never() : Times.Once());
+        }
+
+        [Fact]
+        public async Task OpenAndFailedCancel_EmitSpans()
+        {
+            var stopped = new ConcurrentQueue<Activity>();
+            using var listener = new ActivityListener
+            {
+                ShouldListenTo = source => source.Name == "AdbcDrivers.Databricks",
+                Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+                ActivityStopped = stopped.Enqueue
+            };
+            ActivitySource.AddActivityListener(listener);
+
+            using StatementExecutionStatement statement = await OpenAsync();
+            _client.Setup(source => source.ExecuteStatementAsync(It.IsAny<ExecuteStatementRequest>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(() => Success("statement-spans"));
+            _client.Setup(source => source.CancelStatementAsync("statement-spans", It.IsAny<CancellationToken>()))
+                .ThrowsAsync(new InvalidOperationException("cancel failed"));
+            using IArrowArrayStream reader = (await statement.ExecuteQueryAsync()).Stream;
+            statement.Cancel();
+
+            Assert.Contains(stopped, activity => activity.OperationName.EndsWith("StatementExecutionConnection.OpenAsync")
+                && Equals(activity.GetTagItem("warehouse_id"), "warehouse")
+                && Equals(activity.GetTagItem("session_id"), "session"));
+            Activity cancel = Assert.Single(stopped, activity => activity.OperationName.EndsWith("StatementExecutionStatement.Cancel")
+                && Equals(activity.GetTagItem(StatementExecutionEvent.StatementId), "statement-spans"));
+            Assert.Equal(ActivityStatusCode.Error, cancel.Status);
         }
 
         [Theory]
