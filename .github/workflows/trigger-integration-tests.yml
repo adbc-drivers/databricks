@@ -494,7 +494,7 @@ jobs:
   # Fires when a PR lands on main (via merge queue or direct merge) and touches
   # csharp/ files. Dispatches `coverage-fanout` to databricks-driver-test, whose
   # coverage-fanout-tracker.yml creates a tracking issue and kicks off the
-  # multi-language fan-out (reference: csharp) as peco-engineer-bot.
+  # multi-language fan-out (reference: csharp) as oss-engineer-bot.
   # =============================================================================
   trigger-csharp-coverage:
     if: |

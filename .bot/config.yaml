@@ -19,7 +19,7 @@
 name: csharp_bugfix
 marker_namespace: engineer-bot-csharp-bugfix
 branch_prefix: ai/bugfix-                 # fix branches: ai/bugfix-<issue-number>
-bot_login_prefix: peco-engineer-bot       # <-- your engineer-bot App's login prefix
+bot_login_prefix: oss-engineer-bot        # <-- your engineer-bot App's login prefix
 
 # safe_path denylist (relative to repo root). .git + the secret-scanner allowlist
 # at minimum. NOTE (security): csharp/src is NOT denied — the agent must edit the
