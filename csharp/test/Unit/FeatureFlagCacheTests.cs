@@ -673,7 +673,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         [Fact]
         public async Task FeatureFlagCache_CreateContextAsync_Cancelled_DisposesHttpClient()
         {
-            var httpClient = CreateMockHttpClient(HttpStatusCode.OK);
+            var httpClient = CreateDelayedMockHttpClient(new FeatureFlagsResponse { Flags = new List<FeatureFlagEntry>() }, delayMs: 1000);
             using var cache = new FeatureFlagCacheWithHttpClient(httpClient);
             using var cts = new CancellationTokenSource();
             cts.Cancel();
