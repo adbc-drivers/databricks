@@ -20,15 +20,40 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-15
+
 ### Added
 
 - Add opt-in GeoArrow WKB results for `GEOMETRY` and `GEOGRAPHY`, including
   nested values; WKT/EWKT strings remain the default for backward compatibility.
+  Enable with `adbc.databricks.enable_geospatial_support=true` (#699, #700, #701)
+- Add opt-in `adbc.databricks.fail_on_row_count_mismatch` to fail a read when CloudFetch
+  returns fewer rows than the server declared, instead of returning a partial result (#773)
+- Request native metadata results on the Statement Execution API (SEA) path for catalog,
+  schema, table, column, primary-key, and cross-reference calls (#692)
+- Emit client telemetry on the SEA path: session, statement, and metadata events (#817, #818, #819)
+- Write local `adbcfile` traces on the SEA path with the same coverage as Thrift (#661)
+- Request `FAST` execution-mode sessions and send the observed `session_version` on execute
+  requests; warehouses that don't support it ignore both (#751)
+- Route Lakehouse-RT sessions through warehouse-scoped URLs (#750)
 
 ### Fixed
 
+- Fix silent CloudFetch result truncation with LZ4: keep reading LZ4 frames until the input
+  ends, so batches after a frame boundary are no longer dropped (#764)
 - Fail CloudFetch downloads promptly when the connection is closed mid-stream, instead of
   retrying against the disposed HTTP client for the whole retry budget (#659)
+- Ignore late CloudFetch download callbacks after a reader is closed early, so they no longer
+  raise unobserved task exceptions (#682)
+- Stop Thrift cancellation during request serialization from corrupting the next cleanup
+  call, by adopting the upstream hiveserver2 fix (#706)
+- Extract the workspace ID from all-purpose cluster HTTP paths (`sql/protocolv1/o/<id>/...`)
+  on SPOG and custom-URL hosts (#502)
+- Record each HTTP retry as a trace event from `RetryHttpHandler` (#497)
+- Keep reporting the CloudFetch result format in telemetry after the reader is disposed (#783)
+- Send telemetry queued behind a running upload when the last connection closes (#816)
+- Mark close and cancel telemetry events of driver-internal statements as internal (#844)
+- Report `statement_type=SQL` for Thrift queries in telemetry, matching the SEA path (#841)
 
 ## [1.1.11] - 2026-10-06
 
