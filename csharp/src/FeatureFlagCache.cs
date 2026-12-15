@@ -211,17 +211,28 @@ namespace AdbcDrivers.Databricks
             string? endpointFormat,
             CancellationToken cancellationToken)
         {
-            // Create HttpClient only on cache miss (lazy creation)
-            using var httpClient = Http.HttpClientFactory.CreateFeatureFlagHttpClient(properties, host, driverVersion);
-
-            // Create context asynchronously - this waits for initial fetch to complete
-            return await FeatureFlagContext.CreateAsync(
-                host,
-                httpClient,
-                driverVersion,
-                endpointFormat,
-                cancellationToken).ConfigureAwait(false);
+            // Create HttpClient only on cache miss (lazy creation). The context owns it from here:
+            // its background refresh keeps using it until the context is disposed.
+            HttpClient httpClient = CreateHttpClient(properties, host, driverVersion);
+            try
+            {
+                // Create context asynchronously - this waits for initial fetch to complete
+                return await FeatureFlagContext.CreateAsync(
+                    host,
+                    httpClient,
+                    driverVersion,
+                    endpointFormat,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                httpClient.Dispose();
+                throw;
+            }
         }
+
+        internal virtual HttpClient CreateHttpClient(IReadOnlyDictionary<string, string> properties, string host, string driverVersion)
+            => Http.HttpClientFactory.CreateFeatureFlagHttpClient(properties, host, driverVersion);
 
         /// <summary>
         /// Callback invoked when a cache entry is evicted.

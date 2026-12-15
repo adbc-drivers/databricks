@@ -621,6 +621,82 @@ namespace AdbcDrivers.Databricks.Tests.Unit
 
         #endregion
 
+        #region HttpClient Lifetime Tests
+
+        private sealed class FeatureFlagCacheWithHttpClient : FeatureFlagCache
+        {
+            private readonly HttpClient _httpClient;
+
+            public FeatureFlagCacheWithHttpClient(HttpClient httpClient) => _httpClient = httpClient;
+
+            internal override HttpClient CreateHttpClient(IReadOnlyDictionary<string, string> properties, string host, string driverVersion)
+                => _httpClient;
+        }
+
+        [Fact]
+        public async Task FeatureFlagCache_BackgroundRefresh_UpdatesCachedFlags()
+        {
+            const string host = "refresh.databricks.com";
+            int calls = 0;
+            var mockHandler = new Mock<HttpMessageHandler>();
+            mockHandler.Protected()
+                .Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+                .ReturnsAsync(() => new HttpResponseMessage
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(new FeatureFlagsResponse
+                    {
+                        Flags = new List<FeatureFlagEntry>
+                        {
+                            new FeatureFlagEntry { Name = "flag1", Value = Interlocked.Increment(ref calls) == 1 ? "initial" : "refreshed" }
+                        },
+                        TtlSeconds = 1
+                    }))
+                });
+            using var cache = new FeatureFlagCacheWithHttpClient(
+                new HttpClient(mockHandler.Object) { BaseAddress = new Uri("https://" + host) });
+
+            var merged = await cache.MergePropertiesWithFeatureFlagsAsync(
+                new Dictionary<string, string> { [SparkParameters.HostName] = host }, DriverVersion);
+            Assert.Equal("initial", merged["flag1"]);
+            Assert.True(cache.TryGetContext(host, out var context));
+
+            var waited = Stopwatch.StartNew();
+            while (context!.GetFlagValue("flag1") != "refreshed" && waited.Elapsed < TimeSpan.FromSeconds(10))
+            {
+                await Task.Delay(50);
+            }
+
+            Assert.Equal("refreshed", context.GetFlagValue("flag1"));
+            context.Dispose();
+        }
+
+        [Fact]
+        public async Task FeatureFlagCache_CreateContextAsync_Cancelled_DisposesHttpClient()
+        {
+            var httpClient = CreateMockHttpClient(HttpStatusCode.OK);
+            using var cache = new FeatureFlagCacheWithHttpClient(httpClient);
+            using var cts = new CancellationTokenSource();
+            cts.Cancel();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cache.CreateContextAsync(
+                "cancel.databricks.com", new Dictionary<string, string>(), DriverVersion, null, cts.Token));
+
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => httpClient.GetAsync("/"));
+        }
+
+        [Fact]
+        public async Task FeatureFlagContext_Dispose_DisposesHttpClient()
+        {
+            var httpClient = CreateMockHttpClient(HttpStatusCode.OK);
+            var context = new FeatureFlagContext("owner.databricks.com", httpClient, DriverVersion, null);
+
+            context.Dispose();
+
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => httpClient.GetAsync("/"));
+        }
+
+        #endregion
+
         #region MergePropertiesWithFeatureFlagsAsync Default Behavior Tests
 
         [Fact]

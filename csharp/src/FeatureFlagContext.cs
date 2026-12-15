@@ -148,7 +148,7 @@ namespace AdbcDrivers.Databricks
         }
 
         /// <summary>
-        /// Creates a new context with the given HTTP client.
+        /// Creates a new context with the given HTTP client, which the context owns and disposes.
         /// Performs initial async fetch to populate cache, then starts background refresh task.
         /// </summary>
         /// <param name="host">The Databricks host.</param>
@@ -265,7 +265,7 @@ namespace AdbcDrivers.Databricks
         }
 
         /// <summary>
-        /// Disposes the context and stops the background refresh task.
+        /// Disposes the context and its HTTP client, and stops the background refresh task.
         /// </summary>
         public void Dispose()
         {
@@ -290,6 +290,7 @@ namespace AdbcDrivers.Databricks
             }
 
             _refreshCts.Dispose();
+            _httpClient?.Dispose();
         }
 
         /// <summary>
