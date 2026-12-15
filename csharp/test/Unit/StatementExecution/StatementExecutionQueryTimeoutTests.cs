@@ -18,6 +18,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -28,6 +29,7 @@ using AdbcDrivers.Databricks.StatementExecution;
 using AdbcDrivers.Databricks.Telemetry.TagDefinitions;
 using AdbcDrivers.HiveServer2;
 using Apache.Arrow.Adbc;
+using Apache.Arrow.Adbc.Telemetry.Traces.Listeners;
 using AdbcDrivers.HiveServer2.Spark;
 using Microsoft.IO;
 using Moq;
@@ -72,6 +74,12 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
 
         private StatementExecutionStatement CreateStatement(string queryTimeoutSeconds, int pollingIntervalMs = 50)
         {
+            return CreateStatement(queryTimeoutSeconds, pollingIntervalMs, null, out _);
+        }
+
+        private StatementExecutionStatement CreateStatement(
+            string queryTimeoutSeconds, int pollingIntervalMs, string? tracesLocation, out StatementExecutionConnection connection)
+        {
             var properties = new Dictionary<string, string>
             {
                 { SparkParameters.HostName, "test.databricks.com" },
@@ -79,8 +87,13 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
                 { SparkParameters.AccessToken, "token" },
                 { ApacheParameters.QueryTimeoutSeconds, queryTimeoutSeconds }
             };
+            if (tracesLocation != null)
+            {
+                properties[ListenersOptions.Exporter] = ListenersOptions.Exporters.AdbcFile;
+                properties[ListenersOptions.AdbcFile.Location] = tracesLocation;
+            }
 
-            var connection = new StatementExecutionConnection(properties, _httpClient);
+            connection = new StatementExecutionConnection(properties, _httpClient);
 
             var stmt = new StatementExecutionStatement(
                 _mockClient.Object,
@@ -208,6 +221,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
             Activity execute = Assert.Single(stopped, a =>
                 a.OperationName.EndsWith(".ExecuteQueryInternalAsync")
                 && Equals(a.GetTagItem(StatementExecutionEvent.StatementId), StatementId));
+            Assert.Equal("inline", execute.GetTagItem(StatementExecutionEvent.ResultFormat));
             Assert.Equal(false, execute.GetTagItem(StatementExecutionEvent.ResultCompressionEnabled));
             Assert.Contains(execute.Events, e => e.Name == "statement.execute.submitted");
             Assert.Contains(execute.Events, e => e.Name == "statement.execute.completed");
@@ -217,6 +231,42 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
             Assert.All(polls, p => Assert.NotNull(p.GetTagItem(StatementExecutionEvent.PollLatencyMs)));
             Assert.Contains(polls, p => Equals(p.GetTagItem(StatementExecutionEvent.PollCount), 2));
         }
+
+        [Fact]
+        public async Task AdbcFileExporter_WritesOnlyThisConnectionsSpans()
+        {
+            SetupExecuteReturnsRunning();
+            _mockClient
+                .Setup(c => c.GetStatementAsync(StatementId, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new GetStatementResponse
+                {
+                    StatementId = StatementId,
+                    Status = new StatementStatus { State = "SUCCEEDED" },
+                    Manifest = new ResultManifest { Format = "ARROW_STREAM", Chunks = new List<ResultChunk>() }
+                });
+            string used = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "adbc-traces-" + Guid.NewGuid().ToString("N"))).FullName;
+            string idle = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "adbc-traces-" + Guid.NewGuid().ToString("N"))).FullName;
+            try
+            {
+                StatementExecutionStatement stmt = CreateStatement("0", 50, used, out StatementExecutionConnection usedConnection);
+                CreateStatement("0", 50, idle, out StatementExecutionConnection idleConnection).Dispose();
+                await stmt.ExecuteQueryAsync(CancellationToken.None);
+                stmt.Dispose();
+                usedConnection.Dispose();
+                idleConnection.Dispose();
+
+                Assert.Contains("ExecuteQueryInternalAsync", ReadTraces(used));
+                Assert.DoesNotContain("ExecuteQueryInternalAsync", ReadTraces(idle));
+            }
+            finally
+            {
+                Directory.Delete(used, recursive: true);
+                Directory.Delete(idle, recursive: true);
+            }
+        }
+
+        private static string ReadTraces(string directory) =>
+            string.Concat(Directory.GetFiles(directory, "*", SearchOption.AllDirectories).Select(File.ReadAllText));
 
         [Fact]
         public void ExecuteQuery_UnderBlockedSynchronizationContext_DoesNotDeadlock()

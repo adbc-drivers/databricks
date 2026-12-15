@@ -583,7 +583,6 @@ namespace AdbcDrivers.Databricks.StatementExecution
         {
             if (activity == null) return;
             activity.SetTag(StatementExecutionEvent.StatementId, response.StatementId);
-            activity.SetTag(StatementExecutionEvent.ResultCompressionEnabled, !string.IsNullOrEmpty(_resultCompression) && !string.Equals(_resultCompression, "NONE", StringComparison.OrdinalIgnoreCase));
             activity.AddEvent(new ActivityEvent("statement.execute.submitted",
                 tags: new ActivityTagsCollection { { "operation_state", response.Status?.State } }));
         }
@@ -723,6 +722,8 @@ namespace AdbcDrivers.Databricks.StatementExecution
             bool hasExternalLinks = hasExternalLinksInChunks || hasExternalLinksInResult;
 
             bool isLz4Compressed = response.Manifest.ResultCompression?.ToUpperInvariant() == "LZ4_FRAME";
+            Activity.Current?.SetTag(StatementExecutionEvent.ResultFormat, hasExternalLinks ? "cloudfetch" : "inline");
+            Activity.Current?.SetTag(StatementExecutionEvent.ResultCompressionEnabled, isLz4Compressed);
             if (hasExternalLinks)
             {
                 // Use CloudFetch for external links
@@ -1097,6 +1098,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
                     {
                         cancelError = error;
                         activity?.AddException(error);
+                        activity?.SetStatus(ActivityStatusCode.Error);
                     }
                 }
                 _connection.Telemetry.EmitOperationTelemetry(OperationType.CancelStatement, StatementType.Unspecified,
