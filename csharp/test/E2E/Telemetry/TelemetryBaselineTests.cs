@@ -296,8 +296,7 @@ namespace AdbcDrivers.Databricks.Tests.E2E.Telemetry
                 var sqlOp = protoLog.SqlOperation;
 
                 // Validate statement type
-                Assert.Equal(TestConfiguration.Protocol == "rest" ? ProtoStatement.Types.Type.Sql : ProtoStatement.Types.Type.Query,
-                    sqlOp.StatementType);
+                Assert.Equal(ProtoStatement.Types.Type.Sql, sqlOp.StatementType);
 
                 // Validate operation detail
                 Assert.NotNull(sqlOp.OperationDetail);

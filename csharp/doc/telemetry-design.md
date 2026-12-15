@@ -159,7 +159,7 @@ sequenceDiagram
 
     App->>Stmt: ExecuteQueryAsync()
     Stmt->>Ctx: new StatementTelemetryContext(sessionContext)
-    Stmt->>Ctx: StatementType = QUERY
+    Stmt->>Ctx: StatementType = SQL
     Stmt->>Stmt: Thrift ExecuteStatement RPC
     Stmt->>Ctx: StatementId = response.operationId
     Stmt->>Ctx: RecordExecuteComplete()
@@ -1417,7 +1417,7 @@ public override async Task<QueryResult> ExecuteQueryAsync()
     _telemetryContext = CreateTelemetryContext();
     try
     {
-        _telemetryContext.StatementType = StatementType.StatementQuery;
+        _telemetryContext.StatementType = StatementType.StatementSql;
         _telemetryContext.OperationType = OperationType.OperationExecuteStatement;
         // ... thrift-specific execute, poll, create reader ...
         return result;
@@ -1436,7 +1436,7 @@ public override async Task<QueryResult> ExecuteQueryAsync()
     _telemetryContext = CreateTelemetryContext();
     try
     {
-        _telemetryContext.StatementType = StatementType.StatementQuery;
+        _telemetryContext.StatementType = StatementType.StatementSql;
         _telemetryContext.OperationType = OperationType.OperationExecuteStatement;
         // ... SEA-specific execute, poll, create reader ...
         return result;
@@ -1472,7 +1472,7 @@ sequenceDiagram
 
     rect rgb(232, 245, 233)
         Note over Stmt: SetStatementProperties
-        Stmt->>Ctx: StatementType = QUERY
+        Stmt->>Ctx: StatementType = SQL
         Stmt->>Ctx: OperationType = EXECUTE_STATEMENT
         Stmt->>Ctx: ResultFormat = CLOUDFETCH | INLINE
         Stmt->>Ctx: IsCompressed = canDecompressLz4
@@ -1795,7 +1795,7 @@ The JDBC driver uses Jackson with explicit `@JsonProperty("session_id")` annotat
   "system_configuration": { "driver_version": "1.0.0", "runtime_name": ".NET 8.0" },
   "driver_connection_params": { "http_path": "/sql/1.0/warehouses/xyz", "host_info": { "host_url": "host.cloud.databricks.com", "port": 443 } },
   "auth_type": "pat",
-  "sql_operation": { "statement_type": "STATEMENT_QUERY", "execution_result": "EXECUTION_RESULT_EXTERNAL_LINKS" },
+  "sql_operation": { "statement_type": "STATEMENT_SQL", "execution_result": "EXECUTION_RESULT_EXTERNAL_LINKS" },
   "operation_latency_ms": 254
 }
 ```
@@ -2389,7 +2389,7 @@ Every field in the `OssSqlDriverTelemetryLog` proto must be populated and verifi
 
 | Proto Field | Expected Value | Validation |
 |-------------|---------------|------------|
-| `statement_type` | `STATEMENT_QUERY`, `STATEMENT_UPDATE`, `STATEMENT_METADATA` | Not `UNSPECIFIED` |
+| `statement_type` | `STATEMENT_SQL`, `STATEMENT_UPDATE`, `STATEMENT_METADATA` | Not `UNSPECIFIED` |
 | `is_compressed` | `true` if LZ4 enabled | Boolean |
 | `execution_result` | `EXECUTION_RESULT_INLINE_ARROW` or `EXECUTION_RESULT_EXTERNAL_LINKS` | Not `UNSPECIFIED` |
 | `retry_count` | Number of retries (0 if none) | >= 0 |
@@ -2447,7 +2447,7 @@ Each test creates a real connection with a `CapturingTelemetryExporter`, execute
 | `system_configuration` | All 12 fields populated |
 | `driver_connection_params` | `http_path`, `host_info`, `mode=THRIFT`, `auth_mech`, `auth_flow` populated |
 | `auth_type` | `"pat"` or `"oauth"` (not `"unknown"`) |
-| `sql_operation.statement_type` | `STATEMENT_QUERY` |
+| `sql_operation.statement_type` | `STATEMENT_SQL` |
 | `sql_operation.execution_result` | `EXECUTION_RESULT_INLINE_ARROW` or `EXECUTION_RESULT_EXTERNAL_LINKS` |
 | `sql_operation.result_latency` | `result_set_ready_latency_millis > 0` |
 | `sql_operation.operation_detail.operation_type` | `OPERATION_EXECUTE_STATEMENT` |
@@ -2885,7 +2885,7 @@ Baseline tests validate:
 ### Implementation Patterns Discovered
 
 1. **Exporter Override**: `TelemetryClientManager.ExporterOverride` provides global test exporter injection
-2. **Proto Enums**: Use nested structure `Statement.Types.Type.Query`, `Operation.Types.Type.ExecuteStatement`, etc.
+2. **Proto Enums**: Use nested structure `Statement.Types.Type.Sql`, `Operation.Types.Type.ExecuteStatement`, etc.
 3. **Name Collision**: Proto `Statement` conflicts with `AdbcStatement` - resolved with type aliases:
    ```csharp
    using ProtoStatement = AdbcDrivers.Databricks.Telemetry.Proto.Statement;

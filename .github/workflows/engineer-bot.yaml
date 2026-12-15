@@ -97,13 +97,13 @@ jobs:
       - name: Configure bot git identity
         env:
           # NOTE: the noreply attribution format is <USER_ID>+<login>@users.noreply.github.com
-          # where USER_ID is the NUMERIC user id of the bot account (peco-engineer-bot[bot]),
+          # where USER_ID is the NUMERIC user id of the bot account (oss-engineer-bot[bot]),
           # NOT the App's app-id (those are different numbers). Resolve it at runtime so
           # commits link to the bot's profile and show as verified.
           GH_TOKEN: ${{ steps.token.outputs.token }}
         run: |
           set -euo pipefail
-          bot_login="peco-engineer-bot[bot]"
+          bot_login="oss-engineer-bot[bot]"
           bot_id="$(gh api "/users/${bot_login}" --jq .id)"
           git config user.name "${bot_login}"
           git config user.email "${bot_id}+${bot_login}@users.noreply.github.com"
