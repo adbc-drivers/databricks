@@ -1,6 +1,6 @@
 # Lessons
 
-<!-- distilled-through: 2026-12-14 -->
+<!-- distilled-through: 2026-12-15 -->
 
 ## SEA metadata [lang=csharp]
 - L-0001 (1×, #593): On SEA a match-all catalog `%`/`*` means all catalogs only when escape_pattern_wildcards is off; with escaping on, treat it literally (empty result), as Thrift does.
@@ -25,6 +25,7 @@
 - L-0018 (1×, #767): CloudFetch reading differs by protocol (Thrift per-file limits, SEA manifest TotalRowCount): run large or boundary CloudFetch E2E on both the thrift and rest legs.
 - L-0019 (1×, #593): E2E runs default to Thrift; to reproduce a SEA-only bug, force `adbc.databricks.protocol=rest` on the connection.
 - L-0112 (1×, #819): Don't populate a telemetry/error field the shared cross-protocol contract designates empty (e.g. SQLSTATE in ErrorInfo.StackTrace); emit exactly the fields the other protocol does so one field never carries protocol-dependent data.
+- L-0117 (1×, #661): When mirroring one protocol's trace/telemetry vocabulary onto another, match event names, tag-key spelling, and tag semantics exactly (e.g. result.format = inline/cloudfetch, not the wire encoding), or every divergence forces cross-protocol consumers to special-case it.
 
 ## SEA execution and results [lang=csharp]
 - L-0020 (1×, #635): On SEA, ExecuteStatementAsync can return PENDING/RUNNING without running the statement; poll to SUCCEEDED before relying on its side effect (direct-results E2E won't catch it).
@@ -85,6 +86,10 @@
 - L-0108 (1×, #819): To thread a per-operation context (observer/parent) through a shared interface you cannot extend, stash it in an AsyncLocal and save/restore the previous value in a finally around each call so concurrent operations stay isolated.
 - L-0109 (1×, #819): When suppressing a child operation's telemetry by flagging it, propagate that flag to every internal statement the child spawns (e.g. USE CATALOG scoping), or those nested statements emit stray events and break the one-event-per-operation contract.
 - L-0110 (1×, #819): Record cancellation during execute as a telemetry error (no result was produced), but treat caller cancellation while reading an already-returned result as consumer termination: finalize the observer without OnError or consumption latency.
+- L-0113 (1×, #661): An async tracing/telemetry wrapper that awaits without ConfigureAwait(false) deadlocks a synchronous caller blocking on its result under a single-threaded SynchronizationContext (even with tracing off); run such a wrapper on a context-free path like Task.Run.
+- L-0114 (1×, #661): Start any globally-registered listener or disposable as the final constructor step, after all code that can throw, since a throwing constructor is never disposed and the registration leaks.
+- L-0115 (1×, #661): With a tracing helper that sets span status Error only when its lambda throws, explicitly SetStatus(Error) on a caught-and-swallowed real failure and catch expected cancellation inside the lambda, so a swallowed error isn't reported Ok nor a normal cancel reported Error.
+- L-0116 (1×, #844): Stamp a statement's lifecycle telemetry events (close, cancel) with the same internal-vs-application classification flag its execute event carries, or they misattribute driver-internal statements as application calls.
 
 ## Result contract [lang=csharp]
 - L-0062 [all] (1×, #700): A flag that changes an existing column's Arrow wire type is a breaking change: default it off (opt-in), like the sibling flags and the ODBC/JDBC drivers.
