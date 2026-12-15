@@ -1,6 +1,6 @@
 # Lessons
 
-<!-- distilled-through: 2026-12-05 -->
+<!-- distilled-through: 2026-12-14 -->
 
 ## SEA metadata [lang=csharp]
 - L-0001 (1×, #593): On SEA a match-all catalog `%`/`*` means all catalogs only when escape_pattern_wildcards is off; with escaping on, treat it literally (empty result), as Thrift does.
@@ -24,6 +24,7 @@
 - L-0017 (1×, #636): A FAILED SEA response carries sql_state at the status level, beside `error` (which holds only error_code and message); mirror that shape in test fixtures.
 - L-0018 (1×, #767): CloudFetch reading differs by protocol (Thrift per-file limits, SEA manifest TotalRowCount): run large or boundary CloudFetch E2E on both the thrift and rest legs.
 - L-0019 (1×, #593): E2E runs default to Thrift; to reproduce a SEA-only bug, force `adbc.databricks.protocol=rest` on the connection.
+- L-0112 (1×, #819): Don't populate a telemetry/error field the shared cross-protocol contract designates empty (e.g. SQLSTATE in ErrorInfo.StackTrace); emit exactly the fields the other protocol does so one field never carries protocol-dependent data.
 
 ## SEA execution and results [lang=csharp]
 - L-0020 (1×, #635): On SEA, ExecuteStatementAsync can return PENDING/RUNNING without running the statement; poll to SUCCEEDED before relying on its side effect (direct-results E2E won't catch it).
@@ -59,6 +60,7 @@
 - L-0044 (1×, #689): A shared SetOption test that checks only throw/no-throw doesn't prove the option takes effect; assert it's honored (SEA validated but discarded QueryTimeoutSeconds).
 - L-0045 (1×, #509): When replacing a reflection serializer with a hand-written one, add a round-trip test against the reflection output and a Debug.Assert in the switch's default arm.
 - L-0046 (1×, #509): Utf8JsonWriter.WriteRawValue needs a valid JSON token; use WriteStringValue for quoted values such as times, and WriteRawValue only for raw numbers.
+- L-0111 (1×, #819): When a test override forces an uncached per-connection client, capture that client after open and CloseAsync it in fixture cleanup, or its flush timer leaks across every fixture.
 
 ## Connections, caches and resources [lang=csharp]
 - L-0047 (1×, #618): Cleanup RPCs in Dispose (e.g. CloseOperation) are best effort: record the error, never rethrow out of Dispose.
@@ -80,6 +82,9 @@
 - L-0087 (1×, #773): Record trace/metrics events for lazily-consumed data via the statement's own tracer or a dedicated activity, never Activity.Current, which is usually null when the caller reads the stream after the execute call returns.
 - L-0088 (1×, #773): Build any registry keyed by connection/property names with StringComparer.OrdinalIgnoreCase, or a differently-cased server value bypasses validation that the merged (case-insensitive) property bag would otherwise apply.
 - L-0091 (1×, #502): When adding a lower-priority fallback to a lookup that reads several sources, check the authoritative signal on every source before any source's fallback, and add a test where the sources disagree.
+- L-0108 (1×, #819): To thread a per-operation context (observer/parent) through a shared interface you cannot extend, stash it in an AsyncLocal and save/restore the previous value in a finally around each call so concurrent operations stay isolated.
+- L-0109 (1×, #819): When suppressing a child operation's telemetry by flagging it, propagate that flag to every internal statement the child spawns (e.g. USE CATALOG scoping), or those nested statements emit stray events and break the one-event-per-operation contract.
+- L-0110 (1×, #819): Record cancellation during execute as a telemetry error (no result was produced), but treat caller cancellation while reading an already-returned result as consumer termination: finalize the observer without OnError or consumption latency.
 
 ## Result contract [lang=csharp]
 - L-0062 [all] (1×, #700): A flag that changes an existing column's Arrow wire type is a breaking change: default it off (opt-in), like the sibling flags and the ODBC/JDBC drivers.
@@ -108,6 +113,11 @@
 - L-0100 (1×, #795): When one result combines rows from multiple executions (multi-row parameter binding), omit or aggregate per-execution scalar schema metadata such as a query ID rather than copying the first execution's, which misattributes later rows.
 - L-0101 (1×, #796): Verify a forwarded connection option by its observable effect (the resulting header or applied config value), never by matching the SDK constructor's function pointer or the option count, which prove presence but not the value.
 - L-0102 (1×, #797): When forwarding a map of user-supplied option/parameter names to a backend that reads names case-insensitively, normalize or reject case-only duplicate keys on set, so the same parameter is never sent twice with order-dependent precedence.
+- L-0103 (1×, #811): Map session-handle-lost errors (Invalid SessionHandle, INVALID_HANDLE.SESSION_*) to SQLSTATE 08003 so the caller reconnects, but never map operation-handle errors there, since a missing operation leaves the session usable.
+- L-0104 (1×, #811): Treat both driver.ErrBadConn and the subsequent sql.ErrConnDone as a lost connection, because database/sql closes a Conn after Raw returns ErrBadConn and every later call on it then returns ErrConnDone.
+- L-0105 (1×, #798): Guard a cached sql.DB pool's option fields and its stale flag under one lock, build the pool from a snapshot taken under that lock, set the stale flag only after writing the option, and hold a reference so a concurrent Open cannot close the pool out from under db.Conn.
+- L-0106 (1×, #791): Acquire a cross-process file lease with an atomic primitive (O_EXCL create, link, or flock) and verify identity before moving it aside, never a read-then-write with a grace sleep, which lets two contenders both believe they hold it.
+- L-0107 (1×, #790): Reject a user-supplied http.ServeMux redirect path that Go 1.22+ parses specially — braces, or whitespace (text before a space is read as a method) — and compare its url.Parse-decoded path to the escaped form, or HandleFunc panics or the request never matches.
 
 ## Repo tooling
 - L-0074 (1×, #709): Go CI workflows are generated by adbc-gen-workflow (DO NOT EDIT): fix pins upstream in adbc-drivers/dev, and after regenerating, diff for dropped customizations.

@@ -19,7 +19,7 @@
 #
 # ⚠️ DRAFT / NOT YET FUNCTIONAL. Requires (see .bot/SETUP.md):
 #   - secrets ENGINEER_BOT_APP_ID/PRIVATE_KEY (App also installed on the engine repo) (DATABRICKS_HOST + DATABRICKS_TOKEN already exist in adbc CI)
-#   - the engineer-bot App's login must match `peco-engineer-bot` (the loop-guard
+#   - the engineer-bot App's login must match `oss-engineer-bot` (the loop-guard
 #     below + .bot/config.yaml `bot_login_prefix`); rename both if your App differs
 #   - the `engineer-bot` label: PRs the bot may take over carry it (the bug-fix
 #     bot's own fix PRs, or a maintainer applies it to a human PR)
@@ -75,14 +75,14 @@ jobs:
         (
           github.event_name == 'pull_request_review_comment'
           && contains(github.event.pull_request.labels.*.name, 'engineer-bot')
-          && !startsWith(github.event.comment.user.login, 'peco-engineer-bot')
+          && !startsWith(github.event.comment.user.login, 'oss-engineer-bot')
           && !contains(github.event.comment.body, '<!-- pr-review-bot:v1 reconcile -->')
           && (
             contains(fromJson('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
             || (
               github.event.comment.user.type == 'Bot'
               && (
-                startsWith(github.event.comment.user.login, 'peco-review-bot')
+                startsWith(github.event.comment.user.login, 'oss-reviewer-bot')
                 || startsWith(github.event.comment.user.login, 'copilot-pull-request-reviewer')
                 || startsWith(github.event.comment.user.login, 'Copilot')
               )
@@ -94,7 +94,7 @@ jobs:
           && github.event.action == 'labeled'
           && github.event.label.name == 'engineer-bot'
           && github.event.sender.type != 'Bot'
-          && !startsWith(github.event.sender.login, 'peco-engineer-bot')
+          && !startsWith(github.event.sender.login, 'oss-engineer-bot')
         )
       )
     runs-on: [self-hosted, Linux, X64, peco-driver]
@@ -165,13 +165,13 @@ jobs:
         if: steps.filter.outputs.skip != 'true'
         env:
           # NOTE: the noreply attribution format is <USER_ID>+<login>@users.noreply.github.com
-          # where USER_ID is the NUMERIC user id of the bot account (peco-engineer-bot[bot]),
+          # where USER_ID is the NUMERIC user id of the bot account (oss-engineer-bot[bot]),
           # NOT the App's app-id (those are different numbers). Resolve it at runtime so
           # commits link to the bot's profile and show as verified.
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
-          bot_login="peco-engineer-bot[bot]"
+          bot_login="oss-engineer-bot[bot]"
           bot_id="$(gh api "/users/${bot_login}" --jq .id)"
           git config user.name "${bot_login}"
           git config user.email "${bot_id}+${bot_login}@users.noreply.github.com"
