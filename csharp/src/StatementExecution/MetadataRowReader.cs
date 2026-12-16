@@ -59,19 +59,46 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
     internal sealed class ColumnMetadataResult
     {
+        private readonly Lazy<IReadOnlyList<IReadOnlyList<ColumnRow>>> _rowsByResult;
+        private readonly Lazy<IReadOnlyList<ColumnRow>> _rows;
+
         internal ColumnMetadataResult(IReadOnlyList<MetadataBatches> results, bool requireTableIdentifiers = false)
         {
             Results = results;
-            IsNative = results.Any(result => result.Batches.Count > 0) &&
-                results.Where(result => result.Batches.Count > 0).All(result => result.IsNative);
-            RowsByResult = MetadataRowReader.ColumnGroups(results, requireTableIdentifiers).ToList();
-            Rows = RowsByResult.SelectMany(rows => rows).ToList();
+            bool hasBatches = false;
+            bool allNative = true;
+            Schema? columnSchema = null;
+            for (int i = 0; i < results.Count; i++)
+            {
+                MetadataBatches result = results[i];
+                if (result.Batches.Count > 0)
+                {
+                    hasBatches = true;
+                    if (!result.IsNative) allNative = false;
+                }
+                if (result.IsNative && result.Batches.Count > 0)
+                {
+                    columnSchema ??= MetadataSchemaFactory.CreateColumnMetadataSchema();
+                    for (int b = 0; b < result.Batches.Count; b++)
+                        _ = new NativeMetadataColumns(result.Batches[b], columnSchema, MetadataOperation.GetColumns);
+                }
+            }
+            IsNative = hasBatches && allNative;
+            _rowsByResult = new Lazy<IReadOnlyList<IReadOnlyList<ColumnRow>>>(
+                () => MetadataRowReader.ColumnGroups(results, requireTableIdentifiers).ToList());
+            _rows = new Lazy<IReadOnlyList<ColumnRow>>(() =>
+            {
+                IReadOnlyList<IReadOnlyList<ColumnRow>> groups = _rowsByResult.Value;
+                if (groups.Count == 0) return System.Array.Empty<ColumnRow>();
+                if (groups.Count == 1) return groups[0];
+                return groups.SelectMany(rows => rows).ToList();
+            });
         }
 
         internal IReadOnlyList<MetadataBatches> Results { get; }
         internal bool IsNative { get; }
-        internal IReadOnlyList<IReadOnlyList<ColumnRow>> RowsByResult { get; }
-        internal IReadOnlyList<ColumnRow> Rows { get; }
+        internal IReadOnlyList<IReadOnlyList<ColumnRow>> RowsByResult => _rowsByResult.Value;
+        internal IReadOnlyList<ColumnRow> Rows => _rows.Value;
     }
 
     internal readonly struct SchemaRow
@@ -375,18 +402,56 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
         private static IEnumerable<ColumnRow> NativeColumns(MetadataBatches result)
         {
-            foreach (var row in NativeRows(new[] { result },
-                MetadataSchemaFactory.CreateColumnMetadataSchema(), MetadataOperation.GetColumns))
+            Schema schema = MetadataSchemaFactory.CreateColumnMetadataSchema();
+            int catIdx = schema.GetFieldIndex("TABLE_CAT");
+            int schemIdx = schema.GetFieldIndex("TABLE_SCHEM");
+            int tableIdx = schema.GetFieldIndex("TABLE_NAME");
+            int nameIdx = schema.GetFieldIndex("COLUMN_NAME");
+            int typeIdx = schema.GetFieldIndex("TYPE_NAME");
+            int nullableIdx = schema.GetFieldIndex("NULLABLE");
+            int ordinalIdx = schema.GetFieldIndex("ORDINAL_POSITION");
+            int defIdx = schema.GetFieldIndex("COLUMN_DEF");
+            int autoIncIdx = schema.GetFieldIndex("IS_AUTO_INCREMENT");
+
+            string? sourceCatalog = result.CatalogFilter.IsPattern
+                ? LiteralCatalog(result.SourceCatalog)
+                : result.SourceCatalog;
+            bool filterCatalog = result.CatalogFilter.Value != null;
+
+            foreach (RecordBatch batch in result.Batches)
             {
-                string? name = row.String("COLUMN_NAME");
-                string? typeName = row.String("TYPE_NAME");
-                if (name == null || typeName == null) continue;
-                // Both decoders expose zero-based ordinals; GetObjects adds its required offset.
-                yield return new ColumnRow(row.String("TABLE_CAT") ?? row.SourceCatalog, row.String("TABLE_SCHEM"),
-                    row.String("TABLE_NAME"), name, typeName, row.Integer("NULLABLE") == 1,
-                    checked((int)(row.Integer("ORDINAL_POSITION") ?? 0)),
-                    row.String("COLUMN_DEF"),
-                    string.Equals(row.String("IS_AUTO_INCREMENT"), "YES", StringComparison.OrdinalIgnoreCase));
+                NativeMetadataColumns columns = new NativeMetadataColumns(batch, schema, MetadataOperation.GetColumns);
+                StringArray catalogs = (StringArray)columns.Column(catIdx)!;
+                StringArray schemas = (StringArray)columns.Column(schemIdx)!;
+                StringArray tables = (StringArray)columns.Column(tableIdx)!;
+                StringArray names = (StringArray)columns.Column(nameIdx)!;
+                StringArray types = (StringArray)columns.Column(typeIdx)!;
+                IArrowArray nullables = columns.Column(nullableIdx)!;
+                IArrowArray ordinals = columns.Column(ordinalIdx)!;
+                StringArray defs = (StringArray)columns.Column(defIdx)!;
+                StringArray autoIncs = (StringArray)columns.Column(autoIncIdx)!;
+
+                for (int index = 0; index < batch.Length; index++)
+                {
+                    string? catalog = String(catalogs, index) ?? sourceCatalog;
+                    if (filterCatalog && !MatchesCatalog(result.CatalogFilter, catalog))
+                        continue;
+                    string? name = String(names, index);
+                    string? typeName = String(types, index);
+                    if (name == null || typeName == null)
+                        continue;
+                    // Both decoders expose zero-based ordinals; GetObjects adds its required offset.
+                    yield return new ColumnRow(
+                        catalog,
+                        String(schemas, index),
+                        String(tables, index),
+                        name,
+                        typeName,
+                        NativeMetadataColumns.ReadInteger(nullables, index) == 1,
+                        checked((int)(NativeMetadataColumns.ReadInteger(ordinals, index) ?? 0)),
+                        String(defs, index),
+                        string.Equals(String(autoIncs, index), "YES", StringComparison.OrdinalIgnoreCase));
+                }
             }
         }
 
@@ -550,7 +615,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
             }
         }
 
-        private static string? LiteralCatalog(string? pattern)
+        internal static string? LiteralCatalog(string? pattern)
         {
             if (pattern == null) return null;
             var literal = new StringBuilder();

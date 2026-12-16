@@ -61,6 +61,10 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
   are slower than in 1.1.11 because they now use native metadata results (#692). They perform
   like the Thrift path. Calls for a fully specified table are unaffected.
 
+### Performance
+
+- Avoid redundant row decoding and per-cell string transcoding when building native SEA column metadata results (#829).
+
 ## [1.1.11] - 2026-10-06
 
 ### Fixed
