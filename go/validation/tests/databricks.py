@@ -135,7 +135,7 @@ class DatabricksRTQuirks(DatabricksQuirks):
     setup = model.DriverSetup(
         database={
             **DatabricksQuirks.setup.database,
-            "databricks.server_hostname": model.FromEnv("DATABRICKS_RT_HOST"),
+            "databricks.server_hostname": model.FromEnv("DATABRICKS_HOST"),
             "databricks.http_path": model.FromEnv("DATABRICKS_RT_HTTPPATH"),
             "databricks.use_kernel": "true",
         },
