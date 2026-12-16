@@ -259,6 +259,7 @@ __marimo__/
 
 .doit.db
 validation-report.xml
+validation-report-*.xml
 
 # .NET / C# build artifacts
 bin/

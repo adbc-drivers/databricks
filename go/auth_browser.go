@@ -33,13 +33,13 @@ import (
 	"time"
 
 	"github.com/apache/arrow-adbc/go/adbc"
-	"github.com/databricks/databricks-sql-go/auth"
-	"github.com/databricks/databricks-sql-go/auth/oauth"
-	"github.com/databricks/databricks-sql-go/auth/oauth/u2m"
+	"github.com/databricks/databricks-sql-go/v2/auth"
+	"github.com/databricks/databricks-sql-go/v2/auth/oauth"
+	"github.com/databricks/databricks-sql-go/v2/auth/oauth/u2m"
 	"github.com/pkg/browser"
 	"golang.org/x/oauth2"
 
-	dbsql "github.com/databricks/databricks-sql-go"
+	dbsql "github.com/databricks/databricks-sql-go/v2"
 )
 
 const (

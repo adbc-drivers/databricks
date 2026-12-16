@@ -84,7 +84,7 @@ class DatabricksQuirks(model.DriverQuirks):
             return default.replace("VARCHAR", "STRING")
         return super().query_override(context, default)
 
-    def is_table_not_found(self, table_name: str, error: Exception) -> bool:
+    def is_table_not_found(self, table_name: str | None, error: Exception) -> bool:
         # Check if the error indicates a table not found condition
         error_str = str(error).lower()
         return (
@@ -95,7 +95,7 @@ class DatabricksQuirks(model.DriverQuirks):
                 or "not found" in error_str
                 or "cannot be found" in error_str
             )
-            and table_name.lower() in error_str
+            and (table_name is None or table_name.lower() in error_str)
         )
 
     def quote_one_identifier(self, identifier: str) -> str:
@@ -120,9 +120,38 @@ class DatabricksQuirks(model.DriverQuirks):
         return statements
 
 
+class DatabricksRTQuirks(DatabricksQuirks):
+    short_version = "rt"
+    # RT uses a different engine and does not necessarily report a DBR version.
+    vendor_version = re.compile(r".+")
+    features = DatabricksQuirks.features.with_values(
+        get_objects=False,
+        select_fixture_setup=False,
+        statement_bind_test_mode="select",
+        statement_bulk_ingest=False,
+        statement_rows_affected=False,
+        statement_rows_affected_ddl=False,
+    )
+    setup = model.DriverSetup(
+        database={
+            **DatabricksQuirks.setup.database,
+            "databricks.server_hostname": model.FromEnv("DATABRICKS_RT_HOST"),
+            "databricks.http_path": model.FromEnv("DATABRICKS_RT_HTTPPATH"),
+            "databricks.use_kernel": "true",
+        },
+    )
+
+    # The validation loader accepts multiple paths; its base annotation allows one.
+    @property
+    def queries_paths(self) -> tuple[Path, ...]:  # ty: ignore[incompatible-property-override]
+        return super().queries_paths + (Path(__file__).parent.parent / "queries_rt",)
+
+
 @functools.cache
 def get_quirks(version: str) -> DatabricksQuirks:
-    quirks = DatabricksQuirks()
-    if version not in {"latest", quirks.short_version}:
+    if version == "rt":
+        return DatabricksRTQuirks()
+    elif version in {"latest", DatabricksQuirks.short_version}:
+        return DatabricksQuirks()
+    else:
         raise ValueError(f"Unsupported Databricks version: {version}")
-    return quirks

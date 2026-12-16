@@ -1,4 +1,4 @@
-// Copyright (c) 2025 ADBC Drivers Contributors
+// Copyright (c) 2025-2026 ADBC Drivers Contributors
 //
 // This file has been modified from its original version, which is
 // under the Apache License:
@@ -23,11 +23,9 @@
 package databricks
 
 import (
-	"bytes"
 	"context"
 	"database/sql/driver"
 	"errors"
-	"fmt"
 	"io"
 	"sync/atomic"
 
@@ -35,212 +33,142 @@ import (
 	"github.com/apache/arrow-adbc/go/adbc"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
-	"github.com/apache/arrow-go/v18/arrow/ipc"
-	dbsqlrows "github.com/databricks/databricks-sql-go/rows"
+	dbsqlrows "github.com/databricks/databricks-sql-go/v2/rows"
 )
 
 // MetadataKeyDatabricksQueryID is the result schema metadata key holding the ID
 // Databricks assigned to the query, as listed in system.query.history.
 const MetadataKeyDatabricksQueryID = "DATABRICKS:query_id"
 
-// ipcReaderAdapter uses the new IPC stream interface for Arrow access
-type ipcReaderAdapter struct {
+// arrowReaderAdapter reads Arrow batches from both the Thrift and kernel backends.
+type arrowReaderAdapter struct {
 	rows          driver.Rows
-	ipcIterator   dbsqlrows.ArrowIPCStreamIterator
-	currentReader *ipc.Reader
+	batches       dbsqlrows.ArrowBatchIterator
+	pending       arrow.RecordBatch
 	currentRecord arrow.RecordBatch
 	schema        *arrow.Schema
-	closed        bool
-	refCount      int64
+	refCount      atomic.Int64
 	err           error
 	errorHelper   driverbase.ErrorHelper
+	done          bool
+	closed        bool
 }
 
-// newIPCReaderAdapter creates a RecordReader using direct IPC stream access
-func newIPCReaderAdapter(ctx context.Context, rows driver.Rows, errorHelper driverbase.ErrorHelper, queryID string) (array.RecordReader, error) {
-	ipcRows, ok := rows.(dbsqlrows.Rows)
+var _ array.RecordReader = (*arrowReaderAdapter)(nil)
+
+func newArrowReaderAdapter(ctx context.Context, rows driver.Rows, errorHelper driverbase.ErrorHelper, queryID string) (array.RecordReader, error) {
+	arrowRows, ok := rows.(dbsqlrows.Rows)
 	if !ok {
-		return nil, adbc.Error{
-			Code: adbc.StatusInternal,
-			Msg:  "[db] rows do not support Arrow IPC streams",
-		}
+		return nil, errorHelper.Errorf(adbc.StatusInternal, "rows do not support Arrow results")
 	}
 
-	// Get IPC stream iterator
-	ipcIterator, err := ipcRows.GetArrowIPCStreams(ctx)
+	batches, err := arrowRows.GetArrowBatches(ctx)
 	if err != nil {
-		return nil, errorHelper.WrapInternal(err, "failed to get IPC streams")
+		return nil, errorHelper.WrapInternal(err, "failed to get Arrow batches")
 	}
+	reader := &arrowReaderAdapter{batches: batches, errorHelper: errorHelper}
+	reader.refCount.Store(1)
 
-	adapter := &ipcReaderAdapter{
-		rows:        rows,
-		refCount:    1,
-		ipcIterator: ipcIterator,
-		errorHelper: errorHelper,
-	}
-
-	// Load the first IPC stream to get the schema.
-	// Note: SchemaBytes() may return empty bytes if no direct results were
-	// returned with the query response. The schema is populated lazily
-	// during the first data fetch in databricks-sql-go. By loading the
-	// first reader, we ensure the schema is available.
-	err = adapter.loadNextReader()
-	if err != nil && err != io.EOF {
-		return nil, errorHelper.WrapInternal(err, "failed to initialize IPC reader")
-	}
-
-	// Get schema from the first reader, or fall back to SchemaBytes() if
-	// the result set is empty (no readers available)
-	if adapter.currentReader != nil {
-		adapter.schema = adapter.currentReader.Schema()
+	// Prefer the actual batch schema over inferred result metadata. Keep the
+	// first batch pending so Schema is available before the caller invokes Next.
+	if reader.Next() {
+		reader.schema = reader.currentRecord.Schema()
+		reader.pending, reader.currentRecord = reader.currentRecord, nil
+	} else if reader.err != nil {
+		err = reader.err
 	} else {
-		// Empty result set - try to get schema from SchemaBytes()
-		schema_bytes, err := ipcIterator.SchemaBytes()
-		if err != nil {
-			return nil, adbc.Error{
-				Code: adbc.StatusInternal,
-				Msg:  fmt.Sprintf("failed to get schema bytes: %v", err),
-			}
-		}
-
-		if len(schema_bytes) == 0 {
-			return nil, adbc.Error{
-				Code: adbc.StatusInternal,
-				Msg:  "schema bytes are empty and no data available",
-			}
-		}
-
-		reader, err := ipc.NewReader(bytes.NewReader(schema_bytes))
-		if err != nil {
-			return nil, adbc.Error{
-				Code: adbc.StatusInternal,
-				Msg:  fmt.Sprintf("failed to read schema: %v", err),
-			}
-		}
-		adapter.schema = reader.Schema()
+		reader.schema, err = batches.Schema()
+	}
+	if err == nil && reader.schema == nil {
+		err = errors.New("arrow batch iterator returned a nil schema")
+	}
+	if err != nil {
+		// The caller still owns rows if construction fails.
 		reader.Release()
+		return nil, errorHelper.WrapInternal(err, "failed to initialize Arrow batch reader")
 	}
-
-	if adapter.schema == nil {
-		return nil, adbc.Error{
-			Code: adbc.StatusInternal,
-			Msg:  "schema is nil",
-		}
-	}
-
 	if queryID != "" {
-		meta := adapter.schema.Metadata().ToMap()
+		meta := reader.schema.Metadata().ToMap()
 		meta[MetadataKeyDatabricksQueryID] = queryID
 		md := arrow.MetadataFrom(meta)
-		adapter.schema = arrow.NewSchema(adapter.schema.Fields(), &md)
+		reader.schema = arrow.NewSchema(reader.schema.Fields(), &md)
 	}
-
-	return adapter, nil
+	reader.rows = rows
+	return reader, nil
 }
 
-func (r *ipcReaderAdapter) loadNextReader() error {
-	if r.currentReader != nil {
-		r.currentReader.Release()
-		r.currentReader = nil
-	}
-
-	// Get next IPC stream
-	if !r.ipcIterator.HasNext() {
-		return io.EOF
-	}
-
-	ipcStream, err := r.ipcIterator.Next()
-	if err != nil {
-		return err
-	}
-
-	// Create IPC reader from stream
-	reader, err := ipc.NewReader(ipcStream)
-	if err != nil {
-		return adbc.Error{
-			Code: adbc.StatusInternal,
-			Msg:  fmt.Sprintf("failed to create IPC reader: %v", err),
-		}
-	}
-
-	r.currentReader = reader
-
-	return nil
-}
-
-// Implement array.RecordReader interface
-func (r *ipcReaderAdapter) Schema() *arrow.Schema {
+func (r *arrowReaderAdapter) Schema() *arrow.Schema {
 	return r.schema
 }
 
-func (r *ipcReaderAdapter) Next() bool {
-	if r.closed || r.err != nil {
-		return false
-	}
-
-	// Release previous record
+func (r *arrowReaderAdapter) Next() bool {
 	if r.currentRecord != nil {
 		r.currentRecord.Release()
 		r.currentRecord = nil
 	}
-
-	for {
-		if r.currentReader != nil {
-			if r.currentReader.Next() {
-				r.currentRecord = r.currentReader.RecordBatch()
-				r.currentRecord.Retain()
-				return true
-			}
-			// A stream that ends early or is corrupt must not pass as the end
-			// of the results.
-			if err := r.currentReader.Err(); err != nil {
-				r.err = r.errorHelper.WrapInternal(err, "failed to read the next batch")
-				return false
-			}
-		}
-
-		// The current stream is done (or empty), so move to the next one.
-		err := r.loadNextReader()
-		if err == io.EOF {
-			return false
-		} else if err != nil {
-			r.err = r.errorHelper.WrapInternal(err, "failed to fetch the next batch")
-			return false
-		}
+	if r.closed || r.done {
+		return false
 	}
-}
-
-func (r *ipcReaderAdapter) Record() arrow.RecordBatch {
-	return r.currentRecord
-}
-
-func (r *ipcReaderAdapter) RecordBatch() arrow.RecordBatch {
-	return r.currentRecord
-}
-
-func (r *ipcReaderAdapter) Release() {
-	if atomic.AddInt64(&r.refCount, -1) <= 0 {
-		if r.closed {
-			panic("Double cleanup on ipc_reader_adapter - was Release() called with a closed reader?")
+	if r.pending != nil {
+		r.currentRecord, r.pending = r.pending, nil
+		return true
+	}
+	for r.batches.HasNext() {
+		record, err := r.batches.Next()
+		if err == nil && record == nil {
+			err = errors.New("arrow batch iterator returned a nil record")
 		}
-		r.closed = true
+		if err != nil {
+			if record != nil {
+				record.Release()
+			}
+			if errors.Is(err, io.EOF) {
+				// Thrift can exhaust an empty IPC batch while later batches remain.
+				continue
+			}
+			r.err = r.errorHelper.WrapInternal(err, "failed to fetch the next batch")
+			r.done = true
+			return false
+		}
 
+		// Thrift's record wrapper clears itself on Release, even after Retain.
+		// Own a record wrapper so callers can retain batches across Next/Release.
+		// NewRecordBatch shares the arrays without copying their buffers.
+		r.currentRecord = array.NewRecordBatch(record.Schema(), record.Columns(), record.NumRows())
+		record.Release()
+		return true
+	}
+	r.done = true
+	return false
+}
+
+func (r *arrowReaderAdapter) Record() arrow.RecordBatch {
+	return r.currentRecord
+}
+
+func (r *arrowReaderAdapter) RecordBatch() arrow.RecordBatch {
+	return r.currentRecord
+}
+
+func (r *arrowReaderAdapter) Retain() {
+	r.refCount.Add(1)
+}
+
+func (r *arrowReaderAdapter) Release() {
+	if r.refCount.Add(-1) == 0 {
+		r.closed = true
 		if r.currentRecord != nil {
 			r.currentRecord.Release()
 			r.currentRecord = nil
 		}
-
-		if r.currentReader != nil {
-			r.currentReader.Release()
-			r.currentReader = nil
+		if r.pending != nil {
+			r.pending.Release()
+			r.pending = nil
 		}
-
-		if r.schema != nil {
-			r.schema = nil
-		}
-
-		r.ipcIterator.Close()
-
+		r.batches.Close()
+		r.batches = nil
+		// Thrift requires rows to be closed separately. Kernel's iterator also
+		// closes its rows, whose Close method is idempotent.
 		if r.rows != nil {
 			r.err = errors.Join(r.err, r.rows.Close())
 			r.rows = nil
@@ -248,10 +176,6 @@ func (r *ipcReaderAdapter) Release() {
 	}
 }
 
-func (r *ipcReaderAdapter) Retain() {
-	atomic.AddInt64(&r.refCount, 1)
-}
-
-func (r *ipcReaderAdapter) Err() error {
+func (r *arrowReaderAdapter) Err() error {
 	return r.err
 }

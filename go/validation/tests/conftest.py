@@ -33,7 +33,10 @@ from .databricks import get_quirks
 def pytest_addoption(parser: pytest.Parser) -> None:
     adbc_drivers_validation.tests.conftest.pytest_addoption(parser)
     parser.addoption(
-        "--vendor-version", action="store", default="latest", choices=["latest", "17"]
+        "--vendor-version",
+        action="store",
+        default="latest",
+        choices=["latest", "17", "rt"],
     )
 
 
