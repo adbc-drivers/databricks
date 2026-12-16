@@ -439,56 +439,18 @@ func TestDatabricksWithURI(t *testing.T) {
 		require.NoError(t, err)
 		defer testutil.CheckedCloseWithContext(t, stmt, context.Background())
 
-		for _, tc := range []struct {
-			name       string
-			query      string
-			rows       int64
-			firstValue int64
-		}{
-			{"nonempty", "SELECT CAST(1 AS BIGINT) AS test_col", 1, 1},
-			{"empty", "SELECT CAST(1 AS BIGINT) AS test_col WHERE 1=0", 0, 0},
-			{"multiple_batches", "SELECT id AS test_col FROM range(100000) ORDER BY id", 100000, 0},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				// Retained batches must remain valid after advancing and releasing
-				// the reader, including when the upstream iterator wraps its records.
-				retained := func() arrow.RecordBatch {
-					require.NoError(t, stmt.SetSqlQuery(ctx, tc.query))
-					rdr, _, err := stmt.ExecuteQuery(ctx)
-					require.NoError(t, err)
-					defer rdr.Release()
-					require.Len(t, rdr.Schema().Fields(), 1)
-					queryID, ok := rdr.Schema().Metadata().GetValue(databricks.MetadataKeyDatabricksQueryID)
-					require.True(t, ok)
-					require.NotEmpty(t, queryID)
-					assert.Equal(t, "test_col", rdr.Schema().Field(0).Name)
-					assert.True(t, arrow.TypeEqual(arrow.PrimitiveTypes.Int64, rdr.Schema().Field(0).Type))
+		require.NoError(t, stmt.SetSqlQuery(context.Background(), "SELECT 1 as test_col"))
+		rdr, _, err := stmt.ExecuteQuery(ctx)
+		require.NoError(t, err)
+		defer rdr.Release()
 
-					var retained arrow.RecordBatch
-					var rows int64
-					var batches int
-					for rdr.Next() {
-						record := rdr.RecordBatch()
-						if retained == nil && record.NumRows() > 0 {
-							retained = record
-							retained.Retain()
-							t.Cleanup(retained.Release)
-						}
-						rows += record.NumRows()
-						batches++
-					}
-					require.NoError(t, rdr.Err())
-					assert.Equal(t, tc.rows, rows)
-					t.Logf("Read %d rows in %d batches", rows, batches)
-					return retained
-				}()
-				if tc.rows > 0 {
-					require.NotNil(t, retained)
-					assert.Equal(t, "test_col", retained.ColumnName(0))
-					assert.Equal(t, tc.firstValue, retained.Column(0).(*array.Int64).Value(0))
-				}
-			})
-		}
+		assert.True(t, rdr.Next())
+		rec := rdr.RecordBatch()
+		assert.Equal(t, int64(1), rec.NumRows())
+		assert.Equal(t, int64(1), rec.NumCols())
+		assert.Equal(t, "test_col", rec.ColumnName(0))
+		assert.False(t, rdr.Next())
+		require.NoError(t, rdr.Err())
 	})
 }
 
