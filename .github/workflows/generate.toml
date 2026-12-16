@@ -22,11 +22,19 @@ concurrency-key = "${{ github.ref }}-go-azure-prod"
 [lang.go.test]
 environment = "azure-prod"
 
+[lang.go.validation]
+max-parallel = 1
+
 [[lang.go.validation.configs]]
 environment = "azure-prod"
+
+[[lang.go.validation.configs]]
+environment = "azure-prod"
+vendor-version = "rt"
 
 [secrets]
 DATABRICKS_HOST = { secret = "DATABRICKS_HOST", contexts = ["test", "validate"] }
 DATABRICKS_HTTPPATH = { secret = "TEST_PECO_WAREHOUSE_HTTP_PATH", contexts = ["test", "validate"] }
+DATABRICKS_RT_HTTPPATH = { secret = "TEST_PECO_REYDEN_HTTP_PATH", contexts = ["validate"] }
 DATABRICKS_OAUTH_CLIENT_ID = { secret = "DATABRICKS_TEST_CLIENT_ID", contexts = ["test", "validate"] }
 DATABRICKS_OAUTH_CLIENT_SECRET = { secret = "DATABRICKS_TEST_CLIENT_SECRET", contexts = ["test", "validate"] }

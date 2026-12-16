@@ -33,8 +33,8 @@ import (
 
 	"github.com/adbc-drivers/driverbase-go/driverbase"
 	"github.com/apache/arrow-adbc/go/adbc"
-	_ "github.com/databricks/databricks-sql-go"
-	dbsqlerr "github.com/databricks/databricks-sql-go/errors"
+	_ "github.com/databricks/databricks-sql-go/v2"
+	dbsqlerr "github.com/databricks/databricks-sql-go/v2/errors"
 )
 
 type connectionImpl struct {

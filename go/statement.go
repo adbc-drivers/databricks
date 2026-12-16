@@ -33,7 +33,7 @@ import (
 	"github.com/apache/arrow-adbc/go/adbc"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
-	dbsqlctx "github.com/databricks/databricks-sql-go/driverctx"
+	dbsqlctx "github.com/databricks/databricks-sql-go/v2/driverctx"
 )
 
 type statementImpl struct {
@@ -186,11 +186,9 @@ func executeQuery(ctx context.Context, conn *sql.Conn, query string, args []driv
 		}
 	}()
 
-	// Use the IPC stream interface (zero-copy)
-	// databricks-sql-go reports the query ID when the statement is submitted,
-	// so it is known once QueryContext has returned.
+	// Read Arrow batches from either backend, preserving the submitted query ID.
 	id, _ := queryID.Load().(string)
-	reader, err := newIPCReaderAdapter(ctx, driverRows, errorHelper, id)
+	reader, err := newArrowReaderAdapter(ctx, driverRows, errorHelper, id)
 	if err != nil {
 		return nil, err
 	}

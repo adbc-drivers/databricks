@@ -25,9 +25,9 @@ import (
 	"github.com/apache/arrow-adbc/go/adbc"
 	"github.com/databricks/databricks-sdk-go/common/environment"
 	sdkconfig "github.com/databricks/databricks-sdk-go/config"
-	dbsql "github.com/databricks/databricks-sql-go"
-	"github.com/databricks/databricks-sql-go/auth"
-	"github.com/databricks/databricks-sql-go/auth/oauth/m2m"
+	dbsql "github.com/databricks/databricks-sql-go/v2"
+	"github.com/databricks/databricks-sql-go/v2/auth"
+	"github.com/databricks/databricks-sql-go/v2/auth/oauth/m2m"
 )
 
 // authField is an option a login method needs, read from the database.

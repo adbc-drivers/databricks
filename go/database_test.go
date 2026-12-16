@@ -25,7 +25,7 @@ import (
 	"time"
 
 	"github.com/apache/arrow-adbc/go/adbc"
-	dbsql "github.com/databricks/databricks-sql-go"
+	dbsql "github.com/databricks/databricks-sql-go/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,6 +33,11 @@ func TestResolveConnectionDSN(t *testing.T) {
 	tests := []struct {
 		name, dsn, expected string
 	}{
+		{
+			name:     "preserve kernel selection",
+			dsn:      "localhost:443/sql/1.0/warehouses/test?useKernel=true",
+			expected: "https://localhost:443/sql/1.0/warehouses/test?useArrowNativeDecimal=true&useKernel=true",
+		},
 		{
 			name:     "native decimals by default",
 			dsn:      "localhost:443/sql/1.0/warehouses/test",
@@ -63,6 +68,22 @@ func TestResolveConnectionDSN(t *testing.T) {
 			require.Equal(t, test.dsn, database.uri)
 		})
 	}
+}
+
+func TestUseKernelOption(t *testing.T) {
+	ctx := context.Background()
+	db := &databaseImpl{}
+	value, err := db.GetOption(ctx, OptionUseKernel)
+	require.NoError(t, err)
+	require.Equal(t, "false", value)
+	require.NoError(t, db.SetOption(ctx, OptionUseKernel, "true"))
+	value, err = db.GetOption(ctx, OptionUseKernel)
+	require.NoError(t, err)
+	require.Equal(t, "true", value)
+	requireADBCStatus(t, db.SetOption(ctx, OptionUseKernel, "invalid"), adbc.StatusInvalidArgument)
+	require.True(t, db.useKernel)
+	require.NoError(t, db.SetOption(ctx, OptionUseKernel, "false"))
+	require.False(t, db.useKernel)
 }
 
 func TestResolveConnectionDSNRejectsInvalidURIs(t *testing.T) {

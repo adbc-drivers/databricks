@@ -43,7 +43,7 @@ import (
 
 	"github.com/adbc-drivers/driverbase-go/driverbase"
 	"github.com/apache/arrow-adbc/go/adbc"
-	dbsql "github.com/databricks/databricks-sql-go"
+	dbsql "github.com/databricks/databricks-sql-go/v2"
 )
 
 const (
@@ -69,6 +69,7 @@ type databaseImpl struct {
 	catalog        string
 	schema         string
 	userAgent      string
+	useKernel      bool
 
 	// Query options
 	queryTimeout        time.Duration
@@ -138,6 +139,7 @@ func (d *databaseImpl) resolveConnectionOptions() ([]dbsql.ConnOption, error) {
 		dbsql.WithHTTPPath(d.httpPath),
 		dbsql.WithArrowNativeDecimal(true),
 		login.connOption(loginName, d),
+		dbsql.WithUseKernel(d.useKernel),
 	}
 
 	// Validate and set custom port
@@ -437,6 +439,8 @@ func (d *databaseImpl) GetOption(ctx context.Context, key string) (string, error
 		return d.schema, nil
 	case OptionUserAgent:
 		return d.userAgent, nil
+	case OptionUseKernel:
+		return strconv.FormatBool(d.useKernel), nil
 	case OptionQueryTimeout:
 		if d.queryTimeout > 0 {
 			return d.queryTimeout.String(), nil
@@ -580,6 +584,12 @@ func (d *databaseImpl) SetOption(ctx context.Context, key, value string) error {
 		d.schema = value
 	case OptionUserAgent:
 		d.userAgent = value
+	case OptionUseKernel:
+		useKernel, err := strconv.ParseBool(value)
+		if err != nil {
+			return adbc.Error{Code: adbc.StatusInvalidArgument, Msg: "invalid databricks.use_kernel: expected true or false"}
+		}
+		d.useKernel = useKernel
 	case OptionQueryTimeout:
 		if value != "" {
 			timeout, err := time.ParseDuration(value)

@@ -23,7 +23,7 @@ import (
 	"strings"
 
 	"github.com/apache/arrow-adbc/go/adbc"
-	dbsqlerr "github.com/databricks/databricks-sql-go/errors"
+	dbsqlerr "github.com/databricks/databricks-sql-go/v2/errors"
 )
 
 // sqlStateStatuses maps the SQLSTATEs that identify a missing or existing object to ADBC statuses.

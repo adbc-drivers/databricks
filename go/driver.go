@@ -54,6 +54,10 @@ const (
 	OptionSchema         = "databricks.schema"
 	OptionUserAgent      = "databricks.user_agent"
 
+	// OptionUseKernel selects the Statement Execution API backend. Requires a
+	// build with CGO_ENABLED=1 and the databricks_kernel build tag.
+	OptionUseKernel = "databricks.use_kernel"
+
 	// Query options
 	OptionQueryTimeout        = "databricks.query.timeout"
 	OptionMaxRows             = "databricks.query.max_rows"
