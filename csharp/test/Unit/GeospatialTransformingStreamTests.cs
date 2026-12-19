@@ -48,7 +48,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             string wkb,
             string expected)
         {
-            Assert.Equal(expected, GeospatialWkb.ToWkt(FromHex(wkb)));
+            Assert.Equal(expected, GeospatialWkbTestHelper.ToWkt(FromHex(wkb)));
         }
 
         [Theory]
@@ -68,7 +68,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             int expectedSrid,
             string expectedWkb)
         {
-            byte[] actual = GeospatialWkb.ToWkb(ewkt, defaultSrid, out int srid);
+            byte[] actual = GeospatialWkbTestHelper.ToWkb(ewkt, defaultSrid, out int srid);
 
             Assert.Equal(expectedSrid, srid);
             Assert.Equal(FromHex(expectedWkb), actual);
@@ -77,11 +77,11 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         [Fact]
         public void Wkb_EmbedsSridAsEwkb()
         {
-            byte[] ewkb = GeospatialWkb.ToEwkb(s_pointOneTwo, 4326);
+            byte[] ewkb = GeospatialWkbTestHelper.ToEwkb(s_pointOneTwo, 4326);
             Assert.Equal(
                 FromHex("0101000020e6100000000000000000f03f0000000000000040"),
                 ewkb);
-            Assert.Equal("POINT(1 2)", GeospatialWkb.ToWkt(ewkb));
+            Assert.Equal("POINT(1 2)", GeospatialWkbTestHelper.ToWkt(ewkb));
         }
 
         [Theory]
@@ -103,7 +103,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         {
             Assert.Equal(
                 FromHex(expected),
-                GeospatialWkb.ToEwkb(FromHex(input), 4326));
+                GeospatialWkbTestHelper.ToEwkb(FromHex(input), 4326));
         }
 
         [Fact]
@@ -111,7 +111,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         {
             byte[] input = FromHex(
                 "00000003e9000000000000000000000000000000000000000000000000");
-            byte[] output = GeospatialWkb.ToEwkb(input, 3857);
+            byte[] output = GeospatialWkbTestHelper.ToEwkb(input, 3857);
 
             Assert.Equal(
                 FromHex("00a000000100000f11000000000000000000000000000000000000000000000000"),
@@ -127,7 +127,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             Assert.Equal(
                 FromHex(
                     "01070000a0e6100000010000000101000080000000000000f03f00000000000000400000000000000840"),
-                GeospatialWkb.ToEwkb(input, 4326));
+                GeospatialWkbTestHelper.ToEwkb(input, 4326));
         }
 
         [Theory]
@@ -140,7 +140,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         public void Wkb_EwkbConversionRejectsMalformedPayload(string input)
         {
             Assert.Throws<FormatException>(() =>
-                GeospatialWkb.ToEwkb(FromHex(input), 4326));
+                GeospatialWkbTestHelper.ToEwkb(FromHex(input), 4326));
         }
 
         [Theory]
@@ -154,10 +154,10 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         [InlineData("POINT EMPTY", "POINT EMPTY")]
         public void Wkt_RoundTripsAdditionalGeometryShapes(string input, string expected)
         {
-            byte[] wkb = GeospatialWkb.ToWkb(input, 0, out int srid);
+            byte[] wkb = GeospatialWkbTestHelper.ToWkb(input, 0, out int srid);
 
             Assert.Equal(0, srid);
-            Assert.Equal(expected, GeospatialWkb.ToWkt(wkb));
+            Assert.Equal(expected, GeospatialWkbTestHelper.ToWkt(wkb));
         }
 
         [Fact]
@@ -186,7 +186,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             Assert.NotNull(batch);
             BinaryArray values = Assert.IsType<BinaryArray>(batch.Column(0));
             Assert.Equal(
-                GeospatialWkb.ToEwkb(s_pointOneTwo, 4326),
+                GeospatialWkbTestHelper.ToEwkb(s_pointOneTwo, 4326),
                 values.GetBytes(0).ToArray());
             Assert.True(values.IsNull(1));
         }
@@ -289,7 +289,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         public async Task StringMode_RetainsEmptyCollectionDimensionsAndSrid(int srid)
         {
             const string wkt = "GEOMETRYCOLLECTION ZM (POINT ZM EMPTY,MULTIPOINT ZM (EMPTY,EMPTY))";
-            byte[] wkb = GeospatialWkb.ToWkb(wkt, 0, out _);
+            byte[] wkb = GeospatialWkbTestHelper.ToWkb(wkt, 0, out _);
             StructArray physical = NativeGeoArray(
                 new[] { srid }, new[] { wkb }, new[] { true });
 
@@ -645,7 +645,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 "geoarrow.wkb",
                 outerType.Fields[0].Metadata["ARROW:extension:name"]);
             Assert.Equal(
-                GeospatialWkb.ToEwkb(s_pointOneTwo, 3857),
+                GeospatialWkbTestHelper.ToEwkb(s_pointOneTwo, 3857),
                 nested.GetBytes(0).ToArray());
         }
 
@@ -1036,7 +1036,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             StructArray result = Assert.IsType<StructArray>(batch.Column(0));
             BinaryArray native = Assert.IsType<BinaryArray>(result.Fields[0]);
             Assert.Equal(
-                GeospatialWkb.ToEwkb(s_pointOneTwo, expectedSrid),
+                GeospatialWkbTestHelper.ToEwkb(s_pointOneTwo, expectedSrid),
                 native.GetBytes(0).ToArray());
             Assert.Equal(7, Assert.IsType<Int32Array>(result.Fields[1]).GetValue(0));
         }
@@ -1047,7 +1047,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         [InlineData("GEOMETRYCOLLECTION ZM (POINT ZM EMPTY,MULTIPOINT ZM (EMPTY,EMPTY))")]
         public async Task NestedStruct_BecomesEwktInsideOuterJsonWhenComplexSupportDisabled(string wkt)
         {
-            byte[] wkb = GeospatialWkb.ToWkb(wkt, 0, out _);
+            byte[] wkb = GeospatialWkbTestHelper.ToWkb(wkt, 0, out _);
             StructArray geo = NativeGeoArray(
                 new[] { 3857 },
                 new[] { wkb },
@@ -1080,7 +1080,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         [InlineData(false, "GEOMETRYCOLLECTION M (POINT M EMPTY,MULTILINESTRING M (EMPTY,EMPTY))")]
         public async Task NestedArray_UsesConfiguredGeoRepresentation(bool enabled, string wkt)
         {
-            byte[] wkb = GeospatialWkb.ToWkb(wkt, 0, out _);
+            byte[] wkb = GeospatialWkbTestHelper.ToWkb(wkt, 0, out _);
             StructArray geo = NativeGeoArray(
                 new[] { 4326 },
                 new[] { wkb },
@@ -1115,7 +1115,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                     "geoarrow.wkb",
                     outputType.ValueField.Metadata["ARROW:extension:name"]);
                 Assert.Equal(
-                    GeospatialWkb.ToEwkb(wkb, 4326),
+                    GeospatialWkbTestHelper.ToEwkb(wkb, 4326),
                     item.GetBytes(0).ToArray());
             }
             else
@@ -1199,7 +1199,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             BinaryArray values = Assert.IsType<BinaryArray>(output.Values);
             Assert.True(values.IsNull(0));
             Assert.Equal(
-                GeospatialWkb.ToEwkb(s_pointOneTwo, 4326),
+                GeospatialWkbTestHelper.ToEwkb(s_pointOneTwo, 4326),
                 values.GetBytes(1).ToArray());
             Assert.True(values.IsNull(2));
         }
@@ -1255,7 +1255,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                     "{\"edges\":\"spherical\"}",
                     outputType.ValueField.Metadata["ARROW:extension:metadata"]);
                 Assert.Equal(
-                    GeospatialWkb.ToEwkb(s_pointOneTwo, 4326),
+                    GeospatialWkbTestHelper.ToEwkb(s_pointOneTwo, 4326),
                     Assert.IsType<BinaryArray>(output.Values).GetBytes(0).ToArray());
             }
             else
@@ -1416,7 +1416,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             if (enableGeospatialSupport)
             {
                 Assert.Equal(
-                    GeospatialWkb.ToEwkb(s_pointOneTwo, 4326),
+                    GeospatialWkbTestHelper.ToEwkb(s_pointOneTwo, 4326),
                     Assert.IsType<BinaryArray>(batch.Column(0)).GetBytes(0).ToArray());
             }
             else
@@ -1448,10 +1448,10 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             Assert.NotNull(batch);
             BinaryArray values = Assert.IsType<BinaryArray>(batch.Column(0));
             Assert.Equal(
-                GeospatialWkb.ToEwkb(s_pointOneTwo, 4326),
+                GeospatialWkbTestHelper.ToEwkb(s_pointOneTwo, 4326),
                 values.GetBytes(0).ToArray());
             Assert.Equal(
-                GeospatialWkb.ToEwkb(s_line, 0),
+                GeospatialWkbTestHelper.ToEwkb(s_line, 0),
                 values.GetBytes(1).ToArray());
             Assert.True(values.IsNull(2));
         }
@@ -1482,7 +1482,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             Assert.NotNull(batch);
             BinaryArray values = Assert.IsType<BinaryArray>(batch.Column(0));
             Assert.Equal(
-                GeospatialWkb.ToEwkb(s_pointOneTwo, 4326),
+                GeospatialWkbTestHelper.ToEwkb(s_pointOneTwo, 4326),
                 values.GetBytes(0).ToArray());
             Assert.True(values.IsNull(1));
         }
@@ -1553,7 +1553,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             Assert.NotNull(batch);
             BinaryArray values = Assert.IsType<BinaryArray>(batch.Column(0));
             Assert.Equal(
-                GeospatialWkb.ToEwkb(s_pointOneTwo, 4326),
+                GeospatialWkbTestHelper.ToEwkb(s_pointOneTwo, 4326),
                 values.GetBytes(0).ToArray());
             Assert.True(values.IsNull(1));
         }
@@ -1746,6 +1746,323 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             StructType geoType = Assert.IsType<StructType>(
                 batch.Schema.GetFieldByIndex(0).DataType);
             Assert.IsType<BinaryType>(geoType.Fields[0].DataType);
+        }
+
+        [Theory]
+        [InlineData("GEOMETRY(4326)", false)]
+        [InlineData("GEOMETRY(ANY)", true)]
+        public async Task LegacyText_RespectsSlicedStringOffset(string sqlType, bool anySrid)
+        {
+            StringArray full = new StringArray.Builder()
+                .Append("SRID=4326;POINT(9 9)")
+                .Append("SRID=4326;POINT(1 2)")
+                .AppendNull()
+                .Append("SRID=4326;LINESTRING(0 0,1 1)")
+                .Build();
+            using RecordBatch fullBatch = PhysicalBatch(full);
+            using RecordBatch slicedBatch = fullBatch.Slice(1, 3);
+            Schema schema = SchemaFor(sqlType, StringType.Default);
+            using IArrowArrayStream source = new StubArrowArrayStream(schema, new[] { slicedBatch });
+            using var stream = new GeospatialTransformingStream(
+                source,
+                enableGeospatialSupport: true,
+                enableComplexDatatypeSupport: true);
+
+            using RecordBatch? batch = await stream.ReadNextRecordBatchAsync();
+            Assert.NotNull(batch);
+            BinaryArray values = Assert.IsType<BinaryArray>(batch.Column(0));
+            Assert.Equal(3, values.Length);
+            Assert.Equal(1, values.NullCount);
+            Assert.Equal(
+                anySrid ? GeospatialWkbTestHelper.ToEwkb(s_pointOneTwo, 4326) : s_pointOneTwo,
+                values.GetBytes(0).ToArray());
+            Assert.True(values.IsNull(1));
+            Assert.Equal(
+                anySrid ? GeospatialWkbTestHelper.ToEwkb(s_line, 4326) : s_line,
+                values.GetBytes(2).ToArray());
+        }
+
+        [Theory]
+        [InlineData(true, true)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        [InlineData(false, false)]
+        public async Task EmptyAndAllNullBatches_ProduceValidArrays(bool nativeInput, bool enableGeo)
+        {
+            IArrowArray emptyArray = nativeInput
+                ? NativeGeoArray(System.Array.Empty<int>(), System.Array.Empty<byte[]>(), System.Array.Empty<bool>())
+                : new StringArray.Builder().Build();
+            IArrowArray allNullArray = nativeInput
+                ? NativeGeoArray(new[] { 4326, 4326 }, new[] { s_pointOneTwo, s_line }, new[] { false, false })
+                : new StringArray.Builder().AppendNull().AppendNull().Build();
+
+            Schema schema = SchemaFor("GEOMETRY(ANY)", nativeInput ? emptyArray.Data.DataType : StringType.Default);
+            using IArrowArrayStream source = new StubArrowArrayStream(
+                schema,
+                new[] { PhysicalBatch(emptyArray), PhysicalBatch(allNullArray) });
+            using var stream = new GeospatialTransformingStream(
+                source,
+                enableGeospatialSupport: enableGeo,
+                enableComplexDatatypeSupport: true);
+
+            using RecordBatch? b0 = await stream.ReadNextRecordBatchAsync();
+            Assert.NotNull(b0);
+            Assert.Equal(0, b0.Length);
+            Assert.Equal(0, b0.Column(0).Length);
+            Assert.Equal(0, b0.Column(0).NullCount);
+
+            using RecordBatch? b1 = await stream.ReadNextRecordBatchAsync();
+            Assert.NotNull(b1);
+            Assert.Equal(2, b1.Length);
+            Assert.Equal(2, b1.Column(0).NullCount);
+            Assert.True(b1.Column(0).IsNull(0));
+            Assert.True(b1.Column(0).IsNull(1));
+        }
+
+        [Fact]
+        public async Task NonGeospatialStream_PassesSchemaAndBatchesThroughAndValidatesColumnCount()
+        {
+            var meta = new Dictionary<string, string> { ["Spark:DataType:SqlName"] = "BIGINT" };
+            Schema schema = new Schema.Builder()
+                .Field(new Field("id", Int64Type.Default, true, meta))
+                .Build();
+            Int64Array ids = new Int64Array.Builder().Append(1).Append(2).Build();
+            using RecordBatch goodBatch = new RecordBatch(schema, new IArrowArray[] { ids }, 2);
+            Schema wrongSchema = new Schema.Builder()
+                .Field(new Field("a", Int64Type.Default, true))
+                .Field(new Field("b", Int64Type.Default, true))
+                .Build();
+            using RecordBatch wrongBatch = new RecordBatch(wrongSchema, new IArrowArray[] { ids, ids }, 2);
+
+            using IArrowArrayStream source = new StubArrowArrayStream(schema, new[] { goodBatch, wrongBatch });
+            using var stream = new GeospatialTransformingStream(
+                source,
+                enableGeospatialSupport: true,
+                enableComplexDatatypeSupport: false);
+
+            Assert.Same(schema, stream.Schema);
+            RecordBatch? first = await stream.ReadNextRecordBatchAsync();
+            Assert.Same(goodBatch, first);
+
+            ValueTask<RecordBatch?> faultedTask = stream.ReadNextRecordBatchAsync();
+            DatabricksException err = await Assert.ThrowsAsync<DatabricksException>(async () => await faultedTask);
+            Assert.Equal(AdbcStatusCode.InvalidData, err.Status);
+        }
+
+        [Fact]
+        public async Task AsynchronousInnerStreamAndCancellation_AreHandledCleanly()
+        {
+            StringArray text = new StringArray.Builder().Append("SRID=4326;POINT(1 2)").Build();
+            Schema schema = SchemaFor("GEOMETRY(4326)", StringType.Default);
+            using IArrowArrayStream source = new AsyncYieldingArrowStream(schema, new[] { PhysicalBatch(text) });
+            using var stream = new GeospatialTransformingStream(
+                source,
+                enableGeospatialSupport: true,
+                enableComplexDatatypeSupport: true);
+
+            using var cts = new CancellationTokenSource();
+            cts.Cancel();
+            ValueTask<RecordBatch?> canceledTask = stream.ReadNextRecordBatchAsync(cts.Token);
+            Assert.True(canceledTask.IsCanceled);
+            Assert.False(canceledTask.IsFaulted);
+            OperationCanceledException canceledException = await Assert.ThrowsAsync<OperationCanceledException>(
+                async () => await canceledTask);
+            Assert.Equal(typeof(OperationCanceledException), canceledException.GetType());
+            Assert.Equal(cts.Token, canceledException.CancellationToken);
+
+            using RecordBatch? batch = await stream.ReadNextRecordBatchAsync();
+            Assert.NotNull(batch);
+            Assert.Equal(s_pointOneTwo, Assert.IsType<BinaryArray>(batch.Column(0)).GetBytes(0).ToArray());
+            Assert.Null(await stream.ReadNextRecordBatchAsync());
+        }
+
+        [Fact]
+        public async Task SynchronousInnerThrow_SurfacesThroughReturnedValueTask()
+        {
+            Schema schema = SchemaFor("GEOMETRY(4326)", StringType.Default);
+            InvalidOperationException expected = new InvalidOperationException("inner sync failure");
+            using IArrowArrayStream source = new SyncThrowingArrowStream(schema, expected);
+            using var stream = new GeospatialTransformingStream(
+                source,
+                enableGeospatialSupport: true,
+                enableComplexDatatypeSupport: true);
+
+            ValueTask<RecordBatch?> task = stream.ReadNextRecordBatchAsync();
+            Assert.True(task.IsFaulted);
+            InvalidOperationException actual = await Assert.ThrowsAsync<InvalidOperationException>(
+                async () => await task);
+            Assert.Same(expected, actual);
+        }
+
+        [Fact]
+        public async Task SynchronousInnerCancellation_ReturnsCanceledValueTask()
+        {
+            Schema schema = SchemaFor("GEOMETRY(4326)", StringType.Default);
+            using var cts = new CancellationTokenSource();
+            OperationCanceledException expected = new OperationCanceledException(cts.Token);
+            using IArrowArrayStream source = new SyncThrowingArrowStream(schema, expected);
+            using var stream = new GeospatialTransformingStream(
+                source,
+                enableGeospatialSupport: true,
+                enableComplexDatatypeSupport: true);
+
+            ValueTask<RecordBatch?> task = stream.ReadNextRecordBatchAsync();
+            Assert.True(task.IsCanceled);
+            Assert.False(task.IsFaulted);
+            OperationCanceledException actual = await Assert.ThrowsAsync<OperationCanceledException>(
+                async () => await task);
+            Assert.Same(expected, actual);
+        }
+
+        [Theory]
+        [InlineData("GEOMETRY(4326)", "SRID=3857;INVALID")]
+        [InlineData("GEOMETRY(ANY)", "SRID=-2;INVALID")]
+        public async Task InvalidWktWithInvalidSrid_ReportsInvalidWktFirst(string sqlType, string ewkt)
+        {
+            StringArray text = new StringArray.Builder().Append(ewkt).Build();
+            using GeospatialTransformingStream stream = CreateStream(
+                sqlType,
+                StringType.Default,
+                text,
+                enableGeospatialSupport: true,
+                enableComplexDatatypeSupport: true);
+
+            ValueTask<RecordBatch?> faultedTask = stream.ReadNextRecordBatchAsync();
+            DatabricksException error = await Assert.ThrowsAsync<DatabricksException>(async () => await faultedTask);
+            Assert.Equal(AdbcStatusCode.InvalidData, error.Status);
+            Assert.Contains("invalid WKT / EWKT", error.Message, StringComparison.OrdinalIgnoreCase);
+        }
+
+        [Theory]
+        [InlineData("GEOMETRY(4326)", false, true)]
+        [InlineData("GEOMETRY(4326)", false, false)]
+        [InlineData("GEOMETRY(ANY)", true, true)]
+        [InlineData("GEOMETRY(ANY)", true, false)]
+        [InlineData("GEOMETRY(4326)", true, true)]
+        [InlineData("GEOMETRY(4326)", true, false)]
+        public async Task NativeStructWithNullChildUnderValidRow_IsRejected(
+            string sqlType,
+            bool enableGeospatialSupport,
+            bool nullSridChild)
+        {
+            Int32Array.Builder sridBuilder = new Int32Array.Builder();
+            BinaryArray.Builder wkbBuilder = new BinaryArray.Builder();
+            if (nullSridChild)
+            {
+                sridBuilder.AppendNull();
+                wkbBuilder.Append(s_pointOneTwo.AsSpan());
+            }
+            else
+            {
+                sridBuilder.Append(4326);
+                wkbBuilder.AppendNull();
+            }
+
+            StructType structType = new StructType(new[]
+            {
+                new Field("srid", Int32Type.Default, nullable: true),
+                new Field("wkb", BinaryType.Default, nullable: true),
+            });
+            StructArray physical = new StructArray(
+                structType,
+                length: 1,
+                new IArrowArray[] { sridBuilder.Build(), wkbBuilder.Build() },
+                ArrowBuffer.Empty);
+
+            using GeospatialTransformingStream stream = CreateStream(
+                sqlType,
+                StringType.Default,
+                physical,
+                enableGeospatialSupport: enableGeospatialSupport,
+                enableComplexDatatypeSupport: true);
+
+            DatabricksException error = await Assert.ThrowsAsync<DatabricksException>(async () =>
+                await stream.ReadNextRecordBatchAsync());
+            Assert.Equal(AdbcStatusCode.InvalidData, error.Status);
+            Assert.Contains("null child under a non-null struct", error.Message);
+        }
+
+        [Fact]
+        public async Task FixedSridMaskedNativeStructWithNullChild_IsRejected()
+        {
+            Int32Array srids = new Int32Array.Builder().Append(4326).AppendNull().Build();
+            BinaryArray wkbs = new BinaryArray.Builder()
+                .Append(s_pointOneTwo.AsSpan())
+                .Append(s_pointOneTwo.AsSpan())
+                .Build();
+            StructType geoType = new StructType(new[]
+            {
+                new Field("srid", Int32Type.Default, nullable: true),
+                new Field("wkb", BinaryType.Default, nullable: true),
+            });
+            StructArray geo = new StructArray(
+                geoType,
+                length: 2,
+                new IArrowArray[] { srids, wkbs },
+                ArrowBuffer.Empty);
+            ArrowBuffer.BitmapBuilder outerValidity = new ArrowBuffer.BitmapBuilder();
+            outerValidity.Append(false);
+            outerValidity.Append(true);
+            StructArray outer = new StructArray(
+                new StructType(new[] { new Field("geom", geoType, nullable: true) }),
+                length: 2,
+                new IArrowArray[] { geo },
+                outerValidity.Build(),
+                nullCount: 1);
+
+            const string sqlType = "STRUCT<geom:GEOMETRY(4326)>";
+            using GeospatialTransformingStream stream = CreateStream(
+                sqlType,
+                ArrowTypeParser.MapToArrowType(sqlType, true),
+                outer,
+                enableGeospatialSupport: true,
+                enableComplexDatatypeSupport: true);
+
+            DatabricksException error = await Assert.ThrowsAsync<DatabricksException>(async () =>
+                await stream.ReadNextRecordBatchAsync());
+            Assert.Equal(AdbcStatusCode.InvalidData, error.Status);
+            Assert.Contains("null child under a non-null struct", error.Message);
+        }
+
+        private sealed class AsyncYieldingArrowStream : IArrowArrayStream
+        {
+            private readonly RecordBatch[] _batches;
+            private int _index;
+
+            public AsyncYieldingArrowStream(Schema schema, RecordBatch[] batches)
+            {
+                Schema = schema;
+                _batches = batches;
+            }
+
+            public Schema Schema { get; }
+
+            public async ValueTask<RecordBatch?> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default)
+            {
+                await Task.Yield();
+                cancellationToken.ThrowIfCancellationRequested();
+                return _index < _batches.Length ? _batches[_index++] : null;
+            }
+
+            public void Dispose() { }
+        }
+
+        private sealed class SyncThrowingArrowStream : IArrowArrayStream
+        {
+            private readonly Exception _exception;
+
+            public SyncThrowingArrowStream(Schema schema, Exception exception)
+            {
+                Schema = schema;
+                _exception = exception;
+            }
+
+            public Schema Schema { get; }
+
+            public ValueTask<RecordBatch?> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default) =>
+                throw _exception;
+
+            public void Dispose() { }
         }
 
         [Fact]
