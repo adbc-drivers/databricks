@@ -85,7 +85,8 @@ namespace AdbcDrivers.Databricks.Telemetry
             int connectTimeoutMilliseconds,
             Activity? activity,
             bool enableGeospatialSupport,
-            int? asyncPollIntervalMillis = null)
+            int? asyncPollIntervalMillis = null,
+            SharedHttpMessageHandler? sharedHttpHandler = null)
         {
             try
             {
@@ -111,7 +112,7 @@ namespace AdbcDrivers.Databricks.Telemetry
                 }
 
                 HttpClient telemetryHttpClient = HttpClientFactory.CreateTelemetryHttpClient(
-                    properties, host, assemblyVersion, oauthTokenProvider);
+                    properties, host, assemblyVersion, oauthTokenProvider, sharedHttpHandler);
 
                 ITelemetryClient telemetryClient = TelemetryClientManager.GetInstance().GetOrCreateClient(
                     host,

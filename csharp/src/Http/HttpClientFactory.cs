@@ -144,33 +144,40 @@ namespace AdbcDrivers.Databricks.Http
         /// <param name="host">The Databricks host (without protocol).</param>
         /// <param name="assemblyVersion">The driver version for the User-Agent.</param>
         /// <param name="existingTokenProvider">Optional existing OAuthClientCredentialsProvider to reuse for token caching.</param>
+        /// <param name="sharedHandler">Optional transport pool shared with the connection.</param>
         /// <returns>Configured HttpClient for telemetry.</returns>
         public static HttpClient CreateTelemetryHttpClient(
             IReadOnlyDictionary<string, string> properties,
             string host,
             string assemblyVersion,
-            Auth.OAuthClientCredentialsProvider? existingTokenProvider = null)
+            Auth.OAuthClientCredentialsProvider? existingTokenProvider = null,
+            SharedHttpMessageHandler? sharedHandler = null)
         {
             const int DefaultTelemetryTimeoutSeconds = 10;
-
-            // Use the same auth handler chain as feature flags (PAT, OAuth, WIF, proxy)
-            // Reuse existing token provider to avoid duplicate OAuth token fetches
-            var handler = HttpHandlerFactory.CreateFeatureFlagHandler(properties, host, DefaultTelemetryTimeoutSeconds, existingTokenProvider);
-
-            var httpClient = new HttpClient(handler)
+            HttpMessageHandler? handler = sharedHandler?.TryAcquire();
+            HttpClient? httpClient = null;
+            try
             {
-                BaseAddress = new Uri($"https://{host}"),
-                Timeout = TimeSpan.FromSeconds(DefaultTelemetryTimeoutSeconds)
-            };
+                handler = HttpHandlerFactory.CreateFeatureFlagHandler(
+                    properties, host, DefaultTelemetryTimeoutSeconds, existingTokenProvider, handler);
+                httpClient = new HttpClient(handler);
+                httpClient.BaseAddress = new Uri($"https://{host}");
+                httpClient.Timeout = TimeSpan.FromSeconds(DefaultTelemetryTimeoutSeconds);
+                httpClient.DefaultRequestHeaders.UserAgent.ParseAdd(
+                    UserAgentHelper.GetUserAgent(assemblyVersion, properties));
 
-            httpClient.DefaultRequestHeaders.UserAgent.ParseAdd(
-                UserAgentHelper.GetUserAgent(assemblyVersion, properties));
+                string? orgId = PropertyHelper.ParseOrgIdFromProperties(properties);
+                if (!string.IsNullOrEmpty(orgId))
+                    httpClient.DefaultRequestHeaders.TryAddWithoutValidation(DatabricksConstants.OrgIdHeader, orgId);
 
-            string? orgId = PropertyHelper.ParseOrgIdFromProperties(properties);
-            if (!string.IsNullOrEmpty(orgId))
-                httpClient.DefaultRequestHeaders.TryAddWithoutValidation(DatabricksConstants.OrgIdHeader, orgId);
-
-            return httpClient;
+                return httpClient;
+            }
+            catch
+            {
+                if (httpClient != null) httpClient.Dispose();
+                else handler?.Dispose();
+                throw;
+            }
         }
 
     }
