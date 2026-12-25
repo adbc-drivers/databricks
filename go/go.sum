@@ -32,8 +32,8 @@ github.com/coreos/go-oidc/v3 v3.22.0 h1:y8M77qLxyngarwgF2GyM8BNksxlcvofh5o/47cZN
 github.com/coreos/go-oidc/v3 v3.22.0/go.mod h1:hXahH/nlbP1Mi2E5FvVsIQVa6ZM2UlLSDizduhbtoDw=
 github.com/danieljoos/wincred v1.2.3 h1:v7dZC2x32Ut3nEfRH+vhoZGvN72+dQ/snVXo/vMFLdQ=
 github.com/danieljoos/wincred v1.2.3/go.mod h1:6qqX0WNrS4RzPZ1tnroDzq9kY3fu1KwE7MRLQK4X0bs=
-github.com/databricks/databricks-sdk-go v0.208.0 h1:jTh5gL59NeacxC35uajyCx97lsuM7yoCMHjsFrmsyAE=
-github.com/databricks/databricks-sdk-go v0.208.0/go.mod h1:udBw6nxkaqa0fgPQ7ZW1kGFkltQncYx+qFJeVFmxtz8=
+github.com/databricks/databricks-sdk-go v0.215.0 h1:0EExRWAyxhucwi39Pr4jHnhNcVSp9PeUO3oQ4awTMFU=
+github.com/databricks/databricks-sdk-go v0.215.0/go.mod h1:hoYAaIva/Z1Nj5APOsf9UcQaWVRupM9J2hB0EDfRfFo=
 github.com/databricks/databricks-sql-go v1.19.0 h1:lqUJuqQDQooTVTlgd6MsTqkvbQ8j2nXggvEswDbT+48=
 github.com/databricks/databricks-sql-go v1.19.0/go.mod h1:5ZFuo/F3TtZLtV8B3gnW3xyBE92AZt4DqQpLLoT8usQ=
 github.com/databricks/databricks-sql-kernel-bindings/lib/darwin_amd64 v1.5.0 h1:71SNwO91mPSTvppTrbq69H9mRste2XLa/mMAQJvu22Y=
