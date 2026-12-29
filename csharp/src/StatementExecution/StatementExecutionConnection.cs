@@ -325,6 +325,14 @@ namespace AdbcDrivers.Databricks.StatementExecution
             string userAgent = GetUserAgent(properties);
             httpClient.DefaultRequestHeaders.UserAgent.ParseAdd(userAgent);
 
+            // Never send "Expect: 100-continue". On .NET Framework, leaving this unset falls back to
+            // ServicePointManager.Expect100Continue (true by default), so every POST with a body waits up
+            // to 350 ms for a 100 Continue the SQL gateway doesn't send before sending the body. The
+            // Thrift client already sets this; because .NET Framework applies it to the host's shared
+            // ServicePoint, a prior Thrift attempt (e.g. the Lakehouse-RT fallback) used to hide the delay.
+            // .NET Core/5+ doesn't send the header unless asked, so this is a no-op there.
+            httpClient.DefaultRequestHeaders.ExpectContinue = false;
+
             // A request with no Accept-Encoding lets the server pick any coding (RFC 9110 §12.5.3),
             // and the handler above won't decompress, so ask for an uncompressed body explicitly.
             if (!seaResponseCompression)
