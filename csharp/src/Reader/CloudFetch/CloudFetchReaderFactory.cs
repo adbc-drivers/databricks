@@ -116,7 +116,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
 
             // For Thrift, use chunk-level row count limiting (pass 0 for totalExpectedRows)
             // because we don't know the total upfront - the fetcher accumulates as it goes
-            return new CloudFetchReader(statement, schema, response, downloadManager, totalExpectedRows: 0, failOnRowCountMismatch: config.FailOnRowCountMismatch);
+            return new CloudFetchReader(statement, schema, response, downloadManager, totalExpectedRows: 0, failOnRowCountMismatch: config.FailOnRowCountMismatch, connectionClosingToken: connection.ClosingToken);
         }
 
         /// <summary>

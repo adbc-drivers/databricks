@@ -122,6 +122,10 @@ namespace AdbcDrivers.Databricks
         // Shared HttpClient for CloudFetch downloads (created once, reused across queries)
         private HttpClient? _cloudFetchHttpClient;
 
+        // Signals CloudFetch readers that this connection is closing.
+        private readonly CancellationTokenSource _closingCts = new CancellationTokenSource();
+        internal CancellationToken ClosingToken => _closingCts.Token;
+
         // Telemetry
         private IConnectionTelemetry _telemetry = NoOpConnectionTelemetry.Instance;
         // Stopwatch covering the connection lifetime; started at construction and used to
@@ -1185,6 +1189,8 @@ namespace AdbcDrivers.Databricks
         {
             if (disposing)
             {
+                _closingCts.Cancel();
+
                 // Dispose the shared CloudFetch HttpClient before closing the session so any
                 // in-flight CloudFetch HTTP work is torn down first (PR #385: concurrent Dispose deadlock fix).
                 _cloudFetchHttpClient?.Dispose();
