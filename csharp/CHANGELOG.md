@@ -20,6 +20,10 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 
 ## [Unreleased]
 
+### Performance
+
+- Reduce CPU use and allocations when returning complex values as JSON strings.
+
 ## [1.2.0] - 2026-12-15
 
 ### Added
@@ -36,10 +40,6 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 - Request `FAST` execution-mode sessions and send the observed `session_version` on execute
   requests; warehouses that don't support it ignore both (#751)
 - Route Lakehouse-RT sessions through warehouse-scoped URLs (#750)
-
-### Performance
-
-- Reduce CPU use and allocations when returning complex values as JSON strings.
 
 ### Fixed
 
