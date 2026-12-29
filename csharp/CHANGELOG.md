@@ -23,6 +23,7 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 ### Performance
 
 - Reduce CPU use and allocations when returning complex values as JSON strings.
+- Reduce repeated string decoding when sorting native SEA table metadata (#826).
 
 ## [1.2.0] - 2026-12-15
 
@@ -64,10 +65,6 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 - SEA metadata calls that use catalog, schema, or table patterns, such as a broad `GetColumns`,
   are slower than in 1.1.11 because they now use native metadata results (#692). They perform
   like the Thrift path. Calls for a fully specified table are unaffected.
-
-### Performance
-
-- Reduce repeated string decoding when sorting native SEA table metadata.
 
 ## [1.1.11] - 2026-10-06
 
