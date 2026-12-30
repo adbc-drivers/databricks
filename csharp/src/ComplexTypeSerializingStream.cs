@@ -16,6 +16,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -24,7 +25,9 @@ using System.Threading;
 using System.Threading.Tasks;
 using Apache.Arrow;
 using Apache.Arrow.Adbc.Extensions;
+using Apache.Arrow.Arrays;
 using Apache.Arrow.Ipc;
+using Apache.Arrow.Scalars;
 using Apache.Arrow.Types;
 using AdbcDrivers.Databricks.StatementExecution;
 
@@ -184,10 +187,31 @@ namespace AdbcDrivers.Databricks
                 DoubleArray values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
                 StringArray values => (writer, index) => writer.WriteStringValue(values.GetString(index)),
                 BinaryArray values => (writer, index) => writer.WriteBase64StringValue(values.GetBytes(index)),
+                Decimal32Array values => (writer, index) => writer.WriteNumberValue(values.GetDecimal(index)!.Value),
+                Decimal64Array values => (writer, index) => writer.WriteNumberValue(values.GetDecimal(index)!.Value),
                 Decimal128Array values => (writer, index) => writer.WriteRawValue(values.GetString(index)!),
                 Decimal256Array values => (writer, index) => writer.WriteRawValue(values.GetString(index)!),
                 Date32Array values => (writer, index) => writer.WriteStringValue(values.GetDateTime(index)?.ToString("yyyy-MM-dd")),
-                _ => (writer, index) => JsonSerializer.Serialize(writer, ToObject(array, index), JsonOptions),
+                Date64Array values => (writer, index) => writer.WriteStringValue(values.GetDateTime(index)!.Value),
+                TimestampArray values => (writer, index) => writer.WriteStringValue(values.GetTimestamp(index)!.Value),
+#if NET8_0_OR_GREATER
+                Time32Array values => (writer, index) => WriteTimeOnlyValue(writer, values.GetTime(index)!.Value),
+                Time64Array values => (writer, index) => WriteTimeOnlyValue(writer, values.GetTime(index)!.Value),
+#endif
+                LargeStringArray values => (writer, index) => writer.WriteStringValue(values.GetString(index)),
+                // Preserve ValueAt's legacy null for storage types it does not expose as CLR values.
+                LargeBinaryArray => (writer, index) => writer.WriteNullValue(),
+                FixedSizeBinaryArray => (writer, index) => writer.WriteNullValue(),
+#if NET8_0_OR_GREATER
+                HalfFloatArray values => (writer, index) => WriteHalfValue(writer, values.GetValue(index)!.Value),
+#endif
+                YearMonthIntervalArray values => (writer, index) => writer.WriteStringValue(IntervalSerializingStream.FormatYearMonth(values.GetValue(index)!.Value.Months)),
+                DurationArray values => (writer, index) => writer.WriteStringValue(IntervalSerializingStream.FormatDuration(values.GetValue(index)!.Value, ((DurationType)values.Data.DataType).Unit)),
+                DayTimeIntervalArray => (writer, index) => WriteEmptyObject(writer),
+                MonthDayNanosecondIntervalArray => (writer, index) => WriteEmptyObject(writer),
+                NullArray => (writer, index) => writer.WriteNullValue(),
+                DictionaryArray => (writer, index) => writer.WriteNullValue(),
+                _ => (writer, index) => WriteObject(writer, ToObject(array, index)),
             };
             return (writer, index) =>
             {
@@ -197,6 +221,122 @@ namespace AdbcDrivers.Databricks
                 else
                     writeValue(writer, index);
             };
+        }
+
+#if NET8_0_OR_GREATER
+        private static void WriteTimeOnlyValue(Utf8JsonWriter writer, TimeOnly value) =>
+            writer.WriteStringValue(value.ToString("O", CultureInfo.InvariantCulture));
+
+        private static void WriteHalfValue(Utf8JsonWriter writer, Half value)
+        {
+            if (!Half.IsFinite(value))
+            {
+                writer.WriteNumberValue((double)value);
+                return;
+            }
+            writer.WriteRawValue(value.ToString("R", CultureInfo.InvariantCulture));
+        }
+#endif
+
+        private static void WriteEmptyObject(Utf8JsonWriter writer)
+        {
+            writer.WriteStartObject();
+            writer.WriteEndObject();
+        }
+
+        // This is the non-reflective equivalent of the built-in JSON converters for CLR values
+        // returned by Arrow's ValueAt(..., StructResultType.Object). Keep the set explicit so a
+        // newly introduced Arrow value type cannot silently re-enable reflection-based JSON.
+        private static void WriteObject(Utf8JsonWriter writer, object? value)
+        {
+            switch (value)
+            {
+                case null:
+                    writer.WriteNullValue();
+                    break;
+                case bool boolean:
+                    writer.WriteBooleanValue(boolean);
+                    break;
+                case sbyte number:
+                    writer.WriteNumberValue(number);
+                    break;
+                case byte number:
+                    writer.WriteNumberValue(number);
+                    break;
+                case short number:
+                    writer.WriteNumberValue(number);
+                    break;
+                case ushort number:
+                    writer.WriteNumberValue(number);
+                    break;
+                case int number:
+                    writer.WriteNumberValue(number);
+                    break;
+                case uint number:
+                    writer.WriteNumberValue(number);
+                    break;
+                case long number:
+                    writer.WriteNumberValue(number);
+                    break;
+                case ulong number:
+                    writer.WriteNumberValue(number);
+                    break;
+                case float number:
+                    writer.WriteNumberValue(number);
+                    break;
+                case double number:
+                    writer.WriteNumberValue(number);
+                    break;
+                case decimal number:
+                    writer.WriteNumberValue(number);
+                    break;
+#if NET8_0_OR_GREATER
+                case Half number:
+                    WriteHalfValue(writer, number);
+                    break;
+#endif
+                case string text:
+                    writer.WriteStringValue(text);
+                    break;
+                case DateTime dateTime:
+                    writer.WriteStringValue(dateTime);
+                    break;
+                case DateTimeOffset dateTimeOffset:
+                    writer.WriteStringValue(dateTimeOffset);
+                    break;
+#if NET8_0_OR_GREATER
+                case DateOnly dateOnly:
+                    writer.WriteStringValue(dateOnly.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+                    break;
+                case TimeOnly timeOnly:
+                    WriteTimeOnlyValue(writer, timeOnly);
+                    break;
+#endif
+                case TimeSpan timeSpan:
+                    writer.WriteStringValue(timeSpan.ToString("c", CultureInfo.InvariantCulture));
+                    break;
+                case Guid guid:
+                    writer.WriteStringValue(guid);
+                    break;
+                case byte[] bytes:
+                    writer.WriteBase64StringValue(bytes);
+                    break;
+                case ReadOnlyMemory<byte> bytes:
+                    writer.WriteBase64StringValue(bytes.Span);
+                    break;
+                case DayTimeInterval:
+                case MonthDayNanosecondInterval:
+                    WriteEmptyObject(writer);
+                    break;
+                case JsonNode jsonNode:
+                    jsonNode.WriteTo(writer);
+                    break;
+                case JsonElement jsonElement:
+                    jsonElement.WriteTo(writer);
+                    break;
+                default:
+                    throw new NotSupportedException($"Arrow value type '{value.GetType().FullName}' cannot be serialized without reflection.");
+            }
         }
 
         private static Action<Utf8JsonWriter, int> CreateListWriter(ListArray array)
