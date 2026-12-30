@@ -18,7 +18,6 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
-using System.Text.RegularExpressions;
 using AdbcDrivers.HiveServer2;
 using AdbcDrivers.HiveServer2.Hive2;
 using Apache.Arrow;
@@ -27,17 +26,26 @@ namespace AdbcDrivers.Databricks.StatementExecution
 {
     internal readonly struct CatalogFilter
     {
-        private CatalogFilter(string? value, bool isPattern)
+        private readonly CatalogPatternMatcher? _matcher;
+
+        private CatalogFilter(string? value, bool isPattern, CatalogPatternMatcher? matcher)
         {
             Value = value;
             IsPattern = isPattern;
+            _matcher = matcher;
         }
 
         internal string? Value { get; }
         internal bool IsPattern { get; }
 
-        internal static CatalogFilter Exact(string? catalog) => new(catalog, false);
-        internal static CatalogFilter Pattern(string? pattern) => new(pattern, true);
+        internal static CatalogFilter Exact(string? catalog) => new(catalog, false, null);
+        internal static CatalogFilter Pattern(string? pattern)
+            => new(pattern, true, pattern == null ? null : CatalogPatternMatcher.Compile(pattern));
+
+        internal bool Matches(string? actual)
+            => Value == null || (actual != null && (_matcher != null
+                ? _matcher.IsMatch(actual)
+                : string.Equals(Value, actual, StringComparison.OrdinalIgnoreCase)));
     }
 
     internal sealed class MetadataBatches
@@ -520,9 +528,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
         }
 
         internal static bool MatchesCatalog(CatalogFilter filter, string? actual)
-            => filter.Value == null || (actual != null && (filter.IsPattern
-                ? MatchesCatalogPattern(filter.Value, actual)
-                : string.Equals(filter.Value, actual, StringComparison.OrdinalIgnoreCase)));
+            => filter.Matches(actual);
 
         private static bool MatchesParent(string? catalog, string? schema, string? table,
             string? actualCatalog, string? actualSchema, string? actualTable)
@@ -571,29 +577,6 @@ namespace AdbcDrivers.Databricks.StatementExecution
             }
             if (escaped) literal.Append('\\');
             return literal.ToString();
-        }
-
-        private static bool MatchesCatalogPattern(string? pattern, string catalog)
-        {
-            if (pattern == null) return true;
-            var regex = new StringBuilder("^");
-            bool escaped = false;
-            foreach (char character in pattern)
-            {
-                if (!escaped && character == '\\')
-                {
-                    escaped = true;
-                    continue;
-                }
-                regex.Append(!escaped && character == '%' ? ".*"
-                    : !escaped && character == '_' ? "."
-                    : Regex.Escape(character.ToString()));
-                escaped = false;
-            }
-            if (escaped) regex.Append(Regex.Escape("\\"));
-            regex.Append('$');
-            return Regex.IsMatch(catalog, regex.ToString(), RegexOptions.CultureInvariant | RegexOptions.IgnoreCase,
-                TimeSpan.FromSeconds(1));
         }
     }
 }
