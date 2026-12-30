@@ -290,6 +290,18 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         }
 
         [Fact]
+        public async Task EmptyMapAndNullComplexRowKeepTheirOutput()
+        {
+            MapArray.Builder mapBuilder = new MapArray.Builder(new MapType(StringType.Default, Int32Type.Default));
+            mapBuilder.Append();
+            Assert.Equal("{}", await Serialize("MAP<STRING,INT>", mapBuilder.Build()));
+
+            ListArray.Builder listBuilder = new ListArray.Builder(Int32Type.Default);
+            listBuilder.AppendNull();
+            Assert.Null(await Serialize("ARRAY<INT>", listBuilder.Build()));
+        }
+
+        [Fact]
         public async Task Maps_NumericAndNullKeysAndLargeUnsortedMapsMatchReference()
         {
             MapArray.Builder builder = new MapArray.Builder(new MapType(Int32Type.Default, StringType.Default));
