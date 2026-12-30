@@ -135,6 +135,21 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
         }
 
         [Fact]
+        public void Constructor_DisablesExpect100Continue()
+        {
+            // An unset ExpectContinue makes .NET Framework send "Expect: 100-continue" on every POST
+            // and wait up to 350 ms for a 100 Continue the server doesn't send.
+            using var connection = new StatementExecutionConnection(
+                BaseProperties("/sql/1.0/warehouses/abc123"));
+
+            var field = typeof(StatementExecutionConnection)
+                .GetField("_httpClient", BindingFlags.NonPublic | BindingFlags.Instance);
+            var httpClient = (HttpClient?)field!.GetValue(connection);
+
+            Assert.False(httpClient!.DefaultRequestHeaders.ExpectContinue);
+        }
+
+        [Fact]
         public void Constructor_UriWithOrgIdInQueryString_ExtractsOrgId()
         {
             var properties = new Dictionary<string, string>

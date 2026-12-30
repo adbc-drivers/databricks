@@ -52,15 +52,18 @@ namespace AdbcDrivers.Databricks.Telemetry
         /// <param name="statementId">Optional server-assigned statement id, when applicable.</param>
         /// <param name="elapsedMs">Elapsed wall-clock time of the operation in milliseconds.</param>
         /// <param name="error">Exception thrown by the operation, or null on success.</param>
+        /// <param name="isInternalCall">True for a statement the driver issued itself, such as
+        /// USE CATALOG or SET, matching the flag on that statement's execution event.</param>
         void EmitOperationTelemetry(
             Proto.Operation.Types.Type operationType,
             Proto.Statement.Types.Type statementType,
             string? statementId,
             long elapsedMs,
-            Exception? error);
+            Exception? error,
+            bool isInternalCall = false);
 
         /// <summary>
-        /// Flushes pending events and releases the telemetry client.
+        /// Releases this connection's telemetry client; the host's last connection drains pending events.
         /// Safe to call multiple times.
         /// </summary>
         Task DisposeAsync();

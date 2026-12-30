@@ -47,6 +47,7 @@ namespace AdbcDrivers.Databricks.Telemetry
     internal sealed class TelemetryClient : ITelemetryClient
     {
         private readonly ITelemetryExporter _effectiveExporter;
+        private readonly System.Net.Http.HttpClient _httpClient;
         private readonly ConcurrentQueue<TelemetryFrontendLog> _pendingLogs;
         private readonly int _batchSize;
         private readonly bool _enabled;
@@ -64,7 +65,7 @@ namespace AdbcDrivers.Databricks.Telemetry
         /// Creates a new TelemetryClient with the specified configuration and HTTP client.
         /// </summary>
         /// <param name="host">The Databricks host (for circuit breaker isolation).</param>
-        /// <param name="httpClient">The HTTP client to use for exporting telemetry.</param>
+        /// <param name="httpClient">The HTTP client owned by this client and disposed after the final export.</param>
         /// <param name="isAuthenticated">Whether the connection is authenticated (determines telemetry endpoint).</param>
         /// <param name="configuration">The telemetry configuration.</param>
         /// <param name="exporterOverride">Optional exporter override for testing.</param>
@@ -92,6 +93,7 @@ namespace AdbcDrivers.Databricks.Telemetry
                 throw new ArgumentNullException(nameof(configuration));
             }
 
+            _httpClient = httpClient;
             _cts = new CancellationTokenSource();
             _pendingLogs = new ConcurrentQueue<TelemetryFrontendLog>();
             _batchSize = configuration.BatchSize;
@@ -200,8 +202,8 @@ namespace AdbcDrivers.Databricks.Telemetry
         /// <returns>A task that completes when all pending events have been flushed.</returns>
         /// <remarks>
         /// <para>
-        /// This method blocks until all queued metrics in the aggregator are exported.
-        /// It is called when a connection closes to ensure no events are lost.
+        /// Exports queued events unless another flush is already in progress.
+        /// Final close waits for an in-progress export before draining remaining events.
         /// </para>
         /// <para>
         /// This method never throws exceptions related to telemetry failures. Export errors
@@ -209,7 +211,12 @@ namespace AdbcDrivers.Databricks.Telemetry
         /// driver functionality.
         /// </para>
         /// </remarks>
-        public async Task FlushAsync(CancellationToken ct = default)
+        public Task FlushAsync(CancellationToken ct = default)
+        {
+            return FlushAsync(ct, waitForInFlightFlush: false);
+        }
+
+        private async Task FlushAsync(CancellationToken ct, bool waitForInFlightFlush)
         {
             // Allow flush during Active and Closing states, but not after Closed
             if (_state == StateClosed)
@@ -218,7 +225,7 @@ namespace AdbcDrivers.Databricks.Telemetry
             }
 
             // Ensure only one flush runs at a time
-            if (!await _flushSemaphore.WaitAsync(0, ct).ConfigureAwait(false))
+            if (!await _flushSemaphore.WaitAsync(waitForInFlightFlush ? Timeout.Infinite : 0, ct).ConfigureAwait(false))
             {
                 return;
             }
@@ -238,7 +245,7 @@ namespace AdbcDrivers.Databricks.Telemetry
 
                 if (logsToFlush.Count > 0)
                 {
-                    await _effectiveExporter.ExportAsync(logsToFlush, linkedCts.Token).ConfigureAwait(false);
+                    await Task.Run(() => _effectiveExporter.ExportAsync(logsToFlush, linkedCts.Token)).ConfigureAwait(false);
                 }
 
                 Activity.Current?.AddEvent(new ActivityEvent("telemetry.client.flush_completed"));
@@ -310,7 +317,7 @@ namespace AdbcDrivers.Databricks.Telemetry
                 // Flush remaining queued events before shutdown
                 try
                 {
-                    await FlushAsync(CancellationToken.None).ConfigureAwait(false);
+                    await FlushAsync(CancellationToken.None, waitForInFlightFlush: true).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
@@ -371,6 +378,15 @@ namespace AdbcDrivers.Databricks.Telemetry
                 catch
                 {
                     // Swallow semaphore dispose exceptions
+                }
+
+                try
+                {
+                    _httpClient.Dispose();
+                }
+                catch
+                {
+                    // Telemetry cleanup must not interrupt connection disposal.
                 }
             }
         }

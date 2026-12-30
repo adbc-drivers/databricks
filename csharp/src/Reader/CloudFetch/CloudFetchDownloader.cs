@@ -319,7 +319,6 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                 {
                     // Keep track of active download tasks
                     var downloadTasks = new ConcurrentDictionary<Task, IDownloadResult>();
-                    var downloadTaskCompletionSource = new TaskCompletionSource<bool>();
 
                     // Process items from the download queue until it's completed
                     activity?.AddEvent("cloudfetch.download_loop_start", [
@@ -466,9 +465,6 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
 
                                     // Set the error state to stop the download process
                                     SetError(ex, activity);
-
-                                    // Signal that we should stop processing downloads
-                                    downloadTaskCompletionSource.TrySetException(ex);
                                 }
                                 else if (!t.IsFaulted && !t.IsCanceled)
                                 {
@@ -767,6 +763,12 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                         totalRetryWaitMs += waitMs;
                         await Task.Delay(waitMs, cancellationToken).ConfigureAwait(false);
                         currentBackoffMs = (int)Math.Min((long)currentBackoffMs * 2L, 32_000L);
+                    }
+                    catch (ObjectDisposedException ex)
+                    {
+                        // The connection was closed and disposed the HttpClient; retrying can't succeed.
+                        lastException = ex;
+                        break;
                     }
                     catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
                     {

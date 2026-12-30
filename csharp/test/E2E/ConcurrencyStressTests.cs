@@ -283,6 +283,45 @@ namespace AdbcDrivers.Databricks.Tests
         /// Tests: clean shutdown of CloudFetch pipeline, no task leaks, no hangs.
         /// </summary>
         [SkippableFact]
+        public async Task CloseConnection_WithCloudFetchDownloadsInFlight_ShouldNotHang()
+        {
+            AdbcConnection connection = NewConnection();
+            var firstBatch = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Exception? readError = null;
+            var readTask = Task.Run(async () =>
+            {
+                try
+                {
+                    using var statement = connection.CreateStatement();
+                    // Random UUIDs don't compress, so the result spans many CloudFetch files
+                    // and downloads are still running when the connection closes.
+                    statement.SqlQuery = "SELECT id, uuid() AS u1, uuid() AS u2 FROM RANGE(20000000)";
+                    using var reader = statement.ExecuteQuery().Stream!;
+                    while (true)
+                    {
+                        using var batch = await reader.ReadNextRecordBatchAsync();
+                        if (batch == null) break;
+                        firstBatch.TrySetResult(true);
+                    }
+                }
+                catch (Exception ex) { readError = ex; }
+                finally { firstBatch.TrySetResult(false); }
+            });
+
+            if (await Task.WhenAny(firstBatch.Task, Task.Delay(30_000)) != firstBatch.Task || !firstBatch.Task.Result)
+            {
+                connection.Dispose();
+                Assert.Fail("The query returned no batches within 30s.");
+            }
+            var disposeTask = Task.Run(() => connection.Dispose());
+            await Task.WhenAny(Task.WhenAll(readTask, disposeTask), Task.Delay(60_000));
+
+            Assert.True(readTask.IsCompleted && disposeTask.IsCompleted,
+                $"Closing the connection with CloudFetch downloads in flight hung for 60s. Read error so far: {readError?.Message}");
+            await disposeTask;
+        }
+
+        [SkippableFact]
         public async Task CloseConnection_DuringCloudFetch_ShouldNotHang()
         {
             const int timeoutMs = 60_000;

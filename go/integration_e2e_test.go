@@ -68,6 +68,18 @@ func (suite *E2ETests) TestSimpleQuery() {
 	suite.T().Logf("✅ Query result: %d columns, %d rows", record.NumCols(), record.NumRows())
 }
 
+func (suite *E2ETests) TestQueryIDInResultMetadata() {
+	ctx := context.Background()
+	suite.Require().NoError(suite.stmt.SetSqlQuery(ctx, "SELECT 1"))
+	reader, _, err := suite.stmt.ExecuteQuery(ctx)
+	suite.Require().NoError(err)
+	defer reader.Release()
+
+	queryID, ok := reader.Schema().Metadata().GetValue(databricks.MetadataKeyDatabricksQueryID)
+	suite.Require().True(ok, "the result schema carries the query ID")
+	suite.Require().NotEmpty(queryID)
+}
+
 func (suite *E2ETests) TestNamedParameters() {
 	ctx := context.Background()
 	schema := arrow.NewSchema([]arrow.Field{

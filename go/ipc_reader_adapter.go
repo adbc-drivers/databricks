@@ -31,12 +31,17 @@ import (
 	"io"
 	"sync/atomic"
 
+	"github.com/adbc-drivers/driverbase-go/driverbase"
 	"github.com/apache/arrow-adbc/go/adbc"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 	dbsqlrows "github.com/databricks/databricks-sql-go/rows"
 )
+
+// MetadataKeyDatabricksQueryID is the result schema metadata key holding the ID
+// Databricks assigned to the query, as listed in system.query.history.
+const MetadataKeyDatabricksQueryID = "DATABRICKS:query_id"
 
 // ipcReaderAdapter uses the new IPC stream interface for Arrow access
 type ipcReaderAdapter struct {
@@ -48,10 +53,11 @@ type ipcReaderAdapter struct {
 	closed        bool
 	refCount      int64
 	err           error
+	errorHelper   driverbase.ErrorHelper
 }
 
 // newIPCReaderAdapter creates a RecordReader using direct IPC stream access
-func newIPCReaderAdapter(ctx context.Context, rows driver.Rows) (array.RecordReader, error) {
+func newIPCReaderAdapter(ctx context.Context, rows driver.Rows, errorHelper driverbase.ErrorHelper, queryID string) (array.RecordReader, error) {
 	ipcRows, ok := rows.(dbsqlrows.Rows)
 	if !ok {
 		return nil, adbc.Error{
@@ -63,16 +69,14 @@ func newIPCReaderAdapter(ctx context.Context, rows driver.Rows) (array.RecordRea
 	// Get IPC stream iterator
 	ipcIterator, err := ipcRows.GetArrowIPCStreams(ctx)
 	if err != nil {
-		return nil, adbc.Error{
-			Code: adbc.StatusInternal,
-			Msg:  fmt.Sprintf("failed to get IPC streams: %v", err),
-		}
+		return nil, errorHelper.WrapInternal(err, "failed to get IPC streams")
 	}
 
 	adapter := &ipcReaderAdapter{
 		rows:        rows,
 		refCount:    1,
 		ipcIterator: ipcIterator,
+		errorHelper: errorHelper,
 	}
 
 	// Load the first IPC stream to get the schema.
@@ -82,10 +86,7 @@ func newIPCReaderAdapter(ctx context.Context, rows driver.Rows) (array.RecordRea
 	// first reader, we ensure the schema is available.
 	err = adapter.loadNextReader()
 	if err != nil && err != io.EOF {
-		return nil, adbc.Error{
-			Code: adbc.StatusInternal,
-			Msg:  fmt.Sprintf("failed to initialize IPC reader: %v", err),
-		}
+		return nil, errorHelper.WrapInternal(err, "failed to initialize IPC reader")
 	}
 
 	// Get schema from the first reader, or fall back to SchemaBytes() if
@@ -125,6 +126,13 @@ func newIPCReaderAdapter(ctx context.Context, rows driver.Rows) (array.RecordRea
 			Code: adbc.StatusInternal,
 			Msg:  "schema is nil",
 		}
+	}
+
+	if queryID != "" {
+		meta := adapter.schema.Metadata().ToMap()
+		meta[MetadataKeyDatabricksQueryID] = queryID
+		md := arrow.MetadataFrom(meta)
+		adapter.schema = arrow.NewSchema(adapter.schema.Fields(), &md)
 	}
 
 	return adapter, nil
@@ -176,30 +184,30 @@ func (r *ipcReaderAdapter) Next() bool {
 		r.currentRecord = nil
 	}
 
-	// Try to get next record from current reader
-	if r.currentReader != nil && r.currentReader.Next() {
-		r.currentRecord = r.currentReader.RecordBatch()
-		r.currentRecord.Retain()
-		return true
-	}
+	for {
+		if r.currentReader != nil {
+			if r.currentReader.Next() {
+				r.currentRecord = r.currentReader.RecordBatch()
+				r.currentRecord.Retain()
+				return true
+			}
+			// A stream that ends early or is corrupt must not pass as the end
+			// of the results.
+			if err := r.currentReader.Err(); err != nil {
+				r.err = r.errorHelper.WrapInternal(err, "failed to read the next batch")
+				return false
+			}
+		}
 
-	// Need to load next IPC stream
-	err := r.loadNextReader()
-	if err == io.EOF {
-		return false
-	} else if err != nil {
-		r.err = err
-		return false
+		// The current stream is done (or empty), so move to the next one.
+		err := r.loadNextReader()
+		if err == io.EOF {
+			return false
+		} else if err != nil {
+			r.err = r.errorHelper.WrapInternal(err, "failed to fetch the next batch")
+			return false
+		}
 	}
-
-	// Try again with new reader
-	if r.currentReader != nil && r.currentReader.Next() {
-		r.currentRecord = r.currentReader.RecordBatch()
-		r.currentRecord.Retain()
-		return true
-	}
-
-	return false
 }
 
 func (r *ipcReaderAdapter) Record() arrow.RecordBatch {

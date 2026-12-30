@@ -42,7 +42,8 @@ namespace AdbcDrivers.Databricks.Telemetry
             Proto.Statement.Types.Type statementType,
             string? statementId,
             long elapsedMs,
-            Exception? error)
+            Exception? error,
+            bool isInternalCall = false)
         {
             // No-op
         }

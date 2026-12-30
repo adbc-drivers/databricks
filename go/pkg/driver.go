@@ -1710,7 +1710,9 @@ func DatabricksStatementBindStream(stmt *C.struct_AdbcStatement, stream *C.struc
 	if e != nil {
 		return C.AdbcStatusCode(errToAdbcErr(err, e))
 	}
-	e = st.stmt.BindStream(st.NewContext(), rdr.(array.RecordReader))
+	reader := rdr.(array.RecordReader)
+	defer reader.Release()
+	e = st.stmt.BindStream(st.NewContext(), reader)
 	return C.AdbcStatusCode(errToAdbcErr(err, e))
 }
 

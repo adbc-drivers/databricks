@@ -37,6 +37,7 @@ import (
 	"github.com/apache/arrow-adbc/go/adbc"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/flight/flightsql"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -271,13 +272,17 @@ func (d *DatabricksQuirks) GetMetadata(code adbc.InfoCode) any {
 	case adbc.InfoDriverVersion:
 		return "(unknown or development build)"
 	case adbc.InfoDriverArrowVersion:
-		return "v18.8.0"
+		return "v18.9.0"
 	case adbc.InfoVendorVersion:
 		return regexp.MustCompile(`^(?:[0-9]+\.[0-9]+.*)$`)
 	case adbc.InfoVendorArrowVersion:
 		return "(unknown or development build)"
 	case adbc.InfoDriverADBCVersion:
 		return adbc.AdbcVersion1_1_0
+	case adbc.InfoCode(flightsql.SqlInfoCatalogTerm):
+		return "catalog"
+	case adbc.InfoCode(flightsql.SqlInfoSchemaTerm):
+		return "schema"
 	case adbc.InfoVendorName:
 		return "Databricks"
 	}
@@ -694,6 +699,41 @@ func (suite *DatabricksTests) TestLargeResultSet() {
 func TestDriverCreation(t *testing.T) {
 	drv := databricks.NewDriver(memory.DefaultAllocator)
 	assert.NotNil(t, drv)
+}
+
+func TestInvalidURIDoesNotExposeSecrets(t *testing.T) {
+	const password = "uri-password-sentinel"
+	const token = "uri-token-sentinel"
+	for _, tc := range []struct{ name, uri, diagnostic string }{
+		{"scheme", "invalid://user:" + password + "@localhost/warehouse?token=" + token, "invalid URI scheme: expected 'databricks://'"},
+		{"escape", "databricks://user:" + password + "@localhost/db%zz?token=" + token, "invalid URL escape"},
+		{"port", "databricks://user:" + password + "@localhost:invalid/db?token=" + token, "invalid port"},
+		{"missing userinfo separator and host", "databricks://user:" + password + "/db?token=" + token, "invalid port"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			drv := databricks.NewDriver(memory.DefaultAllocator)
+			db, err := drv.NewDatabaseWithContext(ctx, map[string]string{adbc.OptionKeyURI: tc.uri})
+			if db != nil {
+				defer testutil.CheckedCloseWithContext(t, db, ctx)
+			}
+			if err == nil {
+				var conn adbc.ConnectionWithContext
+				conn, err = db.Open(ctx)
+				if conn != nil {
+					defer testutil.CheckedCloseWithContext(t, conn, ctx)
+				}
+			}
+			require.Error(t, err)
+			var adbcErr adbc.Error
+			require.ErrorAs(t, err, &adbcErr)
+			assert.Equal(t, adbc.StatusInvalidArgument, adbcErr.Code)
+			assert.Contains(t, err.Error(), tc.diagnostic)
+			assert.NotContains(t, err.Error(), password)
+			assert.NotContains(t, err.Error(), token)
+			assert.NotContains(t, err.Error(), tc.uri)
+		})
+	}
 }
 
 func TestDatabaseCreation(t *testing.T) {

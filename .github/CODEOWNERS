@@ -15,3 +15,4 @@
 # Require review for changes to GitHub Actions workflows and CI configuration
 .github/workflows/ @eric-wang-1990 @vikrantpuppala @lidavidm @msrathore-db @gopalldb
 .github/CODEOWNERS @eric-wang-1990 @vikrantpuppala @lidavidm @msrathore-db @gopalldb
+go/ @lidavidm @Mandukhai-Alimaa

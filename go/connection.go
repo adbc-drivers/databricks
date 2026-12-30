@@ -29,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/adbc-drivers/driverbase-go/driverbase"
 	"github.com/apache/arrow-adbc/go/adbc"
@@ -43,8 +44,26 @@ type connectionImpl struct {
 	catalog  string
 	dbSchema string
 
+	// Query tags: the database's defaults, plus any set on the connection
+	queryTags   map[string]string
+	queryTagsMu sync.RWMutex
+
 	// Database connection
 	conn *sql.Conn
+}
+
+func (c *connectionImpl) SetOption(ctx context.Context, key, val string) error {
+	if name, ok := queryTagName(key); ok {
+		return c.setQueryTag(name, val)
+	}
+	return c.ConnectionImplBase.SetOption(ctx, key, val)
+}
+
+func (c *connectionImpl) GetOption(ctx context.Context, key string) (string, error) {
+	if name, ok := queryTagName(key); ok {
+		return c.getQueryTag(name)
+	}
+	return c.ConnectionImplBase.GetOption(ctx, key)
 }
 
 func (c *connectionImpl) Close(ctx context.Context) error {
@@ -93,10 +112,7 @@ func (c *connectionImpl) GetCurrentCatalog(ctx context.Context) (string, error) 
 	var catalog string
 	err := c.conn.QueryRowContext(ctx, "SELECT current_catalog()").Scan(&catalog)
 	if err != nil {
-		return "", adbc.Error{
-			Code: adbc.StatusInternal,
-			Msg:  fmt.Sprintf("failed to get current catalog: %v", err),
-		}
+		return "", c.ErrorHelper.WrapInternal(err, "failed to get current catalog")
 	}
 
 	return catalog, nil
@@ -117,10 +133,7 @@ func (c *connectionImpl) GetCurrentDbSchema(ctx context.Context) (string, error)
 	var schema string
 	err := c.conn.QueryRowContext(ctx, "SELECT current_schema()").Scan(&schema)
 	if err != nil {
-		return "", adbc.Error{
-			Code: adbc.StatusInternal,
-			Msg:  fmt.Sprintf("failed to get current schema: %v", err),
-		}
+		return "", c.ErrorHelper.WrapInternal(err, "failed to get current schema")
 	}
 
 	return schema, nil
@@ -142,10 +155,7 @@ func (c *connectionImpl) SetCurrentCatalog(ctx context.Context, catalog string) 
 	escapedCatalog := strings.ReplaceAll(catalog, "`", "``")
 	_, err := c.conn.ExecContext(ctx, fmt.Sprintf("USE CATALOG `%s`", escapedCatalog))
 	if err != nil {
-		return adbc.Error{
-			Code: adbc.StatusInternal,
-			Msg:  fmt.Sprintf("failed to set catalog: %v", err),
-		}
+		return c.ErrorHelper.WrapInternal(err, "failed to set catalog")
 	}
 	c.catalog = catalog
 	return nil
@@ -167,10 +177,7 @@ func (c *connectionImpl) SetCurrentDbSchema(ctx context.Context, schema string) 
 	escapedSchema := strings.ReplaceAll(schema, "`", "``")
 	_, err := c.conn.ExecContext(ctx, fmt.Sprintf("USE SCHEMA `%s`", escapedSchema))
 	if err != nil {
-		return adbc.Error{
-			Code: adbc.StatusInternal,
-			Msg:  fmt.Sprintf("failed to set schema: %v", err),
-		}
+		return c.ErrorHelper.WrapInternal(err, "failed to set schema")
 	}
 	c.dbSchema = schema
 	return nil
@@ -211,10 +218,7 @@ func (c *connectionImpl) GetCatalogs(ctx context.Context, catalogFilter *string)
 	var rows *sql.Rows
 	rows, err = c.conn.QueryContext(ctx, query)
 	if err != nil {
-		return nil, adbc.Error{
-			Code: adbc.StatusInternal,
-			Msg:  fmt.Sprintf("failed to query catalogs: %v", err),
-		}
+		return nil, c.ErrorHelper.WrapInternal(err, "failed to query catalogs")
 	}
 	defer func() {
 		err = errors.Join(err, rows.Close())
@@ -223,15 +227,12 @@ func (c *connectionImpl) GetCatalogs(ctx context.Context, catalogFilter *string)
 	for rows.Next() {
 		var catalog string
 		if err := rows.Scan(&catalog); err != nil {
-			return nil, adbc.Error{
-				Code: adbc.StatusInternal,
-				Msg:  fmt.Sprintf("failed to scan catalog: %v", err),
-			}
+			return nil, c.ErrorHelper.WrapInternal(err, "failed to scan catalog")
 		}
 		catalogs = append(catalogs, catalog)
 	}
 
-	return catalogs, errors.Join(err, rows.Err())
+	return catalogs, errors.Join(err, c.ErrorHelper.WrapInternal(rows.Err(), "failed to read catalogs"))
 }
 
 func (c *connectionImpl) GetDBSchemasForCatalog(ctx context.Context, catalog string, schemaFilter *string) (schemas []string, err error) {
@@ -246,10 +247,7 @@ func (c *connectionImpl) GetDBSchemasForCatalog(ctx context.Context, catalog str
 	var rows *sql.Rows
 	rows, err = c.conn.QueryContext(ctx, query)
 	if err != nil {
-		return nil, adbc.Error{
-			Code: adbc.StatusInternal,
-			Msg:  fmt.Sprintf("failed to query schemas: %v", err),
-		}
+		return nil, c.ErrorHelper.WrapInternal(err, "failed to query schemas")
 	}
 	defer func() {
 		err = errors.Join(err, rows.Close())
@@ -257,19 +255,15 @@ func (c *connectionImpl) GetDBSchemasForCatalog(ctx context.Context, catalog str
 	for rows.Next() {
 		var schema string
 		if err := rows.Scan(&schema); err != nil {
-			return nil, adbc.Error{
-				Code: adbc.StatusInternal,
-				Msg:  fmt.Sprintf("failed to scan schema: %v", err),
-			}
+			return nil, c.ErrorHelper.WrapInternal(err, "failed to scan schema")
 		}
 		schemas = append(schemas, schema)
 	}
 
-	err = errors.Join(err, rows.Err())
-	return schemas, err
+	return schemas, errors.Join(err, c.ErrorHelper.WrapInternal(rows.Err(), "failed to read schemas"))
 }
 
-func (c *connectionImpl) GetTablesForDBSchema(ctx context.Context, catalog string, schema string, tableFilter *string, columnFilter *string, includeColumns bool) (tables []driverbase.TableInfo, err error) {
+func (c *connectionImpl) GetTablesForDBSchema(ctx context.Context, catalog string, schema string, tableFilter *string, columnFilter *string, _ []string, includeColumns bool) (tables []driverbase.TableInfo, err error) {
 	if includeColumns {
 		return c.getTablesWithColumns(ctx, catalog, schema, tableFilter, columnFilter)
 	}
@@ -286,10 +280,7 @@ func (c *connectionImpl) GetTablesForDBSchema(ctx context.Context, catalog strin
 	var rows *sql.Rows
 	rows, err = c.conn.QueryContext(ctx, query)
 	if err != nil {
-		return nil, adbc.Error{
-			Code: adbc.StatusInternal,
-			Msg:  fmt.Sprintf("failed to query tables: %v", err),
-		}
+		return nil, c.ErrorHelper.WrapInternal(err, "failed to query tables")
 	}
 	defer func() {
 		err = errors.Join(err, rows.Close())
@@ -297,10 +288,7 @@ func (c *connectionImpl) GetTablesForDBSchema(ctx context.Context, catalog strin
 	for rows.Next() {
 		var database, tableName, isTemporary string
 		if err := rows.Scan(&database, &tableName, &isTemporary); err != nil {
-			return nil, adbc.Error{
-				Code: adbc.StatusInternal,
-				Msg:  fmt.Sprintf("failed to scan table: %v", err),
-			}
+			return nil, c.ErrorHelper.WrapInternal(err, "failed to scan table")
 		}
 
 		tableInfo := driverbase.TableInfo{
@@ -313,7 +301,7 @@ func (c *connectionImpl) GetTablesForDBSchema(ctx context.Context, catalog strin
 		tables = append(tables, tableInfo)
 	}
 
-	return tables, errors.Join(err, rows.Err())
+	return tables, errors.Join(err, c.ErrorHelper.WrapInternal(rows.Err(), "failed to read tables"))
 }
 
 // getTablesWithColumns retrieves complete table and column information using INFORMATION_SCHEMA
@@ -363,10 +351,7 @@ func (c *connectionImpl) getTablesWithColumns(ctx context.Context, catalog strin
 		if errors.As(err, &dbExecutionErr) && dbExecutionErr.SqlState() == "42501" {
 			return tables, nil
 		}
-		return nil, adbc.Error{
-			Code: adbc.StatusInternal,
-			Msg:  fmt.Sprintf("failed to query tables with columns: %v", err),
-		}
+		return nil, c.ErrorHelper.WrapInternal(err, "failed to query tables with columns")
 	}
 	defer func() {
 		err = errors.Join(err, rows.Close())
@@ -383,10 +368,7 @@ func (c *connectionImpl) getTablesWithColumns(ctx context.Context, catalog strin
 			&ordinalPosition, &columnName,
 			&dataType, &isNullable,
 		); err != nil {
-			return nil, adbc.Error{
-				Code: adbc.StatusInternal,
-				Msg:  fmt.Sprintf("failed to scan table with columns: %v", err),
-			}
+			return nil, c.ErrorHelper.WrapInternal(err, "failed to scan table with columns")
 		}
 
 		// Check if we need to create a new table entry
@@ -429,7 +411,7 @@ func (c *connectionImpl) getTablesWithColumns(ctx context.Context, catalog strin
 		currentTable.TableColumns = append(currentTable.TableColumns, columnInfo)
 	}
 
-	return tables, errors.Join(err, rows.Err())
+	return tables, errors.Join(err, c.ErrorHelper.WrapInternal(rows.Err(), "failed to read columns"))
 }
 
 // PrepareDriverInfo implements driverbase.DriverInfoPreparer.
@@ -437,10 +419,7 @@ func (c *connectionImpl) PrepareDriverInfo(ctx context.Context, infoCodes []adbc
 	var versionJSON string
 	err := c.conn.QueryRowContext(ctx, "SELECT current_version()").Scan(&versionJSON)
 	if err != nil {
-		return adbc.Error{
-			Code: adbc.StatusInternal,
-			Msg:  fmt.Sprintf("failed to get vendor version: %v", err),
-		}
+		return c.ErrorHelper.WrapInternal(err, "failed to get vendor version")
 	}
 
 	var versionData map[string]any

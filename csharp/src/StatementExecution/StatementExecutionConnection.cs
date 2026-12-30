@@ -17,11 +17,14 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.Linq;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
+using AdbcDrivers.Databricks.Auth;
 using AdbcDrivers.Databricks.Http;
+using AdbcDrivers.Databricks.Telemetry;
 using AdbcDrivers.HiveServer2;
 using AdbcDrivers.HiveServer2.Hive2;
 using AdbcDrivers.Databricks.StatementExecution.MetadataCommands;
@@ -29,8 +32,11 @@ using AdbcDrivers.HiveServer2.Spark;
 using Apache.Arrow;
 using Apache.Arrow.Adbc;
 using Apache.Arrow.Adbc.Tracing;
+using Apache.Arrow.Adbc.Telemetry.Traces.Listeners;
+using Apache.Arrow.Adbc.Telemetry.Traces.Listeners.FileListener;
 using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
+using Proto = AdbcDrivers.Databricks.Telemetry.Proto;
 using static Apache.Arrow.Adbc.AdbcConnection;
 
 namespace AdbcDrivers.Databricks.StatementExecution
@@ -51,6 +57,13 @@ namespace AdbcDrivers.Databricks.StatementExecution
         private readonly HttpClient _cloudFetchHttpClient; // Separate HttpClient without auth headers for CloudFetch downloads
         private readonly IReadOnlyDictionary<string, string> _properties;
         private readonly bool _ownsHttpClient;
+        private OAuthClientCredentialsProvider? _oauthTokenProvider;
+        private IConnectionTelemetry _telemetry = NoOpConnectionTelemetry.Instance;
+        // The shared metadata provider interface cannot carry an observer; AsyncLocal keeps concurrent parents isolated.
+        private static readonly AsyncLocal<IStatementOperationObserver?> s_metadataParent = new AsyncLocal<IStatementOperationObserver?>();
+
+        internal TelemetrySessionContext? TelemetrySession => _telemetry.Session;
+        internal IConnectionTelemetry Telemetry => _telemetry;
 
         // Session management
         private string? _sessionId;
@@ -93,6 +106,10 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
         // Authentication support — assigned by ValidateProperties().
         private string? _identityFederationClientId;
+
+        // adbcfile local-trace listener, mirroring HiveServer2Connection on the Thrift path.
+        private readonly string _traceInstanceId = Guid.NewGuid().ToString("N");
+        private readonly FileActivityListener? _fileActivityListener;
 
         /// <summary>
         /// Creates a new Statement Execution connection with internally managed HTTP client.
@@ -243,6 +260,10 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
             // Create REST API client
             _client = new StatementExecutionClient(_httpClient, baseUrl);
+
+            // Start the local-trace listener last: everything above can throw, and a constructor that
+            // throws is never disposed, so an earlier start would leak the globally registered listener.
+            TryInitTracerProvider(out _fileActivityListener);
         }
 
         /// <summary>
@@ -292,9 +313,10 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 AddThriftErrorHandler = false
             };
 
-            var result = HttpHandlerFactory.CreateHandlers(config);
+            HttpHandlerFactory.HandlerCreationResult result = HttpHandlerFactory.CreateHandlersWithTokenProvider(config);
+            _oauthTokenProvider = result.TokenProvider;
 
-            var httpClient = new HttpClient(result)
+            var httpClient = new HttpClient(result.Handler)
             {
                 Timeout = TimeSpan.FromMinutes(timeoutMinutes)
             };
@@ -302,6 +324,14 @@ namespace AdbcDrivers.Databricks.StatementExecution
             // Set user agent
             string userAgent = GetUserAgent(properties);
             httpClient.DefaultRequestHeaders.UserAgent.ParseAdd(userAgent);
+
+            // Never send "Expect: 100-continue". On .NET Framework, leaving this unset falls back to
+            // ServicePointManager.Expect100Continue (true by default), so every POST with a body waits up
+            // to 350 ms for a 100 Continue the SQL gateway doesn't send before sending the body. The
+            // Thrift client already sets this; because .NET Framework applies it to the host's shared
+            // ServicePoint, a prior Thrift attempt (e.g. the Lakehouse-RT fallback) used to hide the delay.
+            // .NET Core/5+ doesn't send the header unless asked, so this is a no-op there.
+            httpClient.DefaultRequestHeaders.ExpectContinue = false;
 
             // A request with no Accept-Encoding lets the server pick any coding (RFC 9110 §12.5.3),
             // and the handler above won't decompress, so ask for an uncompressed body explicitly.
@@ -480,8 +510,19 @@ namespace AdbcDrivers.Databricks.StatementExecution
         /// Opens the connection and creates a session.
         /// Session management is always enabled for REST API connections.
         /// </summary>
-        public async Task OpenAsync(CancellationToken cancellationToken = default)
+        public Task OpenAsync(CancellationToken cancellationToken = default)
         {
+            // Named span like Thrift's HiveServer2Connection.OpenAsync (Task.Run: see
+            // StatementExecutionStatement.ExecuteQueryInternalAsync).
+            return Task.Run(() => this.TraceActivityAsync(
+                activity => OpenCoreAsync(activity, cancellationToken),
+                activityName: nameof(StatementExecutionConnection) + "." + nameof(OpenAsync)));
+        }
+
+        private async Task OpenCoreAsync(Activity? activity, CancellationToken cancellationToken)
+        {
+            Stopwatch stopwatch = Stopwatch.StartNew();
+            activity?.SetTag("warehouse_id", _warehouseId);
             if (_sessionId == null)
             {
                 // PECO-3059: bound the session bring-up with adbc.spark.connect_timeout_ms.
@@ -525,6 +566,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
                         {
                             var response = await _client.CreateSessionAsync(request, openToken).ConfigureAwait(false);
                             _sessionId = response.SessionId;
+                            activity?.SetTag("session_id", _sessionId);
                         }
                         // PECO-3059: when the connect-timeout fired before the caller's token,
                         // translate any exception (including DatabricksException-wrapped OAuth
@@ -564,6 +606,12 @@ namespace AdbcDrivers.Databricks.StatementExecution
                         // Seed the current-catalog tracker from the resolved open-time catalog so
                         // statement-level catalog scoping issues USE CATALOG only on a genuine change.
                         UpdateCurrentCatalog(_catalog);
+
+                        InitializeTelemetry();
+                        _telemetry.EmitOperationTelemetry(
+                            Proto.Operation.Types.Type.CreateSession,
+                            Proto.Statement.Types.Type.Unspecified,
+                            null, stopwatch.ElapsedMilliseconds, null);
                     }
                 }
                 catch (OperationCanceledException ex) when (
@@ -639,22 +687,30 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 tableNamePattern = tableNamePattern?.ToLower();
                 columnNamePattern = columnNamePattern?.ToLower();
 
-                using var cts = CreateMetadataTimeoutCts();
-                try
+                Proto.Operation.Types.Type operation = depth switch
                 {
-                    return GetObjectsResultBuilder.BuildGetObjectsResultAsync(
-                        this, depth, catalogPattern, schemaPattern,
-                        tableNamePattern, tableTypes, columnNamePattern,
-                        cts.Token).GetAwaiter().GetResult();
-                }
-                catch (Exception ex) when (cts.IsCancellationRequested && ex is not TimeoutException)
+                    GetObjectsDepth.Catalogs => Proto.Operation.Types.Type.ListCatalogs,
+                    GetObjectsDepth.DbSchemas => Proto.Operation.Types.Type.ListSchemas,
+                    GetObjectsDepth.Tables => Proto.Operation.Types.Type.ListTables,
+                    GetObjectsDepth.All => Proto.Operation.Types.Type.ListColumns,
+                    _ => Proto.Operation.Types.Type.Unspecified
+                };
+                return RunMetadataOperationAsync(operation, async () =>
                 {
-                    // The aggregate metadata timeout fired: the CTS cancelled the underlying HTTP
-                    // request, surfacing a raw TaskCanceledException. Translate it to TimeoutException
-                    // for parity with HiveServer2Connection.GetObjects (Thrift base).
-                    throw new TimeoutException(
-                        "The metadata query execution timed out. Consider increasing the query timeout value.", ex);
-                }
+                    using var cts = CreateMetadataTimeoutCts();
+                    try
+                    {
+                        return await GetObjectsResultBuilder.BuildGetObjectsResultAsync(
+                            this, depth, catalogPattern, schemaPattern,
+                            tableNamePattern, tableTypes, columnNamePattern,
+                            cts.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (cts.IsCancellationRequested && ex is not TimeoutException)
+                    {
+                        throw new TimeoutException(
+                            "The metadata query execution timed out. Consider increasing the query timeout value.", ex);
+                    }
+                }).GetAwaiter().GetResult();
             }, nameof(GetObjects));
         }
 
@@ -693,14 +749,39 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
         public override IArrowArrayStream GetTableTypes()
         {
-            return this.TraceActivity(activity =>
+            return this.TraceActivity(activity => RunMetadataOperationAsync(Proto.Operation.Types.Type.ListTableTypes, () =>
             {
                 var builder = new StringArray.Builder();
                 builder.Append("TABLE");
                 builder.Append("VIEW");
                 var schema = new Schema(new[] { new Field("table_type", StringType.Default, false) }, null);
-                return new HiveInfoArrowStream(schema, new IArrowArray[] { builder.Build() });
-            }, nameof(GetTableTypes));
+                return Task.FromResult<IArrowArrayStream>(new HiveInfoArrowStream(schema, new IArrowArray[] { builder.Build() }));
+            }).GetAwaiter().GetResult(), nameof(GetTableTypes));
+        }
+
+        internal async Task<T> RunMetadataOperationAsync<T>(Proto.Operation.Types.Type operation, Func<Task<T>> body)
+        {
+            IStatementOperationObserver? observer = TelemetryObserver.TryCreate(
+                TelemetrySession, Proto.Statement.Types.Type.Metadata, operation, false);
+            IStatementOperationObserver? previous = s_metadataParent.Value;
+            s_metadataParent.Value = observer;
+            try
+            {
+                T result = await body().ConfigureAwait(false);
+                observer?.OnResultMetadata(Proto.ExecutionResult.Types.Format.InlineArrow, false, null);
+                observer?.OnFirstBatchReady();
+                return result;
+            }
+            catch (Exception error)
+            {
+                observer?.OnError(error);
+                throw;
+            }
+            finally
+            {
+                s_metadataParent.Value = previous;
+                observer?.OnFinalized();
+            }
         }
 
         public override Schema GetTableSchema(string? catalog, string? dbSchema, string tableName)
@@ -822,6 +903,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
         {
             var batches = new List<RecordBatch>();
             using var stmt = (StatementExecutionStatement)CreateStatement();
+            stmt.MarkAsMetadataChild(s_metadataParent.Value);
             stmt.SqlQuery = sql;
             var result = await stmt.ExecuteQueryAsync(
                 cancellationToken, isMetadataExecution: true, metadataOperation: operation).ConfigureAwait(false);
@@ -1050,6 +1132,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 try
                 {
                     using var stmt = (StatementExecutionStatement)CreateStatement();
+                    stmt.IsInternalCall = true;
                     stmt.SqlQuery = query;
                     await stmt.ExecuteUpdateAsync(cancellationToken).ConfigureAwait(false);
                 }
@@ -1059,6 +1142,23 @@ namespace AdbcDrivers.Databricks.StatementExecution
                     // tear down the whole session. The error is surfaced in tracing only.
                 }
             }
+        }
+
+        private void InitializeTelemetry()
+        {
+            _telemetry = ConnectionTelemetry.Create(
+                properties: _properties,
+                host: GetHost(_properties),
+                assemblyVersion: DatabricksConnection.DriverVersion,
+                oauthTokenProvider: _oauthTokenProvider,
+                sessionId: _sessionId ?? string.Empty,
+                mode: Proto.DriverMode.Types.Type.Sea,
+                enableDirectResults: _waitTimeout == null,
+                enableComplexDatatypeSupport: _enableComplexDatatypeSupport,
+                connectTimeoutMilliseconds: _connectTimeoutMilliseconds,
+                activity: Activity.Current,
+                enableGeospatialSupport: _enableGeospatialSupport,
+                asyncPollIntervalMillis: _pollingIntervalMs);
         }
 
         /// <summary>
@@ -1073,15 +1173,18 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
                 if (_sessionId != null)
                 {
+                    Stopwatch stopwatch = Stopwatch.StartNew();
+                    Exception? closeError = null;
                     try
                     {
                         activity?.AddEvent(new System.Diagnostics.ActivityEvent("session.delete.start"));
                         // Delete session synchronously during dispose
-                        _client.DeleteSessionAsync(_sessionId, _warehouseId, CancellationToken.None).GetAwaiter().GetResult();
+                        _client.DeleteSessionAsync(CancellationToken.None).GetAwaiter().GetResult();
                         activity?.AddEvent(new System.Diagnostics.ActivityEvent("session.delete.success"));
                     }
                     catch (Exception ex)
                     {
+                        closeError = ex;
                         // Best effort - ignore errors during dispose but trace them
                         activity?.AddEvent(new System.Diagnostics.ActivityEvent("session.delete.error",
                             tags: new System.Diagnostics.ActivityTagsCollection { { "error", ex.Message } }));
@@ -1089,6 +1192,27 @@ namespace AdbcDrivers.Databricks.StatementExecution
                     finally
                     {
                         _sessionId = null;
+                    }
+
+                    try
+                    {
+                        _telemetry.EmitOperationTelemetry(
+                            Proto.Operation.Types.Type.DeleteSession,
+                            Proto.Statement.Types.Type.Unspecified,
+                            null, stopwatch.ElapsedMilliseconds, closeError);
+                        if (!_telemetry.DisposeAsync().Wait(ConnectionTelemetry.DisposeWaitTimeout))
+                        {
+                            activity?.AddEvent(new System.Diagnostics.ActivityEvent("telemetry.dispose.timeout"));
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        activity?.AddEvent(new System.Diagnostics.ActivityEvent("telemetry.dispose.error",
+                            tags: new System.Diagnostics.ActivityTagsCollection { { "error", ex.GetType().Name } }));
+                    }
+                    finally
+                    {
+                        _telemetry = NoOpConnectionTelemetry.Instance;
                     }
                 }
 
@@ -1103,6 +1227,8 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
                 _sessionLock.Dispose();
             });
+
+            _fileActivityListener?.Dispose();
         }
 
         // TracingConnection provides IActivityTracer implementation
@@ -1112,5 +1238,39 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
         public override string AssemblyVersion => GetType().Assembly.GetName().Version?.ToString() ?? "1.0.0";
         public override string AssemblyName => "AdbcDrivers.Databricks";
+
+        public override IEnumerable<KeyValuePair<string, object?>>? GetActivitySourceTags(IReadOnlyDictionary<string, string> properties)
+        {
+            IEnumerable<KeyValuePair<string, object?>>? tags = base.GetActivitySourceTags(properties);
+            tags ??= [];
+            tags = tags.Concat([new(_traceInstanceId, null)]);
+            return tags;
+        }
+
+        private bool TryInitTracerProvider(out FileActivityListener? fileActivityListener)
+        {
+            // This listener only listens for activity from this specific connection instance.
+            bool shouldListenTo(ActivitySource source) => source.Tags?.Any(t => ReferenceEquals(t.Key, _traceInstanceId)) == true;
+
+            _properties.TryGetValue(ListenersOptions.Exporter, out string? exporterOption);
+            _properties.TryGetValue(ListenersOptions.AdbcFile.Location, out string? adbcFileLocation);
+            _properties.TryGetValue(ListenersOptions.AdbcFile.MaxTraceFileSizeKb, out string? maxTraceFileSizeKbOption);
+            _properties.TryGetValue(ListenersOptions.AdbcFile.MaxTraceFiles, out string? maxTraceFilesOption);
+            long maxTraceFileSizeKb = long.TryParse(maxTraceFileSizeKbOption, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedMaxTraceFileSizeKb) && parsedMaxTraceFileSizeKb > 0
+                ? parsedMaxTraceFileSizeKb
+                : FileActivityListener.MaxFileSizeKbDefault;
+            int maxTraceFiles = int.TryParse(maxTraceFilesOption, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedMaxTraceFiles) && parsedMaxTraceFiles > 0
+                ? parsedMaxTraceFiles
+                : FileActivityListener.MaxTraceFilesDefault;
+
+            return FileActivityListener.TryActivateFileListener(
+                AssemblyName,
+                exporterOption,
+                out fileActivityListener,
+                shouldListenTo: shouldListenTo,
+                tracesLocation: adbcFileLocation,
+                maxTraceFileSizeKb: maxTraceFileSizeKb,
+                maxTraceFiles: maxTraceFiles);
+        }
     }
 }

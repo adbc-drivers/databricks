@@ -276,7 +276,7 @@ namespace AdbcDrivers.Databricks
             EnsureCatalogScopedAsync().GetAwaiter().GetResult();
             var ctx = IsMetadataCommand
                 ? CreateMetadataTelemetryContext()
-                : CreateTelemetryContext(Telemetry.Proto.Statement.Types.Type.Query);
+                : CreateTelemetryContext(Telemetry.Proto.Statement.Types.Type.Sql);
             if (ctx == null) return MaybeWrapComplexTypes(base.ExecuteQuery());
 
             // Expose ctx to NewReader so the operation status poller can update PollCount/PollLatencyMs (PECO-2992).
@@ -307,7 +307,7 @@ namespace AdbcDrivers.Databricks
             await EnsureCatalogScopedAsync().ConfigureAwait(false);
             var ctx = IsMetadataCommand
                 ? CreateMetadataTelemetryContext()
-                : CreateTelemetryContext(Telemetry.Proto.Statement.Types.Type.Query);
+                : CreateTelemetryContext(Telemetry.Proto.Statement.Types.Type.Sql);
             if (ctx == null) return MaybeWrapComplexTypes(await base.ExecuteQueryAsync());
 
             // Expose ctx to NewReader so the operation status poller can update PollCount/PollLatencyMs (PECO-2992).
@@ -451,6 +451,12 @@ namespace AdbcDrivers.Databricks
                         metrics.InitialChunkLatencyMs,
                         metrics.SlowestChunkLatencyMs,
                         metrics.SumChunksDownloadTimeMs);
+                }
+
+                // ES-2356918: report lost rows as error_name without failing the statement.
+                if (!ctx.HasError && metrics?.RowCountShortfall > 0)
+                {
+                    ctx.ErrorName = "CloudFetchRowCountShortfall";
                 }
 
                 OssSqlDriverTelemetryLog telemetryLog = ctx.BuildTelemetryLog();
@@ -1471,7 +1477,8 @@ namespace AdbcDrivers.Databricks
                                 Telemetry.Proto.Statement.Types.Type.Unspecified,
                                 StatementId,
                                 elapsedMs: CloseStatementRpcLatencyMs ?? 0,
-                                error: CloseStatementRpcError);
+                                error: CloseStatementRpcError,
+                                isInternalCall: IsInternalCall);
                         }
                     }
                 }
@@ -1522,7 +1529,8 @@ namespace AdbcDrivers.Databricks
                             Telemetry.Proto.Statement.Types.Type.Unspecified,
                             StatementId,
                             elapsedMs,
-                            error);
+                            error,
+                            IsInternalCall);
                     }
                 }
                 catch (Exception ex)
