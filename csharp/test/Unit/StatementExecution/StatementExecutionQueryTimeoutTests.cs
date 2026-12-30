@@ -269,13 +269,13 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
         }
 
         [Theory]
-        [InlineData(800)]
-        [InlineData(1200)]
-        public async Task Execution_PollDurationCountsTowardInterval(int pollDurationMs)
+        [InlineData(200)]
+        [InlineData(400)]
+        public async Task Execution_WaitsFullIntervalAfterNonTerminalPoll(int pollDurationMs)
         {
             SetupExecuteReturnsRunning();
             Stopwatch sinceResponse = new Stopwatch();
-            double remainingDelayMs = -1;
+            double delayAfterPollMs = -1;
             int polls = 0;
             _mockClient
                 .Setup(client => client.GetStatementAsync(StatementId, It.IsAny<CancellationToken>()))
@@ -287,7 +287,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
                         sinceResponse.Start();
                         return new GetStatementResponse { StatementId = statementId, Status = new StatementStatus { State = "RUNNING" } };
                     }
-                    remainingDelayMs = sinceResponse.Elapsed.TotalMilliseconds;
+                    delayAfterPollMs = sinceResponse.Elapsed.TotalMilliseconds;
                     return new GetStatementResponse
                     {
                         StatementId = statementId,
@@ -296,13 +296,12 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
                     };
                 });
 
-            using var statement = CreateStatement(queryTimeoutSeconds: 0, pollingIntervalMs: 1000);
-            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            using var statement = CreateStatement(queryTimeoutSeconds: 0, pollingIntervalMs: 300);
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             QueryResult result = await statement.ExecuteQueryAsync(cancellation.Token);
             using var stream = result.Stream;
 
-            int expectedDelayMs = Math.Max(0, 1000 - pollDurationMs);
-            Assert.InRange(remainingDelayMs, 0, expectedDelayMs + 600);
+            Assert.InRange(delayAfterPollMs, 250, double.MaxValue);
             Assert.Equal(2, polls);
         }
 
