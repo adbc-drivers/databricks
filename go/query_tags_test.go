@@ -26,7 +26,7 @@ import (
 
 	"github.com/apache/arrow-adbc/go/adbc"
 	"github.com/apache/arrow-go/v18/arrow"
-	dbsqlctx "github.com/databricks/databricks-sql-go/driverctx"
+	dbsqlctx "github.com/databricks/databricks-sql-go/v2/driverctx"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

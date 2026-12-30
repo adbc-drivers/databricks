@@ -114,6 +114,22 @@ Examples:
 - `databricks://myworkspace.cloud.databricks.com:443/sql/1.0/warehouses/abc123def456?authType=OauthU2M`
 - `databricks://myworkspace.cloud.databricks.com:443/sql/1.0/warehouses/abc123def456?authType=OAuthM2M&clientID=12345678-1234-1234-1234-123456789012&clientSecret=mysecret123`
 
+### Lakehouse//RT (experimental source builds)
+
+Lakehouse//RT uses the Statement Execution API. A kernel-enabled build can select
+this backend with `useKernel=true` in the URI:
+
+```text
+databricks://token:<token>@<host>:443/sql/1.0/warehouses/<id>?useKernel=true
+```
+
+When using individual database options, set `databricks.use_kernel` to `"true"`
+alongside `databricks.server_hostname`, `databricks.http_path`, and authentication
+options. The default is `"false"`.
+
+RT supports read queries. The existing custom TLS transport and server query
+timeout options are not supported by this kernel path.
+
 ## Options
 
 ### Authentication Options

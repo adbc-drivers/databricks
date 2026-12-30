@@ -16,3 +16,4 @@ driver = "databricks"
 
 [lang]
 lang = "go"
+build-tags = ["databricks_kernel"]

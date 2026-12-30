@@ -89,7 +89,7 @@ jobs:
           echo "**Remote:** ${REPOSITORY}@${REF}" >> $GITHUB_STEP_SUMMARY
 
   test:
-    uses: adbc-drivers/databricks/.github/workflows/go_test.yaml@main # zizmor: ignore[unpinned-uses]
+    uses: $/.github/workflows/go_test.yaml
     needs:
       - setup
     with:
@@ -104,6 +104,7 @@ jobs:
       TEST_PECO_WAREHOUSE_HTTP_PATH: ${{ secrets.TEST_PECO_WAREHOUSE_HTTP_PATH }}
       DATABRICKS_TEST_CLIENT_ID: ${{ secrets.DATABRICKS_TEST_CLIENT_ID }}
       DATABRICKS_TEST_CLIENT_SECRET: ${{ secrets.DATABRICKS_TEST_CLIENT_SECRET }}
+      TEST_PECO_REYDEN_HTTP_PATH: ${{ secrets.TEST_PECO_REYDEN_HTTP_PATH }}
 
   report:
     name: comment on PR

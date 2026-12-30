@@ -12,12 +12,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import pytest
 from adbc_drivers_validation.tests.statement import (
-    TestStatement,  # noqa: F401
+    TestStatement as BaseTestStatement,
+)
+from adbc_drivers_validation.tests.statement import (
     generate_tests,
 )
 
 from .databricks import get_quirks
+
+
+class TestStatement(BaseTestStatement):
+    @pytest.mark.skipif(
+        "config.getoption('vendor_version') == 'rt'",
+        reason="Lakehouse RT does not support SQL writes",
+    )
+    @pytest.mark.requires_features(["statement_bind", "statement_prepare"])
+    def test_parameter_null_typed(self, driver, conn, sample_table):
+        super().test_parameter_null_typed(driver, conn, sample_table)
+
+    @pytest.mark.skipif(
+        "config.getoption('vendor_version') == 'rt'",
+        reason="Lakehouse RT does not support SQL writes",
+    )
+    def test_rows_affected(self, driver, conn):
+        super().test_rows_affected(driver, conn)
 
 
 def pytest_generate_tests(metafunc) -> None:

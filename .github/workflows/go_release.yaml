@@ -94,7 +94,7 @@ jobs:
 
       - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e  # v0.11.3
         with:
-          pixi-version: v0.85.0
+          pixi-version: v0.86.0
           run-install: false
 
 
@@ -183,11 +183,12 @@ jobs:
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: true
-      max-parallel: 4
+      max-parallel: 1
       matrix:
         include:
           # I think we only need to test one platform, but we can change that later
-          - { platform: linux, arch: amd64, runner: ubuntu-latest, service_name: "test-service", vendor_version: "latest", environment: "azure-prod", aws: false, azure: false, gcloud: false }
+          - { platform: linux, arch: amd64, runner: ubuntu-latest, service_name: "test-service", vendor_version: "latest", generate_docs: true, environment: "azure-prod", aws: false, azure: false, gcloud: false }
+          - { platform: linux, arch: amd64, runner: ubuntu-latest, service_name: "test-service", vendor_version: "rt", generate_docs: true, environment: "azure-prod", aws: false, azure: false, gcloud: false }
     environment: ${{ matrix.environment }}
     permissions:
       contents: read
@@ -227,7 +228,7 @@ jobs:
 
       - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e  # v0.11.3
         with:
-          pixi-version: v0.85.0
+          pixi-version: v0.86.0
           run-install: false
 
 
@@ -274,6 +275,7 @@ jobs:
         env:
           DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }} # zizmor: ignore[secrets-outside-env]
           DATABRICKS_HTTPPATH: ${{ secrets.TEST_PECO_WAREHOUSE_HTTP_PATH }} # zizmor: ignore[secrets-outside-env]
+          DATABRICKS_RT_HTTPPATH: ${{ secrets.TEST_PECO_REYDEN_HTTP_PATH }} # zizmor: ignore[secrets-outside-env]
           DATABRICKS_OAUTH_CLIENT_ID: ${{ secrets.DATABRICKS_TEST_CLIENT_ID }} # zizmor: ignore[secrets-outside-env]
           DATABRICKS_OAUTH_CLIENT_SECRET: ${{ secrets.DATABRICKS_TEST_CLIENT_SECRET }} # zizmor: ignore[secrets-outside-env]
         working-directory: go
@@ -313,17 +315,20 @@ jobs:
 
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: matrix.generate_docs
         with:
           name: validation-report-${{ matrix.vendor_version }}
           path: "go/validation-report-${{ matrix.vendor_version }}.xml"
           retention-days: 7
 
       - name: Generate docs
+        if: matrix.generate_docs
         working-directory: go
         run: |
           pixi run gendocs --output generated
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: matrix.generate_docs
         with:
           name: docs-${{ matrix.vendor_version }}
           path: "go/generated/databricks.md"
@@ -380,7 +385,7 @@ jobs:
 
       - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e  # v0.11.3
         with:
-          pixi-version: v0.85.0
+          pixi-version: v0.86.0
           run-install: false
 
       - name: Install dev tools
@@ -456,7 +461,7 @@ jobs:
 
       - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e  # v0.11.3
         with:
-          pixi-version: v0.85.0
+          pixi-version: v0.86.0
           run-install: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
@@ -535,7 +540,7 @@ jobs:
           go-version: 'stable'
       - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e  # v0.11.3
         with:
-          pixi-version: v0.85.0
+          pixi-version: v0.86.0
           run-install: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
@@ -597,7 +602,7 @@ jobs:
 
       - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e  # v0.11.3
         with:
-          pixi-version: v0.85.0
+          pixi-version: v0.86.0
           run-install: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2

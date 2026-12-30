@@ -22,7 +22,7 @@ import (
 
 	"github.com/adbc-drivers/driverbase-go/driverbase"
 	"github.com/apache/arrow-adbc/go/adbc"
-	dbsqlctx "github.com/databricks/databricks-sql-go/driverctx"
+	dbsqlctx "github.com/databricks/databricks-sql-go/v2/driverctx"
 )
 
 const (
