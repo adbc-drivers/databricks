@@ -193,8 +193,10 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 new TimestampArray.Builder(new TimestampType(TimeUnit.Millisecond, "UTC")).Append(new DateTimeOffset(1960, 1, 2, 3, 4, 5, TimeSpan.Zero)).AppendNull().Append(DateTimeOffset.FromUnixTimeSeconds(0)).Build(),
                 new TimestampArray.Builder(new TimestampType(TimeUnit.Microsecond, (string?)null)).Append(new DateTimeOffset(1960, 1, 2, 3, 4, 5, TimeSpan.Zero)).AppendNull().Append(DateTimeOffset.FromUnixTimeSeconds(0)).Build(),
                 new TimestampArray.Builder(new TimestampType(TimeUnit.Nanosecond, "UTC")).Append(new DateTimeOffset(1960, 1, 2, 3, 4, 5, TimeSpan.Zero)).AppendNull().Append(DateTimeOffset.FromUnixTimeSeconds(0)).Build(),
+#if NET6_0_OR_GREATER
                 new Time32Array.Builder(TimeUnit.Millisecond).Append(new TimeOnly(1, 2, 3, 456)).AppendNull().Append(new TimeOnly(23, 59, 59, 999)).Build(),
                 new Time64Array.Builder(TimeUnit.Nanosecond).Append(new TimeOnly(1, 2, 3, 456).Add(TimeSpan.FromTicks(7890))).AppendNull().Append(new TimeOnly(23, 59, 59, 999).Add(TimeSpan.FromTicks(9990))).Build(),
+#endif
                 new LargeStringArray.Builder().Append("large string 雪").AppendNull().Append("").Build(),
                 new LargeBinaryArray.Builder().Append(new byte[] { 0, 255, 1 }).AppendNull().Append(System.Array.Empty<byte>()).Build(),
                 new FixedSizeBinaryArray(new ArrayData(new FixedSizeBinaryType(2), 3, 0, 0,
@@ -202,7 +204,9 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 new DictionaryArray(new DictionaryType(Int8Type.Default, StringType.Default, false),
                     new Int8Array.Builder().Append(1).AppendNull().Append(0).Build(),
                     new StringArray.Builder().Append("zero").Append("one").Build()),
+#if NET6_0_OR_GREATER
                 new HalfFloatArray.Builder().Append((Half)0.33325f).AppendNull().Append((Half)(-0.0f)).Build(),
+#endif
                 new DayTimeIntervalArray.Builder().Append(new DayTimeInterval(3, 1234)).AppendNull().Append(new DayTimeInterval(-1, -5)).Build(),
                 new MonthDayNanosecondIntervalArray.Builder().Append(new MonthDayNanosecondInterval(2, 3, 456)).AppendNull().Append(new MonthDayNanosecondInterval(-1, 0, -1)).Build(),
                 new SparseUnionArray(
@@ -252,13 +256,17 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                     new Date64Array.Builder().Append(new DateTime(1960, 1, 2)).AppendNull().Append(new DateTime(2024, 2, 29)).Build(),
                     new Decimal32Array.Builder(new Decimal32Type(9, 2)).Append("123.45").AppendNull().Append("-0.01").Build(),
                     new Decimal64Array.Builder(new Decimal64Type(18, 2)).Append("1234567890123456.78").AppendNull().Append("-0.01").Build(),
+#if NET6_0_OR_GREATER
                     new Time32Array.Builder(TimeUnit.Millisecond).Append(new TimeOnly(1, 2, 3, 456)).AppendNull().Append(new TimeOnly(23, 59, 59, 999)).Build(),
                     new Time64Array.Builder(TimeUnit.Nanosecond).Append(new TimeOnly(1, 2, 3, 456).Add(TimeSpan.FromTicks(7890))).AppendNull().Append(new TimeOnly(23, 59, 59, 999).Add(TimeSpan.FromTicks(9990))).Build(),
+#endif
                     new LargeStringArray.Builder().Append("large string 雪").AppendNull().Append("").Build(),
                     new LargeBinaryArray.Builder().Append(new byte[] { 0, 255, 1 }).AppendNull().Append(System.Array.Empty<byte>()).Build(),
                     new FixedSizeBinaryArray(new ArrayData(new FixedSizeBinaryType(2), 3, 0, 0,
                         new[] { ArrowBuffer.Empty, new ArrowBuffer(new byte[] { 0, 255, 1, 2, 3, 4 }) }, System.Array.Empty<ArrayData>())),
+#if NET6_0_OR_GREATER
                     new HalfFloatArray.Builder().Append((Half)0.33325f).AppendNull().Append((Half)(-0.0f)).Build(),
+#endif
                     new DayTimeIntervalArray.Builder().Append(new DayTimeInterval(3, 1234)).AppendNull().Append(new DayTimeInterval(-1, -5)).Build(),
                     new MonthDayNanosecondIntervalArray.Builder().Append(new MonthDayNanosecondInterval(2, 3, 456)).AppendNull().Append(new MonthDayNanosecondInterval(-1, 0, -1)).Build(),
                 };
