@@ -135,7 +135,7 @@ namespace AdbcDrivers.Databricks
         internal TelemetrySessionContext? TelemetrySession => _telemetry.Session;
 
         /// <summary>
-        /// RecyclableMemoryStreamManager for LZ4 decompression.
+        /// RecyclableMemoryStreamManager for compressed staging and LZ4 output.
         /// If provided by Database, this is shared across all connections for optimal pooling.
         /// If created directly, each connection has its own pool.
         /// </summary>
@@ -160,7 +160,7 @@ namespace AdbcDrivers.Databricks
             : base(properties)
         {
             // Use provided manager (from Database) or create new instance (for direct construction)
-            RecyclableMemoryStreamManager = memoryStreamManager ?? new Microsoft.IO.RecyclableMemoryStreamManager();
+            RecyclableMemoryStreamManager = memoryStreamManager ?? DatabricksDatabase.CreateMemoryStreamManager();
             // Use provided pool (from Database) or create new instance (for direct construction)
             Lz4BufferPool = lz4BufferPool ?? System.Buffers.ArrayPool<byte>.Create(maxArrayLength: 4 * 1024 * 1024, maxArraysPerBucket: 10);
 

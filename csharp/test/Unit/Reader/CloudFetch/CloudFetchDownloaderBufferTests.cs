@@ -18,11 +18,14 @@ using System;
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.IO;
+using System.Reflection;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using AdbcDrivers.Databricks.Reader.CloudFetch;
+using AdbcDrivers.Databricks.Reader.CloudFetch.StragglerDownload;
 using AdbcDrivers.HiveServer2.Hive2;
 using Apache.Arrow.Adbc.Tracing;
 using K4os.Compression.LZ4.Streams;
@@ -39,6 +42,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
         [InlineData(0L, true)]
         [InlineData(1L, true)]
         [InlineData(10_000_000L, true)]
+        [InlineData(long.MaxValue, true)]
         [InlineData(null, false)]
         public async Task Download_PreservesEveryByteRegardlessOfContentLength(long? contentLength, bool compressed)
         {
@@ -170,32 +174,181 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
         }
 
         [Fact]
-        public async Task Download_ConcurrentReadersKeepSeparateResponseBuffers()
+        public async Task Download_FallbackManagerIsBoundedAndReusedAcrossFiles()
+        {
+            byte[] expected = Payload(300_000);
+            byte[] body = Compress(expected);
+            using var fixture = new DownloadFixture(_ => new BodyStream(body), useFallbackManager: true);
+            Assert.Equal(DatabricksDatabase.MaximumPoolFreeBytes, fixture.Manager.Settings.MaximumSmallPoolFreeBytes);
+            for (int index = 0; index < 2; index++)
+            {
+                using (DownloadResult result = fixture.CreateResult(index))
+                {
+                    await fixture.DownloadAsync(result);
+                    Assert.Equal(expected, ReadAll(result.DataStream));
+                    Assert.True(fixture.Manager.SmallPoolFreeSize >= body.Length);
+                }
+                Assert.Equal(0, fixture.Manager.SmallPoolInUseSize);
+            }
+            Assert.Equal(2, fixture.RequestCount);
+        }
+
+        [Fact]
+        public async Task Download_PartialStragglerRetryReturnsStagingBeforeNextAttempt()
+        {
+            byte[] expected = Payload(300_000);
+            byte[] body = Compress(expected);
+            using var globalCancellation = new CancellationTokenSource();
+            using var fixture = new DownloadFixture(_ => new BodyStream(body), stragglerEnabled: true);
+            fixture.ResponseFactory = (_, attempt) =>
+            {
+                Assert.Equal(0, fixture.Manager.SmallPoolInUseSize);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StreamContent(new BodyStream(body, beforeRead: (position, token) =>
+                    {
+                        if (attempt == 1 && position >= 150_000)
+                        {
+                            Assert.True(fixture.Manager.SmallPoolInUseSize > 0);
+                            fixture.CancelStraggler();
+                            token.ThrowIfCancellationRequested();
+                        }
+                        return Task.CompletedTask;
+                    }))
+                };
+            };
+            using DownloadResult result = fixture.CreateResult();
+
+            await fixture.DownloadAsync(result, globalCancellation.Token);
+
+            Assert.False(globalCancellation.IsCancellationRequested);
+            Assert.Equal(2, fixture.RequestCount);
+            Assert.Equal(expected, ReadAll(result.DataStream));
+            result.Dispose();
+            Assert.Equal(0, fixture.Manager.SmallPoolInUseSize);
+        }
+
+        [Fact]
+        public async Task Download_PostEofStragglerCancellationKeepsCompletedBody()
+        {
+            byte[] expected = Payload(300_000);
+            byte[] body = Compress(expected);
+            using var globalCancellation = new CancellationTokenSource();
+            using var fixture = new DownloadFixture(_ => new BodyStream(body), stragglerEnabled: true);
+            fixture.ResponseFactory = (_, _) => new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StreamContent(new BodyStream(body, onDispose: () =>
+                {
+                    Assert.True(fixture.Manager.SmallPoolInUseSize >= body.Length);
+                    fixture.CancelStraggler().ThrowIfCancellationRequested();
+                }))
+            };
+            using DownloadResult result = fixture.CreateResult();
+
+            await fixture.DownloadAsync(result, globalCancellation.Token);
+
+            Assert.False(globalCancellation.IsCancellationRequested);
+            Assert.Equal(1, fixture.RequestCount);
+            Assert.Equal(expected, ReadAll(result.DataStream));
+            result.Dispose();
+            Assert.Equal(0, fixture.Manager.SmallPoolInUseSize);
+        }
+
+        [Fact]
+        public async Task Download_DisposedClientAfterPartialBodyDoesNotRetryOrRetainStaging()
+        {
+            byte[] body = Compress(Payload(300_000));
+            using var fixture = new DownloadFixture(_ => new BodyStream(body, failAfter: 150_000,
+                readFailure: new ObjectDisposedException("HttpClient")));
+            using DownloadResult result = fixture.CreateResult();
+
+            InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() => fixture.DownloadAsync(result));
+
+            Assert.Contains(nameof(ObjectDisposedException), error.Message);
+            Assert.Equal(1, fixture.RequestCount);
+            Assert.Equal(0, fixture.Manager.SmallPoolInUseSize);
+        }
+
+        [Theory]
+        [InlineData(HttpStatusCode.Unauthorized)]
+        [InlineData(HttpStatusCode.Forbidden)]
+        public async Task Download_RefreshedUrlDecodesCompressedBody(HttpStatusCode status)
         {
             byte[] expected = Payload(300_000);
             byte[] body = Compress(expected);
             using var fixture = new DownloadFixture(_ => new BodyStream(body));
-            Task[] reads = new Task[10];
-            for (int index = 0; index < reads.Length; index++)
+            using DownloadResult refreshed = fixture.CreateResult(url: "https://test.invalid/refreshed");
+            fixture.Fetcher.Setup(fetcher => fetcher.RefreshUrlsAsync(0, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new IDownloadResult[] { refreshed });
+            fixture.ResponseFactory = (request, attempt) =>
             {
-                reads[index] = Task.Run(async () =>
-                {
-                    using DownloadResult result = fixture.CreateResult();
-                    await fixture.DownloadAsync(result);
-                    Assert.Equal(expected, ReadAll(result.DataStream));
-                });
-            }
+                Assert.Equal(0, fixture.Manager.SmallPoolInUseSize);
+                if (attempt == 1) return new HttpResponseMessage(status);
+                Assert.Equal(refreshed.FileUrl, request.RequestUri!.AbsoluteUri);
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new BodyStream(body)) };
+            };
+            using DownloadResult result = fixture.CreateResult();
 
-            await Task.WhenAll(reads);
+            await fixture.DownloadAsync(result);
 
-            Assert.Equal(10, fixture.RequestCount);
+            fixture.Fetcher.Verify(fetcher => fetcher.RefreshUrlsAsync(0, It.IsAny<CancellationToken>()), Times.Once);
+            Assert.Equal(2, fixture.RequestCount);
+            Assert.Equal(expected, ReadAll(result.DataStream));
+            result.Dispose();
             Assert.Equal(0, fixture.Manager.SmallPoolInUseSize);
         }
 
-        private static byte[] Payload(int length)
+        [Fact]
+        public async Task Download_ConcurrentReadersKeepSeparateResponseBuffers()
+        {
+            const int count = 10;
+            byte[][] expected = Enumerable.Range(0, count).Select(index => Payload(300_000, index)).ToArray();
+            byte[][] bodies = expected.Select(Compress).ToArray();
+            var allStaged = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int staged = 0;
+            using var fixture = new DownloadFixture(_ => throw new InvalidOperationException("A request URL is required"));
+            fixture.ResponseFactory = (request, _) =>
+            {
+                int index = int.Parse(request.RequestUri!.Segments.Last());
+                bool waiting = false;
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StreamContent(new BodyStream(bodies[index], beforeRead: async (position, _) =>
+                    {
+                        if (waiting || position < 150_000) return;
+                        waiting = true;
+                        if (Interlocked.Increment(ref staged) == count) allStaged.TrySetResult(true);
+                        await release.Task;
+                    }))
+                };
+            };
+            Task[] reads = Enumerable.Range(0, count).Select(async index =>
+            {
+                using DownloadResult result = fixture.CreateResult(index);
+                await fixture.DownloadAsync(result);
+                Assert.Equal(expected[index], ReadAll(result.DataStream));
+            }).ToArray();
+            try
+            {
+                Assert.Same(allStaged.Task, await Task.WhenAny(allStaged.Task, Task.Delay(TimeSpan.FromSeconds(5))));
+                Assert.Equal(count, staged);
+                Assert.True(fixture.Manager.SmallPoolInUseSize >= count * 150_000L);
+            }
+            finally
+            {
+                release.TrySetResult(true);
+                await Task.WhenAll(reads);
+            }
+
+            Assert.Equal(count, fixture.RequestCount);
+            Assert.Equal(0, fixture.Manager.SmallPoolInUseSize);
+        }
+
+        private static byte[] Payload(int length, int seed = 42)
         {
             byte[] payload = new byte[length];
-            new Random(42).NextBytes(payload);
+            new Random(seed).NextBytes(payload);
             return payload;
         }
 
@@ -233,7 +386,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
             private readonly Mock<ICloudFetchMemoryBufferManager> _memory = new();
             private int _requestCount;
 
-            public DownloadFixture(Func<int, Stream> response, long? contentLength = null, bool compressed = true, int retryDelayMs = 1)
+            public DownloadFixture(Func<int, Stream> response, long? contentLength = null, bool compressed = true, int retryDelayMs = 1, bool stragglerEnabled = false, bool useFallbackManager = false)
             {
                 _response = response;
                 _contentLength = contentLength;
@@ -241,21 +394,29 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
                 var tracer = new Mock<IHiveServer2Statement>();
                 tracer.Setup(statement => statement.Trace).Returns(new ActivityTrace("CloudFetchBufferTests"));
                 _downloader = new CloudFetchDownloader(tracer.Object, _downloads, _results, _memory.Object,
-                    _client, new Mock<ICloudFetchResultFetcher>().Object, new CloudFetchConfiguration
+                    _client, Fetcher.Object, new CloudFetchConfiguration
                     {
                         IsLz4Compressed = compressed,
                         ParallelDownloads = 3,
                         MaxRetries = 2,
                         RetryDelayMs = retryDelayMs,
-                        MemoryStreamManager = Manager,
+                        MemoryStreamManager = useFallbackManager ? null : Manager,
+                        StragglerMitigationConfig = new CloudFetchStragglerMitigationConfig(enabled: stragglerEnabled),
                         Lz4BufferPool = ArrayPool<byte>.Create(4 * 1024 * 1024, 10)
                     });
+                if (useFallbackManager)
+                {
+                    Manager = (RecyclableMemoryStreamManager)typeof(CloudFetchDownloader)
+                        .GetField("_memoryStreamManager", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(_downloader)!;
+                }
             }
 
-            public RecyclableMemoryStreamManager Manager { get; } = new();
+            public RecyclableMemoryStreamManager Manager { get; } = DatabricksDatabase.CreateMemoryStreamManager();
+            public Mock<ICloudFetchResultFetcher> Fetcher { get; } = new();
+            public Func<HttpRequestMessage, int, HttpResponseMessage>? ResponseFactory { get; set; }
             public int RequestCount => _requestCount;
 
-            public DownloadResult CreateResult() => new(0, "https://test.invalid/chunk", 0, 1, 300_000,
+            public DownloadResult CreateResult(int index = 0, string? url = null) => new(index, url ?? $"https://test.invalid/chunk/{index}", index, 1, 300_000,
                 DateTime.UtcNow.AddHours(1), _memory.Object);
 
             public async Task DownloadAsync(DownloadResult result, CancellationToken cancellationToken = default)
@@ -265,11 +426,23 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
                 await task;
             }
 
+            public CancellationToken CancelStraggler()
+            {
+                var detector = typeof(CloudFetchDownloader).GetField("_stragglerDetector", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(_downloader)!;
+                var sources = (ConcurrentDictionary<long, CancellationTokenSource>)typeof(StragglerDownloadDetector)
+                    .GetField("_perFileDownloadCancellationTokens", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(detector)!;
+                CancellationToken token = sources[0].Token;
+                sources[0].Cancel();
+                return token;
+            }
+
             protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
             {
+                int attempt = Interlocked.Increment(ref _requestCount);
+                if (ResponseFactory != null) return Task.FromResult(ResponseFactory(request, attempt));
                 var response = new HttpResponseMessage(HttpStatusCode.OK)
                 {
-                    Content = new StreamContent(_response(Interlocked.Increment(ref _requestCount)))
+                    Content = new StreamContent(_response(attempt))
                 };
                 response.Content.Headers.ContentLength = _contentLength;
                 return Task.FromResult(response);
@@ -294,14 +467,22 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
             private readonly int _cancelAfter;
             private readonly CancellationTokenSource? _cancellation;
             private bool _throwOnDispose;
+            private readonly Exception? _readFailure;
+            private readonly Func<long, CancellationToken, Task>? _beforeRead;
+            private Action? _onDispose;
 
-            public BodyStream(byte[] data, int failAfter = int.MaxValue, int cancelAfter = int.MaxValue, CancellationTokenSource? cancellation = null, bool throwOnDispose = false)
+            public BodyStream(byte[] data, int failAfter = int.MaxValue, int cancelAfter = int.MaxValue,
+                CancellationTokenSource? cancellation = null, bool throwOnDispose = false, Exception? readFailure = null,
+                Func<long, CancellationToken, Task>? beforeRead = null, Action? onDispose = null)
             {
                 _source = new MemoryStream(data);
                 _failAfter = failAfter;
                 _cancelAfter = cancelAfter;
                 _cancellation = cancellation;
                 _throwOnDispose = throwOnDispose;
+                _readFailure = readFailure;
+                _beforeRead = beforeRead;
+                _onDispose = onDispose;
             }
 
             public override bool CanRead => true;
@@ -310,16 +491,18 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
             public override long Length => throw new NotSupportedException();
             public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
             public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (_source.Position >= _failAfter) throw new IOException("Connection lost during body read");
+                if (_beforeRead != null) await _beforeRead(_source.Position, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (_source.Position >= _failAfter) throw _readFailure ?? new IOException("Connection lost during body read");
                 if (_source.Position >= _cancelAfter)
                 {
                     _cancellation!.Cancel();
                     cancellationToken.ThrowIfCancellationRequested();
                 }
-                return _source.ReadAsync(buffer, offset, Math.Min(count, 8191), cancellationToken);
+                return await _source.ReadAsync(buffer, offset, Math.Min(count, 8191), cancellationToken);
             }
             public override void Flush() => throw new NotSupportedException();
             public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
@@ -329,6 +512,9 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
             {
                 if (disposing) _source.Dispose();
                 base.Dispose(disposing);
+                Action? onDispose = _onDispose;
+                _onDispose = null;
+                if (disposing) onDispose?.Invoke();
                 if (disposing && _throwOnDispose)
                 {
                     _throwOnDispose = false;

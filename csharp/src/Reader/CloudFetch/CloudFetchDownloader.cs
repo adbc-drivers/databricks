@@ -45,6 +45,8 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
     internal sealed class CloudFetchDownloader : ICloudFetchDownloader
     {
         private const int CopyBufferSize = 81920;
+        internal const int MaximumStagingGrowthBytes = 8 * 1024 * 1024;
+        private const long MaximumStagingLengthHint = 1024L * 1024 * 1024;
 
         private readonly IActivityTracer _activityTracer;
         private readonly BlockingCollection<IDownloadResult> _downloadQueue;
@@ -114,7 +116,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
             _maxUrlRefreshAttempts = config.MaxUrlRefreshAttempts;
             _urlExpirationBufferSeconds = config.UrlExpirationBufferSeconds;
             _timeoutMinutes = config.TimeoutMinutes;
-            _memoryStreamManager = config.MemoryStreamManager;
+            _memoryStreamManager = config.MemoryStreamManager ?? (_isLz4Compressed ? DatabricksDatabase.CreateMemoryStreamManager() : null);
             _lz4BufferPool = config.Lz4BufferPool;
             _downloadSemaphore = new SemaphoreSlim(_maxParallelDownloads, _maxParallelDownloads);
             _isCompleted = false;
@@ -171,7 +173,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
             _maxUrlRefreshAttempts = CloudFetchConfiguration.DefaultMaxUrlRefreshAttempts;
             _urlExpirationBufferSeconds = CloudFetchConfiguration.DefaultUrlExpirationBufferSeconds;
             _timeoutMinutes = CloudFetchConfiguration.DefaultTimeoutMinutes;
-            _memoryStreamManager = null;
+            _memoryStreamManager = _isLz4Compressed ? DatabricksDatabase.CreateMemoryStreamManager() : null;
             _lz4BufferPool = null;
             _downloadSemaphore = new SemaphoreSlim(_maxParallelDownloads, _maxParallelDownloads);
             _isCompleted = false;
@@ -556,8 +558,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                 string url = downloadResult.FileUrl;
                 string sanitizedUrl = SanitizeUrl(downloadResult.FileUrl);
                 byte[]? fileData = null;
-                // Use connection resources when provided, otherwise create a fallback manager.
-                var memoryStreamManager = _isLz4Compressed ? _memoryStreamManager ?? new RecyclableMemoryStreamManager() : null;
+                var memoryStreamManager = _memoryStreamManager;
                 RecyclableMemoryStream? compressedData = null;
                 bool downloaded = false;
 
@@ -719,15 +720,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                                     {
                                         downloaded = false;
                                         compressedData = memoryStreamManager!.GetStream();
-#if NET8_0_OR_GREATER
-                                        int bytesRead;
-                                        while ((bytesRead = await contentStream.ReadAsync(compressedData.GetMemory(), bodyTimeoutCts.Token).ConfigureAwait(false)) != 0)
-                                        {
-                                            compressedData.Advance(bytesRead);
-                                        }
-#else
-                                        await contentStream.CopyToAsync(compressedData, CopyBufferSize, bodyTimeoutCts.Token).ConfigureAwait(false);
-#endif
+                                        await ReadCompressedResponseBodyAsync(contentStream, compressedData, contentLength, bodyTimeoutCts.Token).ConfigureAwait(false);
                                         compressedData.Position = 0;
                                     }
                                     else
@@ -944,6 +937,54 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                     compressedData?.Dispose();
                 }
             }, activityName: "DownloadFile");
+        }
+
+        internal static async Task ReadCompressedResponseBodyAsync(
+            Stream contentStream, RecyclableMemoryStream destination, long? contentLength, CancellationToken cancellationToken)
+        {
+            byte[] probe = new byte[1];
+#if !NET8_0_OR_GREATER
+            byte[] copyBuffer = ArrayPool<byte>.Shared.Rent(CopyBufferSize);
+            try
+            {
+#endif
+                while (true)
+                {
+                    long available = destination.Capacity64 - destination.Position;
+                    if (available == 0)
+                    {
+                        // Probe before growing: exact-block EOF must not rent another block.
+                        if (await contentStream.ReadAsync(probe, 0, 1, cancellationToken).ConfigureAwait(false) == 0) break;
+
+                        // RMS 3.0.1 resizes its block-reference list to exact capacity. Grow from
+                        // observed bytes, with at most 8 MiB headroom. A valid length hint only
+                        // reduces this growth; it never triggers an eager response-sized rental.
+                        long capacity = destination.Capacity64;
+                        long growth = Math.Min(capacity, MaximumStagingGrowthBytes);
+                        if (contentLength > capacity && contentLength <= MaximumStagingLengthHint)
+                            growth = Math.Min(growth, contentLength.Value - capacity);
+                        destination.Capacity64 = checked(capacity + growth);
+                        destination.WriteByte(probe[0]);
+                        continue;
+                    }
+#if NET8_0_OR_GREATER
+                    int bytesRead = await contentStream.ReadAsync(destination.GetMemory(), cancellationToken).ConfigureAwait(false);
+                    if (bytesRead == 0) break;
+                    destination.Advance(bytesRead);
+#else
+                    int bytesRead = await contentStream.ReadAsync(copyBuffer, 0,
+                        (int)Math.Min(available, copyBuffer.Length), cancellationToken).ConfigureAwait(false);
+                    if (bytesRead == 0) break;
+                    destination.Write(copyBuffer, 0, bytesRead);
+#endif
+                }
+#if !NET8_0_OR_GREATER
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(copyBuffer, clearArray: true);
+            }
+#endif
         }
 
         /// <summary>

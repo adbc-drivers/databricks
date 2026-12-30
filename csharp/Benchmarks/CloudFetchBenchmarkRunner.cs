@@ -39,6 +39,13 @@ namespace Apache.Arrow.Adbc.Benchmarks
     {
         public static void Main(string[] args)
         {
+#if NET8_0_OR_GREATER
+            if (args.Length > 0 && args[0] == "--staging-growth")
+            {
+                CloudFetchStagingBenchmark.Run(args);
+                return;
+            }
+#endif
 #if NET472
             // Enable TLS 1.2/1.3 for .NET Framework 4.7.2 (required for modern HTTPS endpoints)
             ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | (SecurityProtocolType)3072; // 3072 = Tls13

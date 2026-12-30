@@ -106,6 +106,36 @@ WorkloadResult   1: 1 op, 8752445353.00 ns, 8.7524 s/op
 
 ---
 
+## Staging growth microbenchmark (.NET 8)
+
+This credential-free benchmark compares the old bare `GetStream()` read loop with
+`CloudFetchDownloader.ReadCompressedResponseBodyAsync`. Both arms use the same
+64 MiB small-pool retention threshold and a synchronous generated response body;
+network transfer, compression and decoding are excluded. Run each sample in a fresh process:
+
+```bash
+dotnet build csharp/Benchmarks/DatabricksBenchmarks.csproj -c Release -f net8.0
+dotnet run --project csharp/Benchmarks/DatabricksBenchmarks.csproj -c Release -f net8.0 --no-build -- --staging-growth bare 1024
+dotnet run --project csharp/Benchmarks/DatabricksBenchmarks.csproj -c Release -f net8.0 --no-build -- --staging-growth bounded 1024
+```
+
+Linux x64, .NET 8.0.33, RecyclableMemoryStream 3.0.1, 128 KiB blocks;
+medians of three fresh Release processes per arm, alternating order:
+
+| Body | Allocated MiB, bare → bounded | Reference-array payload MiB, bare → bounded | Staging ms, bare → bounded |
+| --- | ---: | ---: | ---: |
+| 20 MiB | 20.11 → 19.88 | 0.0995 → 0.0032 | 10.52 → 11.23 |
+| 1023 MiB | 1278.97 → 1027.10 | 255.59 → 4.03 | 464.92 → 412.04 |
+| 1024 MiB | 1280.47 → 1028.10 | 256.09 → 4.03 | 469.07 → 411.47 |
+
+Allocation counters exclude initial stream setup, including its first 128 KiB block.
+Reference-array payload sums observed backing-array capacity changes, excluding array headers. At 1 GiB, changes fall from 8191 to 133 and
+exact-boundary EOF slack falls from 128 KiB to zero; both arms drain to 64 MiB
+free and zero in-use pooled bytes. Unknown or misleading lengths can leave up to
+8 MiB staging headroom. The capped growth still has quadratic reference-array
+work asymptotically, with a much smaller constant. These cold-process staging
+measurements do not establish live query latency or whole-driver RSS improvements.
+
 ## CI/CD Automation
 
 ### Overview

@@ -54,12 +54,23 @@ namespace AdbcDrivers.Databricks
         readonly IReadOnlyDictionary<string, string> properties;
 
         /// <summary>
-        /// RecyclableMemoryStreamManager for LZ4 decompression output streams.
+        /// RecyclableMemoryStreamManager for compressed staging and LZ4 output streams.
         /// Shared across all connections from this database to enable memory pooling.
         /// This manager is instance-based to allow cleanup when the database is disposed.
         /// </summary>
         internal readonly Microsoft.IO.RecyclableMemoryStreamManager RecyclableMemoryStreamManager =
-            new Microsoft.IO.RecyclableMemoryStreamManager();
+            CreateMemoryStreamManager();
+
+        internal const long MaximumPoolFreeBytes = 64L * 1024 * 1024;
+
+        internal static Microsoft.IO.RecyclableMemoryStreamManager CreateMemoryStreamManager() =>
+            new Microsoft.IO.RecyclableMemoryStreamManager(new Microsoft.IO.RecyclableMemoryStreamManager.Options
+            {
+                // Retain about one default three-download wave. RMS 3.0.1 concurrent returns
+                // can overshoot this threshold by one block per simultaneous return.
+                MaximumSmallPoolFreeBytes = MaximumPoolFreeBytes,
+                MaximumLargePoolFreeBytes = MaximumPoolFreeBytes
+            });
 
         /// <summary>
         /// LZ4 buffer pool for decompression shared across all connections from this database.

@@ -239,7 +239,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
             ValidateProperties();
 
             // Memory pooling
-            _recyclableMemoryStreamManager = memoryStreamManager ?? new Microsoft.IO.RecyclableMemoryStreamManager();
+            _recyclableMemoryStreamManager = memoryStreamManager ?? DatabricksDatabase.CreateMemoryStreamManager();
             _lz4BufferPool = lz4BufferPool ?? System.Buffers.ArrayPool<byte>.Create(maxArrayLength: 4 * 1024 * 1024, maxArraysPerBucket: 10);
 
             // Create or use provided HTTP client
