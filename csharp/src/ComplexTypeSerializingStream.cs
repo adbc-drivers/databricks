@@ -16,6 +16,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -71,6 +72,8 @@ namespace AdbcDrivers.Databricks
     /// </summary>
     internal sealed class ComplexTypeSerializingStream : IArrowArrayStream
     {
+        private const int MaxDepth = 64;
+
         // Use the relaxed encoder so complex-type values are serialized as data, not HTML:
         // a double quote becomes \" (not ") and non-ASCII / < > & are emitted verbatim
         // rather than \uXXXX-escaped. The output is still valid JSON; "unsafe" only refers to
@@ -139,14 +142,138 @@ namespace AdbcDrivers.Databricks
         private static StringArray SerializeToStringArray(IArrowArray array)
         {
             StringArray.Builder builder = new StringArray.Builder();
+            Action<Utf8JsonWriter, int> writeValue = CreateValueWriter(array);
+            using MemoryStream buffer = new MemoryStream();
+            using Utf8JsonWriter writer = new Utf8JsonWriter(buffer, new JsonWriterOptions
+            {
+                Encoder = JsonOptions.Encoder,
+                MaxDepth = MaxDepth,
+            });
             for (int i = 0; i < array.Length; i++)
             {
                 if (array.IsNull(i))
                     builder.AppendNull();
                 else
-                    builder.Append(JsonSerializer.Serialize(ToObject(array, i), JsonOptions));
+                {
+                    buffer.SetLength(0);
+                    writer.Reset(buffer);
+                    writeValue(writer, i);
+                    writer.Flush();
+                    builder.Append(new ReadOnlySpan<byte>(buffer.GetBuffer(), 0, checked((int)buffer.Length)));
+                }
             }
             return builder.Build();
+        }
+
+        private static Action<Utf8JsonWriter, int> CreateValueWriter(IArrowArray array)
+        {
+            Action<Utf8JsonWriter, int> writeValue = array switch
+            {
+                ListArray list => CreateListWriter(list),
+                StructArray structure => CreateStructWriter(structure),
+                BooleanArray values => (writer, index) => writer.WriteBooleanValue(values.GetValue(index)!.Value),
+                Int8Array values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
+                Int16Array values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
+                Int32Array values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
+                Int64Array values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
+                UInt8Array values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
+                UInt16Array values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
+                UInt32Array values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
+                UInt64Array values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
+                FloatArray values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
+                DoubleArray values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
+                StringArray values => (writer, index) => writer.WriteStringValue(values.GetString(index)),
+                BinaryArray values => (writer, index) => writer.WriteBase64StringValue(values.GetBytes(index)),
+                Decimal128Array values => (writer, index) => writer.WriteRawValue(values.GetString(index)!),
+                Decimal256Array values => (writer, index) => writer.WriteRawValue(values.GetString(index)!),
+                Date32Array values => (writer, index) => writer.WriteStringValue(values.GetDateTime(index)?.ToString("yyyy-MM-dd")),
+                _ => (writer, index) => JsonSerializer.Serialize(writer, ToObject(array, index), JsonOptions),
+            };
+            return (writer, index) =>
+            {
+                ValidateDepth(writer);
+                if (array.IsNull(index))
+                    writer.WriteNullValue();
+                else
+                    writeValue(writer, index);
+            };
+        }
+
+        private static Action<Utf8JsonWriter, int> CreateListWriter(ListArray array)
+        {
+            if (array.Values is StructArray entries && IsMapStruct(entries))
+                return CreateMapWriter(array, entries);
+
+            Action<Utf8JsonWriter, int> writeElement = CreateValueWriter(array.Values);
+            return (writer, index) =>
+            {
+                writer.WriteStartArray();
+                int end = array.ValueOffsets[index + 1];
+                for (int element = array.ValueOffsets[index]; element < end; element++)
+                    writeElement(writer, element);
+                writer.WriteEndArray();
+            };
+        }
+
+        private static Action<Utf8JsonWriter, int> CreateMapWriter(ListArray array, StructArray entries)
+        {
+            IArrowArray keys = entries.Fields[0];
+            Action<Utf8JsonWriter, int> writeElement = CreateValueWriter(entries.Fields[1]);
+            List<KeyValuePair<string, int>> sorted = new List<KeyValuePair<string, int>>();
+            Comparer<KeyValuePair<string, int>> comparer = Comparer<KeyValuePair<string, int>>.Create((left, right) =>
+            {
+                int comparison = Comparer<string>.Default.Compare(left.Key, right.Key);
+                return comparison != 0 ? comparison : left.Value.CompareTo(right.Value);
+            });
+            return (writer, index) =>
+            {
+                sorted.Clear();
+                int end = array.ValueOffsets[index + 1];
+                for (int element = array.ValueOffsets[index]; element < end; element++)
+                    sorted.Add(new KeyValuePair<string, int>(ToObject(keys, element)?.ToString() ?? "null", element));
+                sorted.Sort(comparer);
+
+                writer.WriteStartObject();
+                for (int element = 0; element < sorted.Count; element++)
+                {
+                    string key = sorted[element].Key;
+                    while (element + 1 < sorted.Count && Comparer<string>.Default.Compare(key, sorted[element + 1].Key) == 0)
+                        element++;
+                    writer.WritePropertyName(key);
+                    writeElement(writer, sorted[element].Value);
+                }
+                writer.WriteEndObject();
+            };
+        }
+
+        private static Action<Utf8JsonWriter, int> CreateStructWriter(StructArray array)
+        {
+            StructType type = (StructType)array.Data.DataType;
+            Dictionary<string, int> fieldIndices = new Dictionary<string, int>();
+            for (int field = 0; field < type.Fields.Count; field++)
+                fieldIndices[type.Fields[field].Name] = field;
+
+            List<(JsonEncodedText Name, Action<Utf8JsonWriter, int> Write)> fields =
+                new List<(JsonEncodedText, Action<Utf8JsonWriter, int>)>(fieldIndices.Count);
+            foreach (KeyValuePair<string, int> field in fieldIndices)
+                fields.Add((JsonEncodedText.Encode(field.Key, JsonOptions.Encoder), CreateValueWriter(array.Fields[field.Value])));
+
+            return (writer, index) =>
+            {
+                writer.WriteStartObject();
+                foreach ((JsonEncodedText name, Action<Utf8JsonWriter, int> write) in fields)
+                {
+                    writer.WritePropertyName(name);
+                    write(writer, index);
+                }
+                writer.WriteEndObject();
+            };
+        }
+
+        private static void ValidateDepth(Utf8JsonWriter writer)
+        {
+            if (writer.CurrentDepth >= MaxDepth)
+                throw new JsonException($"The object depth exceeds the maximum allowed depth of {MaxDepth}.");
         }
 
         /// <summary>

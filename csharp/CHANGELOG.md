@@ -20,6 +20,10 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 
 ## [Unreleased]
 
+### Performance
+
+- Reduce CPU use and allocations when returning complex values as JSON strings.
+
 ## [1.2.0] - 2026-12-15
 
 ### Added
