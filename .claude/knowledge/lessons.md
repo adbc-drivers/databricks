@@ -1,6 +1,6 @@
 # Lessons
 
-<!-- distilled-through: 2026-12-15 -->
+<!-- distilled-through: 2026-12-30 -->
 
 ## SEA metadata [lang=csharp]
 - L-0001 (1×, #593): On SEA a match-all catalog `%`/`*` means all catalogs only when escape_pattern_wildcards is off; with escaping on, treat it literally (empty result), as Thrift does.
@@ -90,6 +90,7 @@
 - L-0114 (1×, #661): Start any globally-registered listener or disposable as the final constructor step, after all code that can throw, since a throwing constructor is never disposed and the registration leaks.
 - L-0115 (1×, #661): With a tracing helper that sets span status Error only when its lambda throws, explicitly SetStatus(Error) on a caught-and-swallowed real failure and catch expected cancellation inside the lambda, so a swallowed error isn't reported Ok nor a normal cancel reported Error.
 - L-0116 (1×, #844): Stamp a statement's lifecycle telemetry events (close, cancel) with the same internal-vs-application classification flag its execute event carries, or they misattribute driver-internal statements as application calls.
+- L-0118 (1×, #862): On .NET Framework set HttpClient ExpectContinue=false explicitly: the unset default falls back to the shared per-host ServicePointManager.Expect100Continue (true), stalling POST-with-body up to 350ms, and another client on the same host can silently mask or change it.
 
 ## Result contract [lang=csharp]
 - L-0062 [all] (1×, #700): A flag that changes an existing column's Arrow wire type is a breaking change: default it off (opt-in), like the sibling flags and the ODBC/JDBC drivers.
