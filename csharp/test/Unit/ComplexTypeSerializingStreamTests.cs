@@ -205,6 +205,21 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 new HalfFloatArray.Builder().Append((Half)0.33325f).AppendNull().Append((Half)(-0.0f)).Build(),
                 new DayTimeIntervalArray.Builder().Append(new DayTimeInterval(3, 1234)).AppendNull().Append(new DayTimeInterval(-1, -5)).Build(),
                 new MonthDayNanosecondIntervalArray.Builder().Append(new MonthDayNanosecondInterval(2, 3, 456)).AppendNull().Append(new MonthDayNanosecondInterval(-1, 0, -1)).Build(),
+                new SparseUnionArray(
+                    new UnionType(new[]
+                    {
+                        new Field("string", StringType.Default, true),
+                        new Field("int", Int32Type.Default, true),
+                    }, new[] { 0, 1 }, UnionMode.Sparse),
+                    3,
+                    new IArrowArray[]
+                    {
+                        new StringArray.Builder().Append("x").Append("y").Append("z").Build(),
+                        new Int32Array.Builder().Append(1).Append(2).Append(3).Build(),
+                    },
+                    new ArrowBuffer.Builder<byte>().AppendRange(new byte[] { 0, 1, 0 }).Build(),
+                    0,
+                    0),
                 new YearMonthIntervalArray.Builder().Append(new YearMonthInterval(-25)).AppendNull().Append(new YearMonthInterval(0)).Build(),
                 new DurationArray.Builder(DurationType.Microsecond).Append(-123456789L).AppendNull().Append(0).Build(),
                 new NullArray(3),
