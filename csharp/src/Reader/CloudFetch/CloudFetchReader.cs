@@ -48,6 +48,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
         private ICloudFetchDownloadManager? downloadManager;
         private ArrowStreamReader? currentReader;
         private IDownloadResult? currentDownloadResult;
+        private readonly CancellationToken _connectionClosingToken;
 
         // Row count limiting supports two modes:
         // 1. Global limiting (SEA/REST): Uses manifest.TotalRowCount for total expected rows
@@ -76,13 +77,15 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
         /// <param name="downloadManager">The download manager (already initialized and started).</param>
         /// <param name="totalExpectedRows">Total expected rows for global limiting (SEA). Pass 0 to use per-chunk limiting (Thrift).</param>
         /// <param name="failOnRowCountMismatch">Throw when files decode to fewer rows than declared, instead of only reporting it.</param>
+        /// <param name="connectionClosingToken">A token cancelled when the connection closes.</param>
         public CloudFetchReader(
             ITracingStatement statement,
             Schema schema,
             IResponse? response,
             ICloudFetchDownloadManager downloadManager,
             long totalExpectedRows = 0,
-            bool failOnRowCountMismatch = false)
+            bool failOnRowCountMismatch = false,
+            CancellationToken connectionClosingToken = default)
             : base(statement, schema, response, isLz4Compressed: false) // isLz4Compressed handled by download manager
         {
             this.downloadManager = downloadManager ?? throw new ArgumentNullException(nameof(downloadManager));
@@ -92,6 +95,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
             }
             _totalExpectedRows = totalExpectedRows;
             _failOnRowCountMismatch = failOnRowCountMismatch;
+            _connectionClosingToken = connectionClosingToken;
         }
 
         /// <summary>
@@ -159,10 +163,14 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                     {
                         try
                         {
+                            // Let connection close interrupt reader waits without cancelling downloader RPCs.
+                            using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _connectionClosingToken);
                             // Get the next downloaded file
-                            this.currentDownloadResult = await this.downloadManager.GetNextDownloadedFileAsync(cancellationToken);
+                            this.currentDownloadResult = await this.downloadManager.GetNextDownloadedFileAsync(waitCts.Token);
                             if (this.currentDownloadResult == null)
                             {
+                                // A cancelled connection-close wait is not end-of-data.
+                                ThrowIfConnectionClosed();
                                 Activity.Current?.AddEvent("cloudfetch.reader_no_more_files", [
                                     new("rows_read_so_far", _rowsRead),
                                     new("total_expected_rows", _totalExpectedRows),
@@ -188,6 +196,10 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                                 new("chunk_row_count", this.currentDownloadResult.RowCount)
                             ]);
 
+                            await Task.WhenAny(
+                                this.currentDownloadResult.DownloadCompletedTask,
+                                Task.Delay(Timeout.Infinite, waitCts.Token)).ConfigureAwait(false);
+                            ThrowIfConnectionClosed();
                             await this.currentDownloadResult.DownloadCompletedTask;
 
                             // Track bytes downloaded for telemetry
@@ -360,6 +372,12 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                     $"Set {DatabricksParameters.FailOnRowCountMismatch}=false to return the partial result instead.",
                     AdbcStatusCode.InvalidData);
             }
+        }
+
+        private void ThrowIfConnectionClosed()
+        {
+            if (_connectionClosingToken.IsCancellationRequested)
+                throw new AdbcException("The connection was closed while results were being read.", AdbcStatusCode.InvalidState);
         }
 
         protected override void Dispose(bool disposing)
