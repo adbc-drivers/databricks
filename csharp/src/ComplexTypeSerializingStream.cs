@@ -469,8 +469,8 @@ namespace AdbcDrivers.Databricks
         }
 
         /// <summary>
-        /// Wraps a numeric string as a raw JSON number node so <see cref="JsonSerializer"/> emits it
-        /// unquoted (e.g. <c>1</c>, not <c>"1"</c>) with full precision.
+        /// Parses a decimal token as a JSON number node so its original numeric text is retained
+        /// when <see cref="ToObject"/> converts the value to a MAP key string.
         /// </summary>
         private static JsonNode? RawNumber(string? numericText) =>
             numericText == null ? null : JsonNode.Parse(numericText);
