@@ -72,7 +72,7 @@ namespace AdbcDrivers.Databricks
                     ? ParseComplexType(typeText)
                     : StringType.Default;
             }
-            return MapPrimitiveType(typeText);
+            return MapPrimitiveType(typeText, baseType);
         }
 
         /// <summary>
@@ -96,6 +96,11 @@ namespace AdbcDrivers.Databricks
         private static IArrowType MapPrimitiveType(string typeText)
         {
             var baseType = ColumnMetadataHelper.GetBaseTypeName(typeText).ToUpperInvariant();
+            return MapPrimitiveType(typeText, baseType);
+        }
+
+        private static IArrowType MapPrimitiveType(string typeText, string baseType)
+        {
             return baseType switch
             {
                 "BOOLEAN" => BooleanType.Default,

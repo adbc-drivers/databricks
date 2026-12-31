@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+using System;
+using System.Globalization;
 using AdbcDrivers.Databricks;
 using Apache.Arrow.Types;
 using Xunit;
@@ -27,6 +29,46 @@ namespace AdbcDrivers.Databricks.Tests.Unit.StatementExecution
     /// </summary>
     public class ParseComplexTypeTests
     {
+        [Theory]
+        [InlineData("BYTE", typeof(Int8Type))]
+        [InlineData("LONG", typeof(Int64Type))]
+        [InlineData("UNKNOWN(1)", typeof(StringType))]
+        public void MapToArrowType_MapsPrimitiveAliasesAndUnknownTypes(string sqlType, Type expected)
+        {
+            Assert.IsType(expected, ArrowTypeParser.MapToArrowType(sqlType, enableComplexDatatypeSupport: false));
+        }
+
+        [Fact]
+        public void MapToArrowType_DecimalUsesCurrentCulture()
+        {
+            CultureInfo original = CultureInfo.CurrentCulture;
+            try
+            {
+                CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("en-US");
+                var en = Assert.IsType<Decimal128Type>(ArrowTypeParser.MapToArrowType("decimal(18,7)", false));
+                Assert.Equal((18, 7), (en.Precision, en.Scale));
+                CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("tr-TR");
+                var tr = Assert.IsType<Decimal128Type>(ArrowTypeParser.MapToArrowType("decimal(18,7)", false));
+                Assert.Equal((38, 18), (tr.Precision, tr.Scale));
+                CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("en-US");
+                var again = Assert.IsType<Decimal128Type>(ArrowTypeParser.MapToArrowType("decimal(18,7)", false));
+                Assert.Equal((18, 7), (again.Precision, again.Scale));
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = original;
+            }
+        }
+
+        [Theory]
+        [InlineData("DECIMAL(2147483648,2)")]
+        [InlineData("DECIMAL(10,2147483648)")]
+        [InlineData("DECIMAL(2147483648,2) DECIMAL(10,2)")]
+        public void MapToArrowType_DecimalOverflowThrows(string sqlType)
+        {
+            Assert.Throws<OverflowException>(() => ArrowTypeParser.MapToArrowType(sqlType, false));
+        }
+
         [Fact]
         public void Array_OfPrimitive_ReturnsListType()
         {
