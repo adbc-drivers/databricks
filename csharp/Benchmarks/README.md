@@ -160,6 +160,37 @@ counts can represent batches of blocks; discarded bytes are derived from block
 creation and the before/after free-byte balance. Shared-manager counters include
 both staging and output; the main arm uses a byte array rather than pooled staging.
 
+Warm comparison on Linux x64/.NET 8.0.33/RMS 3.0.1, using one byte-identical
+harness DLL across all arms: main `d799f08e`, reviewed shared cap `7b2f39bd`, and
+split-pool fix `fceb2ce1`. Three fresh processes per arm/workload use rotated
+main/reviewed/fixed order; results are medians of each process's four warm cycles.
+The 128 MiB seeded-random payload compresses to 134,225,931 bytes.
+
+| Workload | Arm | Allocated MiB/cycle | New output/shared blocks | New staging blocks | Median ms/cycle |
+| --- | --- | ---: | ---: | ---: | ---: |
+| inline | main | 132.07 | 0 | 0 | 103.08 |
+| inline | reviewed | 196.08 | 512 | 0 | 114.29 |
+| inline | fixed | 132.07 | 0 | 0 | 104.83 |
+| cloudfetch | main | 133.20 | 0 | 0 | 112.86 |
+| cloudfetch | reviewed | 197.44 | 1537 | 0 | 127.68 |
+| cloudfetch | fixed | 69.43 | 0 | 513 | 104.47 |
+
+The reviewed shared cap adds 512 fresh 128 KiB blocks (64 MiB) on every inline
+cycle. The split restores main's zero-new-output-block behavior and allocation
+total. Inline's common 128 MiB owned-array copy comes from the production
+`DecompressLz4` return contract, plus about 4 MiB of existing bookkeeping; input
+compression is outside measurement and verification does not copy the result.
+CloudFetch counters for `reviewed` combine staging and output in one manager.
+
+After warm CloudFetch cycles, main retains 128 MiB of output blocks, reviewed
+retains 64 MiB shared, and fixed retains 128 MiB output plus 64 MiB staging. The
+fix preserves main's existing uncapped output policy and adds a separate finite
+staging threshold; it is not a bound on total idle memory or process RSS. RMS
+3.0.1 concurrent returns can overshoot its small-pool threshold by one block per
+simultaneous return. Timing has only three process samples per cell and is not a
+live-query latency guarantee. These actual-decode measurements replace the
+staging-only microbenchmark as evidence about decoded-output reuse.
+
 ## CI/CD Automation
 
 ### Overview
