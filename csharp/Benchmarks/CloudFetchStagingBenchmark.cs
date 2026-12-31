@@ -46,7 +46,7 @@ namespace Apache.Arrow.Adbc.Benchmarks
                 .CreateDelegate(typeof(Func<Stream, RecyclableMemoryStream, long?, CancellationToken, Task>));
             using var database = new DatabricksDatabase(new Dictionary<string, string>());
             var manager = (RecyclableMemoryStreamManager)typeof(DatabricksDatabase)
-                .GetField("RecyclableMemoryStreamManager", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(database)!;
+                .GetField("CloudFetchStagingStreamManager", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(database)!;
             using var staging = manager.GetStream();
             var blocks = (List<byte[]>)typeof(RecyclableMemoryStream).GetFields(BindingFlags.NonPublic | BindingFlags.Instance)
                 .Single(field => field.FieldType == typeof(List<byte[]>) &&

@@ -64,6 +64,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
         private readonly int _timeoutMinutes;
         private readonly SemaphoreSlim _downloadSemaphore;
         private readonly RecyclableMemoryStreamManager? _memoryStreamManager;
+        private readonly RecyclableMemoryStreamManager? _stagingMemoryStreamManager;
         private readonly ArrayPool<byte>? _lz4BufferPool;
         private Task? _downloadTask;
         private CancellationTokenSource? _cancellationTokenSource;
@@ -116,7 +117,8 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
             _maxUrlRefreshAttempts = config.MaxUrlRefreshAttempts;
             _urlExpirationBufferSeconds = config.UrlExpirationBufferSeconds;
             _timeoutMinutes = config.TimeoutMinutes;
-            _memoryStreamManager = config.MemoryStreamManager ?? (_isLz4Compressed ? DatabricksDatabase.CreateMemoryStreamManager() : null);
+            _memoryStreamManager = config.MemoryStreamManager ?? (_isLz4Compressed ? new RecyclableMemoryStreamManager() : null);
+            _stagingMemoryStreamManager = config.StagingMemoryStreamManager ?? (_isLz4Compressed ? DatabricksDatabase.CreateStagingMemoryStreamManager() : null);
             _lz4BufferPool = config.Lz4BufferPool;
             _downloadSemaphore = new SemaphoreSlim(_maxParallelDownloads, _maxParallelDownloads);
             _isCompleted = false;
@@ -173,7 +175,8 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
             _maxUrlRefreshAttempts = CloudFetchConfiguration.DefaultMaxUrlRefreshAttempts;
             _urlExpirationBufferSeconds = CloudFetchConfiguration.DefaultUrlExpirationBufferSeconds;
             _timeoutMinutes = CloudFetchConfiguration.DefaultTimeoutMinutes;
-            _memoryStreamManager = _isLz4Compressed ? DatabricksDatabase.CreateMemoryStreamManager() : null;
+            _memoryStreamManager = _isLz4Compressed ? new RecyclableMemoryStreamManager() : null;
+            _stagingMemoryStreamManager = _isLz4Compressed ? DatabricksDatabase.CreateStagingMemoryStreamManager() : null;
             _lz4BufferPool = null;
             _downloadSemaphore = new SemaphoreSlim(_maxParallelDownloads, _maxParallelDownloads);
             _isCompleted = false;
@@ -719,7 +722,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                                     if (_isLz4Compressed)
                                     {
                                         downloaded = false;
-                                        compressedData = memoryStreamManager!.GetStream();
+                                        compressedData = _stagingMemoryStreamManager!.GetStream();
                                         await ReadCompressedResponseBodyAsync(contentStream, compressedData, contentLength, bodyTimeoutCts.Token).ConfigureAwait(false);
                                         compressedData.Position = 0;
                                     }

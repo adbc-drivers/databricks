@@ -95,6 +95,7 @@ namespace AdbcDrivers.Databricks.StatementExecution
 
         // Memory pooling (shared across connection)
         private readonly Microsoft.IO.RecyclableMemoryStreamManager _recyclableMemoryStreamManager;
+        internal Microsoft.IO.RecyclableMemoryStreamManager CloudFetchStagingStreamManager { get; }
         private readonly System.Buffers.ArrayPool<byte> _lz4BufferPool;
 
         // Tracing propagation configuration — assigned by ValidateProperties().
@@ -121,8 +122,9 @@ namespace AdbcDrivers.Databricks.StatementExecution
         public StatementExecutionConnection(
             IReadOnlyDictionary<string, string> properties,
             Microsoft.IO.RecyclableMemoryStreamManager? memoryStreamManager = null,
-            System.Buffers.ArrayPool<byte>? lz4BufferPool = null)
-            : this(properties, httpClient: null, memoryStreamManager, lz4BufferPool, ownsHttpClient: true)
+            System.Buffers.ArrayPool<byte>? lz4BufferPool = null,
+            Microsoft.IO.RecyclableMemoryStreamManager? stagingStreamManager = null)
+            : this(properties, httpClient: null, memoryStreamManager, lz4BufferPool, ownsHttpClient: true, stagingStreamManager)
         {
         }
 
@@ -138,8 +140,9 @@ namespace AdbcDrivers.Databricks.StatementExecution
             IReadOnlyDictionary<string, string> properties,
             HttpClient httpClient,
             Microsoft.IO.RecyclableMemoryStreamManager? memoryStreamManager = null,
-            System.Buffers.ArrayPool<byte>? lz4BufferPool = null)
-            : this(properties, httpClient, memoryStreamManager, lz4BufferPool, ownsHttpClient: false)
+            System.Buffers.ArrayPool<byte>? lz4BufferPool = null,
+            Microsoft.IO.RecyclableMemoryStreamManager? stagingStreamManager = null)
+            : this(properties, httpClient, memoryStreamManager, lz4BufferPool, ownsHttpClient: false, stagingStreamManager)
         {
         }
 
@@ -148,7 +151,8 @@ namespace AdbcDrivers.Databricks.StatementExecution
             HttpClient? httpClient,
             Microsoft.IO.RecyclableMemoryStreamManager? memoryStreamManager,
             System.Buffers.ArrayPool<byte>? lz4BufferPool,
-            bool ownsHttpClient)
+            bool ownsHttpClient,
+            Microsoft.IO.RecyclableMemoryStreamManager? stagingStreamManager)
             : base(properties) // Initialize TracingConnection base class
         {
             _properties = properties ?? throw new ArgumentNullException(nameof(properties));
@@ -239,7 +243,8 @@ namespace AdbcDrivers.Databricks.StatementExecution
             ValidateProperties();
 
             // Memory pooling
-            _recyclableMemoryStreamManager = memoryStreamManager ?? DatabricksDatabase.CreateMemoryStreamManager();
+            _recyclableMemoryStreamManager = memoryStreamManager ?? new Microsoft.IO.RecyclableMemoryStreamManager();
+            CloudFetchStagingStreamManager = stagingStreamManager ?? DatabricksDatabase.CreateStagingMemoryStreamManager();
             _lz4BufferPool = lz4BufferPool ?? System.Buffers.ArrayPool<byte>.Create(maxArrayLength: 4 * 1024 * 1024, maxArraysPerBucket: 10);
 
             // Create or use provided HTTP client

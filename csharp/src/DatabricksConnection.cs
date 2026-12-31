@@ -135,11 +135,12 @@ namespace AdbcDrivers.Databricks
         internal TelemetrySessionContext? TelemetrySession => _telemetry.Session;
 
         /// <summary>
-        /// RecyclableMemoryStreamManager for compressed staging and LZ4 output.
+        /// RecyclableMemoryStreamManager for LZ4 decompression output.
         /// If provided by Database, this is shared across all connections for optimal pooling.
         /// If created directly, each connection has its own pool.
         /// </summary>
         internal Microsoft.IO.RecyclableMemoryStreamManager RecyclableMemoryStreamManager { get; }
+        internal Microsoft.IO.RecyclableMemoryStreamManager CloudFetchStagingStreamManager { get; }
 
         /// <summary>
         /// LZ4 buffer pool for decompression.
@@ -156,11 +157,13 @@ namespace AdbcDrivers.Databricks
         internal DatabricksConnection(
             IReadOnlyDictionary<string, string> properties,
             Microsoft.IO.RecyclableMemoryStreamManager? memoryStreamManager,
-            System.Buffers.ArrayPool<byte>? lz4BufferPool)
+            System.Buffers.ArrayPool<byte>? lz4BufferPool,
+            Microsoft.IO.RecyclableMemoryStreamManager? stagingStreamManager = null)
             : base(properties)
         {
             // Use provided manager (from Database) or create new instance (for direct construction)
-            RecyclableMemoryStreamManager = memoryStreamManager ?? DatabricksDatabase.CreateMemoryStreamManager();
+            RecyclableMemoryStreamManager = memoryStreamManager ?? new Microsoft.IO.RecyclableMemoryStreamManager();
+            CloudFetchStagingStreamManager = stagingStreamManager ?? DatabricksDatabase.CreateStagingMemoryStreamManager();
             // Use provided pool (from Database) or create new instance (for direct construction)
             Lz4BufferPool = lz4BufferPool ?? System.Buffers.ArrayPool<byte>.Create(maxArrayLength: 4 * 1024 * 1024, maxArraysPerBucket: 10);
 

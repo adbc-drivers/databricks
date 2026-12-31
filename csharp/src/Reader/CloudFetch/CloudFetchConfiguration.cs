@@ -99,11 +99,17 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
         public Schema Schema { get; set; }
 
         /// <summary>
-        /// RecyclableMemoryStreamManager for compressed staging and LZ4 output streams.
-        /// If not provided, the downloader creates one instance with finite free-pool thresholds.
+        /// RecyclableMemoryStreamManager for LZ4 output streams.
+        /// If not provided, the downloader creates one output manager.
         /// For optimal memory pooling, this should be shared from the connection/database level.
         /// </summary>
         public RecyclableMemoryStreamManager? MemoryStreamManager { get; set; }
+
+        /// <summary>
+        /// Separate compressed staging pool with finite free-pool thresholds.
+        /// Shared from the database/connection, or created once by the downloader.
+        /// </summary>
+        public RecyclableMemoryStreamManager? StagingMemoryStreamManager { get; set; }
 
         /// <summary>
         /// ArrayPool for LZ4 decompression buffers.

@@ -68,6 +68,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
             // Populate LZ4 resources from the connection
             var connection = (DatabricksConnection)statement.Connection;
             config.MemoryStreamManager = connection.RecyclableMemoryStreamManager;
+            config.StagingMemoryStreamManager = connection.CloudFetchStagingStreamManager;
             config.Lz4BufferPool = connection.Lz4BufferPool;
 
             // Create shared resources
@@ -143,7 +144,8 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
             IReadOnlyDictionary<string, string> properties,
             RecyclableMemoryStreamManager memoryStreamManager,
             ArrayPool<byte> lz4BufferPool,
-            ITracingStatement statement)
+            ITracingStatement statement,
+            RecyclableMemoryStreamManager? stagingStreamManager = null)
         {
             if (client == null) throw new ArgumentNullException(nameof(client));
             if (string.IsNullOrEmpty(statementId)) throw new ArgumentNullException(nameof(statementId));
@@ -168,6 +170,7 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
 
             // Populate LZ4 resources
             config.MemoryStreamManager = memoryStreamManager;
+            config.StagingMemoryStreamManager = stagingStreamManager;
             config.Lz4BufferPool = lz4BufferPool;
 
             // Create shared resources

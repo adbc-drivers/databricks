@@ -54,22 +54,26 @@ namespace AdbcDrivers.Databricks
         readonly IReadOnlyDictionary<string, string> properties;
 
         /// <summary>
-        /// RecyclableMemoryStreamManager for compressed staging and LZ4 output streams.
+        /// RecyclableMemoryStreamManager for LZ4 decompression output streams.
         /// Shared across all connections from this database to enable memory pooling.
         /// This manager is instance-based to allow cleanup when the database is disposed.
         /// </summary>
         internal readonly Microsoft.IO.RecyclableMemoryStreamManager RecyclableMemoryStreamManager =
-            CreateMemoryStreamManager();
+            new Microsoft.IO.RecyclableMemoryStreamManager();
 
-        internal const long MaximumPoolFreeBytes = 64L * 1024 * 1024;
+        // Staging retention must not evict decoded output reused by inline results.
+        internal readonly Microsoft.IO.RecyclableMemoryStreamManager CloudFetchStagingStreamManager =
+            CreateStagingMemoryStreamManager();
 
-        internal static Microsoft.IO.RecyclableMemoryStreamManager CreateMemoryStreamManager() =>
+        internal const long MaximumStagingPoolFreeBytes = 64L * 1024 * 1024;
+
+        internal static Microsoft.IO.RecyclableMemoryStreamManager CreateStagingMemoryStreamManager() =>
             new Microsoft.IO.RecyclableMemoryStreamManager(new Microsoft.IO.RecyclableMemoryStreamManager.Options
             {
                 // Retain about one default three-download wave. RMS 3.0.1 concurrent returns
                 // can overshoot this threshold by one block per simultaneous return.
-                MaximumSmallPoolFreeBytes = MaximumPoolFreeBytes,
-                MaximumLargePoolFreeBytes = MaximumPoolFreeBytes
+                MaximumSmallPoolFreeBytes = MaximumStagingPoolFreeBytes,
+                MaximumLargePoolFreeBytes = MaximumStagingPoolFreeBytes
             });
 
         /// <summary>
@@ -122,7 +126,7 @@ namespace AdbcDrivers.Databricks
                 // handler chain.
                 AdbcConnection OpenStatementExecutionConnection(IReadOnlyDictionary<string, string> props) =>
                     OpenOrDispose(
-                        new StatementExecutionConnection(props, this.RecyclableMemoryStreamManager, this.Lz4BufferPool),
+                        new StatementExecutionConnection(props, this.RecyclableMemoryStreamManager, this.Lz4BufferPool, this.CloudFetchStagingStreamManager),
                         seaConnection =>
                         {
                             seaConnection.OpenAsync().Wait();
@@ -135,7 +139,7 @@ namespace AdbcDrivers.Databricks
                 // fails so a fallback to SEA does not leak the failed connection's resources.
                 AdbcConnection OpenThriftConnection(IReadOnlyDictionary<string, string> props) =>
                     OpenOrDispose(
-                        new DatabricksConnection(props, this.RecyclableMemoryStreamManager, this.Lz4BufferPool),
+                        new DatabricksConnection(props, this.RecyclableMemoryStreamManager, this.Lz4BufferPool, this.CloudFetchStagingStreamManager),
                         thriftConnection =>
                         {
                             thriftConnection.OpenAsync().Wait();

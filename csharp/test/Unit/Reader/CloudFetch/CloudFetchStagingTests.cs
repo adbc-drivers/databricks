@@ -18,6 +18,10 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
+using AdbcDrivers.HiveServer2.Spark;
+using AdbcDrivers.Databricks.StatementExecution;
+using K4os.Compression.LZ4.Streams;
 using System.Threading;
 using System.Threading.Tasks;
 using AdbcDrivers.Databricks.Reader.CloudFetch;
@@ -40,7 +44,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
         {
             byte[] expected = new byte[length];
             new Random(27).NextBytes(expected);
-            var manager = DatabricksDatabase.CreateMemoryStreamManager();
+            var manager = DatabricksDatabase.CreateStagingMemoryStreamManager();
             using (var staging = manager.GetStream())
             {
                 using var source = new MemoryStream(expected);
@@ -70,7 +74,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
         {
             byte[] expected = new byte[300_000];
             new Random(7).NextBytes(expected);
-            var manager = DatabricksDatabase.CreateMemoryStreamManager();
+            var manager = DatabricksDatabase.CreateStagingMemoryStreamManager();
             using (var staging = manager.GetStream())
             {
                 using var source = new MemoryStream(expected);
@@ -87,33 +91,88 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
         {
             using var database = new DatabricksDatabase(new Dictionary<string, string>());
             using var other = new DatabricksDatabase(new Dictionary<string, string>());
-            RecyclableMemoryStreamManager manager = database.RecyclableMemoryStreamManager;
-            Assert.NotSame(manager, other.RecyclableMemoryStreamManager);
-            Assert.Equal(DatabricksDatabase.MaximumPoolFreeBytes, manager.Settings.MaximumSmallPoolFreeBytes);
-            Assert.Equal(DatabricksDatabase.MaximumPoolFreeBytes, manager.Settings.MaximumLargePoolFreeBytes);
+            RecyclableMemoryStreamManager manager = database.CloudFetchStagingStreamManager;
+            Assert.NotSame(manager, other.CloudFetchStagingStreamManager);
+            Assert.Equal(DatabricksDatabase.MaximumStagingPoolFreeBytes, manager.Settings.MaximumSmallPoolFreeBytes);
+            Assert.Equal(DatabricksDatabase.MaximumStagingPoolFreeBytes, manager.Settings.MaximumLargePoolFreeBytes);
             RecyclableMemoryStream[] burst = Enumerable.Range(0, 10)
                 .Select(_ => manager.GetStream("burst", 8 * 1024 * 1024)).ToArray();
-            Assert.True(manager.SmallPoolInUseSize > DatabricksDatabase.MaximumPoolFreeBytes);
+            Assert.True(manager.SmallPoolInUseSize > DatabricksDatabase.MaximumStagingPoolFreeBytes);
 
             Parallel.ForEach(burst, stream => stream.Dispose());
 
             Assert.Equal(0, manager.SmallPoolInUseSize);
             Assert.InRange(manager.SmallPoolFreeSize, 1,
-                DatabricksDatabase.MaximumPoolFreeBytes + (burst.Length - 1L) * manager.Settings.BlockSize);
-            Assert.Equal(0, other.RecyclableMemoryStreamManager.SmallPoolFreeSize);
+                DatabricksDatabase.MaximumStagingPoolFreeBytes + (burst.Length - 1L) * manager.Settings.BlockSize);
+            Assert.Equal(0, other.CloudFetchStagingStreamManager.SmallPoolFreeSize);
         }
 
         [Fact]
         public void DatabasePool_SequentialDrainDoesNotExceedIdleBudget()
         {
-            var manager = DatabricksDatabase.CreateMemoryStreamManager();
+            var manager = DatabricksDatabase.CreateStagingMemoryStreamManager();
             RecyclableMemoryStream[] burst = Enumerable.Range(0, 10)
                 .Select(_ => manager.GetStream("burst", 8 * 1024 * 1024)).ToArray();
 
             foreach (RecyclableMemoryStream stream in burst) stream.Dispose();
 
             Assert.Equal(0, manager.SmallPoolInUseSize);
-            Assert.InRange(manager.SmallPoolFreeSize, 1, DatabricksDatabase.MaximumPoolFreeBytes);
+            Assert.InRange(manager.SmallPoolFreeSize, 1, DatabricksDatabase.MaximumStagingPoolFreeBytes);
+        }
+        [Fact]
+        public void SeparateStagingPoolPreservesWarmLargeInlineOutputAcrossConnections()
+        {
+            using var database = new DatabricksDatabase(new Dictionary<string, string>());
+            var properties = new Dictionary<string, string>
+            {
+                [SparkParameters.HostName] = "test.databricks.com",
+                [SparkParameters.Token] = "test-token",
+                [SparkParameters.AccessToken] = "test-access-token",
+                [DatabricksParameters.WarehouseId] = "test-warehouse"
+            };
+            var output = database.RecyclableMemoryStreamManager;
+            var staging = database.CloudFetchStagingStreamManager;
+            Assert.NotSame(output, staging);
+            Assert.Equal(0, output.Settings.MaximumSmallPoolFreeBytes);
+            Assert.Equal(0, output.Settings.MaximumLargePoolFreeBytes);
+            using var thrift = new DatabricksConnection(properties, output, database.Lz4BufferPool, staging);
+            using var otherThrift = new DatabricksConnection(properties, output, database.Lz4BufferPool, staging);
+            using var sea = new StatementExecutionConnection(properties, output, database.Lz4BufferPool, staging);
+            using var otherSea = new StatementExecutionConnection(properties, output, database.Lz4BufferPool, staging);
+            Assert.Same(staging, thrift.CloudFetchStagingStreamManager);
+            Assert.Same(staging, otherThrift.CloudFetchStagingStreamManager);
+            Assert.Same(staging, sea.CloudFetchStagingStreamManager);
+            Assert.Same(staging, otherSea.CloudFetchStagingStreamManager);
+            var seaOutput = (RecyclableMemoryStreamManager)typeof(StatementExecutionConnection)
+                .GetField("_recyclableMemoryStreamManager", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(sea)!;
+            var otherSeaOutput = (RecyclableMemoryStreamManager)typeof(StatementExecutionConnection)
+                .GetField("_recyclableMemoryStreamManager", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(otherSea)!;
+            byte[] expected = Enumerable.Repeat((byte)0x5a, 80 * 1024 * 1024).ToArray();
+            byte[] compressed;
+            using (var encoded = new MemoryStream())
+            {
+                using (Stream encoder = LZ4Stream.Encode(encoded, leaveOpen: true)) encoder.Write(expected, 0, expected.Length);
+                compressed = encoded.ToArray();
+            }
+            Assert.True(Lz4Utilities.DecompressLz4(compressed, output, database.Lz4BufferPool).Span.SequenceEqual(expected));
+            Assert.True(output.SmallPoolFreeSize > DatabricksDatabase.MaximumStagingPoolFreeBytes);
+            long retainedOutput = output.SmallPoolFreeSize;
+            using (staging.GetStream("burst", 80 * 1024 * 1024)) { }
+            Assert.InRange(staging.SmallPoolFreeSize, 1, DatabricksDatabase.MaximumStagingPoolFreeBytes);
+            Assert.Equal(retainedOutput, output.SmallPoolFreeSize);
+            int createdOutputBlocks = 0;
+            output.BlockCreated += (_, _) => createdOutputBlocks++;
+
+            foreach (var connectionOutput in new[] { thrift.RecyclableMemoryStreamManager, otherThrift.RecyclableMemoryStreamManager, seaOutput, otherSeaOutput })
+            {
+                Assert.Same(output, connectionOutput);
+                Assert.True(Lz4Utilities.DecompressLz4(compressed, connectionOutput, database.Lz4BufferPool).Span.SequenceEqual(expected));
+            }
+
+            Assert.Equal(0, createdOutputBlocks);
+            Assert.Equal(retainedOutput, output.SmallPoolFreeSize);
+            Assert.Equal(0, output.SmallPoolInUseSize);
+            Assert.Equal(0, staging.SmallPoolInUseSize);
         }
     }
 }

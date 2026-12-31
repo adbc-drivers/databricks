@@ -40,6 +40,11 @@ namespace Apache.Arrow.Adbc.Benchmarks
         public static void Main(string[] args)
         {
 #if NET8_0_OR_GREATER
+            if (args.Length > 0 && args[0] == "--warm-output")
+            {
+                CloudFetchWarmOutputBenchmark.Run(args);
+                return;
+            }
             if (args.Length > 0 && args[0] == "--staging-growth")
             {
                 CloudFetchStagingBenchmark.Run(args);

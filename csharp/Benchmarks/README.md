@@ -136,6 +136,30 @@ free and zero in-use pooled bytes. Unknown or misleading lengths can leave up to
 work asymptotically, with a much smaller constant. These cold-process staging
 measurements do not establish live query latency or whole-driver RSS improvements.
 
+## Warm decoded-output reuse (.NET 8)
+
+`--warm-output inline|cloudfetch <arm> <source-commit>` measures actual production
+LZ4 decoding of 128 MiB seeded-random bytes through one shared database manager.
+The inline arm calls `Lz4Utilities.DecompressLz4` (used by both SEA and Thrift);
+the CloudFetch arm calls the production body-read and asynchronous decode helpers.
+Every output byte is checked against the original input. Compression/input setup
+is outside measurement; each fresh Release process runs two warmups and four
+measured cycles, recording allocations, block creation/discard events, retention
+and elapsed time. It needs no service credentials.
+
+```bash
+dotnet run --project csharp/Benchmarks/DatabricksBenchmarks.csproj -c Release -f net8.0 -- --warm-output inline fixed <commit>
+dotnet run --project csharp/Benchmarks/DatabricksBenchmarks.csproj -c Release -f net8.0 --no-build -- --warm-output cloudfetch fixed <commit>
+```
+
+For comparisons, build this same benchmark source/dispatch in separate checkouts
+without changing `csharp/src`, and run each built DLL in a fresh process. The
+benchmark records actual output/staging pool policies so an uncapped main arm
+cannot accidentally be compared using the reviewed shared cap. Discard-event
+counts can represent batches of blocks; discarded bytes are derived from block
+creation and the before/after free-byte balance. Shared-manager counters include
+both staging and output; the main arm uses a byte array rather than pooled staging.
+
 ## CI/CD Automation
 
 ### Overview

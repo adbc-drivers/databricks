@@ -179,7 +179,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
             byte[] expected = Payload(300_000);
             byte[] body = Compress(expected);
             using var fixture = new DownloadFixture(_ => new BodyStream(body), useFallbackManager: true);
-            Assert.Equal(DatabricksDatabase.MaximumPoolFreeBytes, fixture.Manager.Settings.MaximumSmallPoolFreeBytes);
+            Assert.Equal(DatabricksDatabase.MaximumStagingPoolFreeBytes, fixture.Manager.Settings.MaximumSmallPoolFreeBytes);
             for (int index = 0; index < 2; index++)
             {
                 using (DownloadResult result = fixture.CreateResult(index))
@@ -400,18 +400,22 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
                         ParallelDownloads = 3,
                         MaxRetries = 2,
                         RetryDelayMs = retryDelayMs,
-                        MemoryStreamManager = useFallbackManager ? null : Manager,
+                        MemoryStreamManager = useFallbackManager ? null : OutputManager,
+                        StagingMemoryStreamManager = useFallbackManager ? null : Manager,
                         StragglerMitigationConfig = new CloudFetchStragglerMitigationConfig(enabled: stragglerEnabled),
                         Lz4BufferPool = ArrayPool<byte>.Create(4 * 1024 * 1024, 10)
                     });
                 if (useFallbackManager)
                 {
                     Manager = (RecyclableMemoryStreamManager)typeof(CloudFetchDownloader)
+                        .GetField("_stagingMemoryStreamManager", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(_downloader)!;
+                    OutputManager = (RecyclableMemoryStreamManager)typeof(CloudFetchDownloader)
                         .GetField("_memoryStreamManager", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(_downloader)!;
                 }
             }
 
-            public RecyclableMemoryStreamManager Manager { get; } = DatabricksDatabase.CreateMemoryStreamManager();
+            public RecyclableMemoryStreamManager Manager { get; } = DatabricksDatabase.CreateStagingMemoryStreamManager();
+            public RecyclableMemoryStreamManager OutputManager { get; } = new();
             public Mock<ICloudFetchResultFetcher> Fetcher { get; } = new();
             public Func<HttpRequestMessage, int, HttpResponseMessage>? ResponseFactory { get; set; }
             public int RequestCount => _requestCount;
@@ -452,6 +456,8 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Reader.CloudFetch
             {
                 if (disposing)
                 {
+                    Assert.Equal(0, Manager.SmallPoolInUseSize);
+                    Assert.Equal(0, OutputManager.SmallPoolInUseSize);
                     _client.Dispose();
                     _downloads.Dispose();
                     _results.Dispose();

@@ -782,7 +782,8 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 _properties,
                 _recyclableMemoryStreamManager,
                 _lz4BufferPool,
-                this); // Pass statement as ITracingStatement (via TracingStatement base class)
+                this,
+                _connection.CloudFetchStagingStreamManager);
         }
 
         /// <summary>
