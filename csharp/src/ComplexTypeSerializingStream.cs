@@ -15,8 +15,10 @@
 */
 
 using System;
+using System.Buffers;
 using System.Collections.Generic;
-using System.IO;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -25,6 +27,7 @@ using System.Threading.Tasks;
 using Apache.Arrow;
 using Apache.Arrow.Adbc.Extensions;
 using Apache.Arrow.Ipc;
+using Apache.Arrow.Memory;
 using Apache.Arrow.Types;
 using AdbcDrivers.Databricks.StatementExecution;
 
@@ -73,6 +76,11 @@ namespace AdbcDrivers.Databricks
     internal sealed class ComplexTypeSerializingStream : IArrowArrayStream
     {
         private const int MaxDepth = 64;
+        private const int MaxRetainedBufferBytes = 1 * 1024 * 1024;
+        // System.Text.Json caps UTF-8 span tokens at 166,666,666 bytes and rents up to 6x input bytes
+        // from ArrayPool when escaping; cap direct UTF-8 at 128 KiB so escape scratch stays <= 1 MiB.
+        private const int MaxUtf8JsonTokenBytes = 166_666_666;
+        internal const int DefaultMaxDirectUtf8Bytes = 128 * 1024;
 
         // Use the relaxed encoder so complex-type values are serialized as data, not HTML:
         // a double quote becomes \" (not ") and non-ASCII / < > & are emitted verbatim
@@ -83,13 +91,34 @@ namespace AdbcDrivers.Databricks
             Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
         };
 
+        private static readonly JsonWriterOptions WriterOptions = new JsonWriterOptions
+        {
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+            MaxDepth = MaxDepth,
+        };
+
         private readonly IArrowArrayStream _inner;
+        private readonly MemoryAllocator _allocator;
+        private readonly int _maxDirectUtf8Bytes;
         private readonly Schema _schema;
         private readonly HashSet<int> _complexColumnIndices;
+        private ArrowUtf8BufferWriter? _utf8Writer;
+        private ArrowBuffer.Builder<byte>? _offsetBuilder;
+        private ArrowBuffer.Builder<byte>? _validityBuilder;
 
         public ComplexTypeSerializingStream(IArrowArrayStream inner)
+            : this(inner, MemoryAllocator.Default.Value, DefaultMaxDirectUtf8Bytes)
+        {
+        }
+
+        internal ComplexTypeSerializingStream(
+            IArrowArrayStream inner,
+            MemoryAllocator allocator,
+            int maxDirectUtf8Bytes = DefaultMaxDirectUtf8Bytes)
         {
             _inner = inner ?? throw new ArgumentNullException(nameof(inner));
+            _allocator = allocator ?? throw new ArgumentNullException(nameof(allocator));
+            _maxDirectUtf8Bytes = Math.Min(Math.Max(0, maxDirectUtf8Bytes), MaxUtf8JsonTokenBytes);
             _complexColumnIndices = DetectComplexColumns(inner.Schema);
             // Flatten complex columns to StringType so the exposed schema matches the
             // string-serialized batches this stream produces. For SEA the inner schema
@@ -119,7 +148,10 @@ namespace AdbcDrivers.Databricks
         {
             RecordBatch? batch = await _inner.ReadNextRecordBatchAsync(cancellationToken).ConfigureAwait(false);
             if (batch == null)
+            {
+                ReleaseScratchBuffers();
                 return null;
+            }
 
             if (_complexColumnIndices.Count == 0)
                 return batch;
@@ -127,71 +159,262 @@ namespace AdbcDrivers.Databricks
             return ConvertComplexColumns(batch);
         }
 
-        public void Dispose() => _inner.Dispose();
+        public void Dispose()
+        {
+            ReleaseScratchBuffers();
+            _inner.Dispose();
+        }
+
+        internal bool HasRetainedScratchState =>
+            _utf8Writer != null || _offsetBuilder != null || _validityBuilder != null;
+
+        internal bool HasRetainedUtf8Writer => _utf8Writer != null;
+
+        private void ReleaseScratchBuffers()
+        {
+            _utf8Writer = null;
+            _offsetBuilder = null;
+            _validityBuilder = null;
+        }
 
         private RecordBatch ConvertComplexColumns(RecordBatch batch)
         {
             IArrowArray[] arrays = new IArrowArray[batch.ColumnCount];
-            for (int i = 0; i < batch.ColumnCount; i++)
+            try
             {
-                arrays[i] = _complexColumnIndices.Contains(i) ? SerializeToStringArray(batch.Column(i)) : batch.Column(i);
+                for (int i = 0; i < batch.ColumnCount; i++)
+                {
+                    arrays[i] = _complexColumnIndices.Contains(i) ? SerializeToStringArray(batch.Column(i)) : batch.Column(i);
+                }
+                return new RecordBatch(_schema, arrays, batch.Length);
             }
-            return new RecordBatch(_schema, arrays, batch.Length);
+            catch
+            {
+                for (int i = 0; i < arrays.Length; i++)
+                {
+                    if (_complexColumnIndices.Contains(i))
+                    {
+                        arrays[i]?.Dispose();
+                    }
+                }
+                throw;
+            }
         }
 
-        private static StringArray SerializeToStringArray(IArrowArray array)
+        private StringArray SerializeToStringArray(IArrowArray array)
         {
-            StringArray.Builder builder = new StringArray.Builder();
-            Action<Utf8JsonWriter, int> writeValue = CreateValueWriter(array);
-            using MemoryStream buffer = new MemoryStream();
-            using Utf8JsonWriter writer = new Utf8JsonWriter(buffer, new JsonWriterOptions
+            int length = array.Length;
+            int offsetByteLength = checked((length + 1) * sizeof(int));
+            if (length == 0)
             {
-                Encoder = JsonOptions.Encoder,
-                MaxDepth = MaxDepth,
-            });
-            for (int i = 0; i < array.Length; i++)
-            {
-                if (array.IsNull(i))
-                    builder.AppendNull();
-                else
+                ArrowBuffer emptyOffsets = new ArrowBuffer.Builder<int>(1).Append(0).Build(_allocator);
+                try
                 {
-                    buffer.SetLength(0);
-                    writer.Reset(buffer);
-                    writeValue(writer, i);
-                    writer.Flush();
-                    builder.Append(new ReadOnlySpan<byte>(buffer.GetBuffer(), 0, checked((int)buffer.Length)));
+                    return new StringArray(0, emptyOffsets, ArrowBuffer.Empty, ArrowBuffer.Empty, 0, 0);
+                }
+                catch
+                {
+                    emptyOffsets.Dispose();
+                    throw;
                 }
             }
-            return builder.Build();
+
+            int knownNullCount = array.NullCount;
+            if (knownNullCount == length)
+            {
+                int allNullBitmapByteLength = (length + 7) >> 3;
+                int allNullOffsetPaddedLength = checked((offsetByteLength + 63) & ~63);
+                int allNullBitmapPaddedLength = checked((allNullBitmapByteLength + 63) & ~63);
+                ArrowBuffer allNullOffsets = ArrowBuffer.Empty;
+                ArrowBuffer allNullValidity = ArrowBuffer.Empty;
+                try
+                {
+                    allNullOffsets = BuildZeroedBuffer(ref _offsetBuilder, allNullOffsetPaddedLength, _allocator);
+                    allNullValidity = BuildZeroedBuffer(ref _validityBuilder, allNullBitmapPaddedLength, _allocator);
+                    return new StringArray(length, allNullOffsets, ArrowBuffer.Empty, allNullValidity, length, 0);
+                }
+                catch
+                {
+                    allNullValidity.Dispose();
+                    allNullOffsets.Dispose();
+                    throw;
+                }
+            }
+
+            Action<Utf8JsonWriter, int> writeValue = CreateValueWriter(array, _maxDirectUtf8Bytes, checkNull: false);
+
+            bool mayHaveNulls = knownNullCount != 0;
+            int bitmapByteLength = mayHaveNulls ? ((length + 7) >> 3) : 0;
+            int offsetPaddedLength = checked((offsetByteLength + 63) & ~63);
+            int bitmapPaddedLength = mayHaveNulls ? checked((bitmapByteLength + 63) & ~63) : 0;
+
+            ArrowUtf8BufferWriter? bufferWriter = null;
+            ArrowBuffer.Builder<byte>? offsetBuilder = null;
+            ArrowBuffer.Builder<byte>? validityBuilder = null;
+            ArrowBuffer offsetsBuffer = ArrowBuffer.Empty;
+            ArrowBuffer dataBuffer = ArrowBuffer.Empty;
+            ArrowBuffer validityBuffer = ArrowBuffer.Empty;
+            try
+            {
+                // Retained builders are cleared once in finally, so on entry they are already zeroed with Length == 0.
+                bufferWriter = _utf8Writer ?? (_utf8Writer = new ArrowUtf8BufferWriter());
+
+                offsetBuilder = _offsetBuilder ?? (_offsetBuilder = new ArrowBuffer.Builder<byte>());
+                if (offsetBuilder.Capacity < offsetPaddedLength)
+                    offsetBuilder.Reserve(offsetPaddedLength);
+
+                if (mayHaveNulls)
+                {
+                    validityBuilder = _validityBuilder ?? (_validityBuilder = new ArrowBuffer.Builder<byte>());
+                    if (validityBuilder.Capacity < bitmapPaddedLength)
+                        validityBuilder.Reserve(bitmapPaddedLength);
+                }
+
+                int nullCount = 0;
+                using (Utf8JsonWriter writer = new Utf8JsonWriter(bufferWriter, WriterOptions))
+                {
+                    Span<int> offsets = MemoryMarshal.Cast<byte, int>(offsetBuilder.Span.Slice(0, offsetByteLength));
+                    offsets[0] = 0;
+
+                    if (!mayHaveNulls)
+                    {
+                        for (int i = 0; i < length; i++)
+                        {
+                            if (i > 0)
+                                writer.Reset();
+                            writeValue(writer, i);
+                            writer.Flush();
+                            offsets[i + 1] = bufferWriter.WrittenCount;
+                        }
+                    }
+                    else
+                    {
+                        Span<byte> validitySpan = validityBuilder!.Span.Slice(0, bitmapByteLength);
+                        bool writerUsed = false;
+                        for (int i = 0; i < length; i++)
+                        {
+                            if (array.IsNull(i))
+                            {
+                                nullCount++;
+                                offsets[i + 1] = bufferWriter.WrittenCount;
+                            }
+                            else
+                            {
+                                validitySpan[i >> 3] |= (byte)(1 << (i & 7));
+                                if (writerUsed)
+                                    writer.Reset();
+                                else
+                                    writerUsed = true;
+                                writeValue(writer, i);
+                                writer.Flush();
+                                offsets[i + 1] = bufferWriter.WrittenCount;
+                            }
+                        }
+                    }
+                }
+
+                if (offsetPaddedLength > offsetByteLength)
+                    offsetBuilder.Span.Slice(offsetByteLength, offsetPaddedLength - offsetByteLength).Clear();
+                offsetBuilder.Resize(offsetPaddedLength);
+
+                offsetsBuffer = offsetBuilder.Build(_allocator);
+                dataBuffer = bufferWriter.BuildBuffer(_allocator);
+                if (nullCount > 0)
+                {
+                    validityBuilder!.Resize(bitmapPaddedLength);
+                    validityBuffer = validityBuilder.Build(_allocator);
+                }
+
+                return new StringArray(length, offsetsBuffer, dataBuffer, validityBuffer, nullCount, 0);
+            }
+            catch
+            {
+                validityBuffer.Dispose();
+                dataBuffer.Dispose();
+                offsetsBuffer.Dispose();
+                throw;
+            }
+            finally
+            {
+                TrimScratch(ref _offsetBuilder, offsetBuilder);
+                if (bufferWriter != null)
+                {
+                    if (bufferWriter.Capacity > MaxRetainedBufferBytes)
+                    {
+                        bufferWriter.ReleaseSpillBuffer();
+                        _utf8Writer = null;
+                    }
+                    else
+                    {
+                        bufferWriter.Clear();
+                    }
+                }
+                TrimScratch(ref _validityBuilder, validityBuilder);
+            }
         }
 
-        private static Action<Utf8JsonWriter, int> CreateValueWriter(IArrowArray array)
+        private static void TrimScratch(ref ArrowBuffer.Builder<byte>? field, ArrowBuffer.Builder<byte>? used)
+        {
+            if (used == null)
+                return;
+            if (used.Capacity > MaxRetainedBufferBytes)
+                field = null;
+            else
+                used.Clear();
+        }
+
+        private static ArrowBuffer BuildZeroedBuffer(ref ArrowBuffer.Builder<byte>? scratch, int paddedLength, MemoryAllocator allocator)
+        {
+            ArrowBuffer.Builder<byte> builder = scratch ?? (scratch = new ArrowBuffer.Builder<byte>());
+            try
+            {
+                // Retained builders are already zeroed with Length == 0; nothing non-zero is written here.
+                if (builder.Capacity < paddedLength)
+                    builder.Reserve(paddedLength);
+                builder.Resize(paddedLength);
+                return builder.Build(allocator);
+            }
+            finally
+            {
+                if (builder.Capacity > MaxRetainedBufferBytes)
+                    scratch = null;
+                else
+                    builder.Resize(0);
+            }
+        }
+
+        private static Action<Utf8JsonWriter, int> CreateValueWriter(
+            IArrowArray array,
+            int maxDirectUtf8Bytes,
+            bool checkNull = true)
         {
             Action<Utf8JsonWriter, int> writeValue = array switch
             {
-                ListArray list => CreateListWriter(list),
-                StructArray structure => CreateStructWriter(structure),
-                BooleanArray values => (writer, index) => writer.WriteBooleanValue(values.GetValue(index)!.Value),
-                Int8Array values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
-                Int16Array values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
-                Int32Array values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
-                Int64Array values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
-                UInt8Array values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
-                UInt16Array values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
-                UInt32Array values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
-                UInt64Array values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
-                FloatArray values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
-                DoubleArray values => (writer, index) => writer.WriteNumberValue(values.GetValue(index)!.Value),
-                StringArray values => (writer, index) => writer.WriteStringValue(values.GetString(index)),
+                ListArray list => CreateListWriter(list, maxDirectUtf8Bytes),
+                StructArray structure => CreateStructWriter(structure, maxDirectUtf8Bytes),
+                BooleanArray values => (writer, index) => writer.WriteBooleanValue(BitUtility.GetBit(values.ValueBuffer.Span, values.Offset + index)),
+                Int8Array values => (writer, index) => writer.WriteNumberValue(values.Values[index]),
+                Int16Array values => (writer, index) => writer.WriteNumberValue(values.Values[index]),
+                Int32Array values => (writer, index) => writer.WriteNumberValue(values.Values[index]),
+                Int64Array values => (writer, index) => writer.WriteNumberValue(values.Values[index]),
+                UInt8Array values => (writer, index) => writer.WriteNumberValue(values.Values[index]),
+                UInt16Array values => (writer, index) => writer.WriteNumberValue(values.Values[index]),
+                UInt32Array values => (writer, index) => writer.WriteNumberValue(values.Values[index]),
+                UInt64Array values => (writer, index) => writer.WriteNumberValue(values.Values[index]),
+                FloatArray values => (writer, index) => writer.WriteNumberValue(values.Values[index]),
+                DoubleArray values => (writer, index) => writer.WriteNumberValue(values.Values[index]),
+                StringArray values => (writer, index) => WriteUtf8StringValue(writer, values, index, maxDirectUtf8Bytes),
                 BinaryArray values => (writer, index) => writer.WriteBase64StringValue(values.GetBytes(index)),
                 Decimal128Array values => (writer, index) => writer.WriteRawValue(values.GetString(index)!),
                 Decimal256Array values => (writer, index) => writer.WriteRawValue(values.GetString(index)!),
                 Date32Array values => (writer, index) => writer.WriteStringValue(values.GetDateTime(index)?.ToString("yyyy-MM-dd")),
                 _ => (writer, index) => JsonSerializer.Serialize(writer, ToObject(array, index), JsonOptions),
             };
+            if (!checkNull || array.NullCount == 0)
+                return writeValue;
+
             return (writer, index) =>
             {
-                ValidateDepth(writer);
                 if (array.IsNull(index))
                     writer.WriteNullValue();
                 else
@@ -199,26 +422,57 @@ namespace AdbcDrivers.Databricks
             };
         }
 
-        private static Action<Utf8JsonWriter, int> CreateListWriter(ListArray array)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool CanWriteDirectUtf8(ReadOnlySpan<byte> utf8, int maxDirectUtf8Bytes = DefaultMaxDirectUtf8Bytes)
+        {
+#if NET8_0_OR_GREATER
+            int limit = Math.Min(maxDirectUtf8Bytes, MaxUtf8JsonTokenBytes);
+            return utf8.Length <= limit && System.Text.Unicode.Utf8.IsValid(utf8);
+#else
+            return false;
+#endif
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void WriteUtf8StringValue(Utf8JsonWriter writer, StringArray values, int index, int maxDirectUtf8Bytes)
+        {
+#if NET8_0_OR_GREATER
+            ReadOnlySpan<byte> utf8 = values.GetBytes(index);
+            if (CanWriteDirectUtf8(utf8, maxDirectUtf8Bytes))
+            {
+                writer.WriteStringValue(utf8);
+                return;
+            }
+#endif
+            writer.WriteStringValue(values.GetString(index));
+        }
+
+        private static Action<Utf8JsonWriter, int> CreateListWriter(ListArray array, int maxDirectUtf8Bytes)
         {
             if (array.Values is StructArray entries && IsMapStruct(entries))
-                return CreateMapWriter(array, entries);
+                return CreateMapWriter(array, entries, maxDirectUtf8Bytes);
 
-            Action<Utf8JsonWriter, int> writeElement = CreateValueWriter(array.Values);
+            Action<Utf8JsonWriter, int> writeElement = CreateValueWriter(array.Values, maxDirectUtf8Bytes);
             return (writer, index) =>
             {
                 writer.WriteStartArray();
-                int end = array.ValueOffsets[index + 1];
-                for (int element = array.ValueOffsets[index]; element < end; element++)
-                    writeElement(writer, element);
+                ReadOnlySpan<int> offsets = array.ValueOffsets;
+                int start = offsets[index];
+                int end = offsets[index + 1];
+                if (start < end)
+                {
+                    ValidateDepth(writer);
+                    for (int element = start; element < end; element++)
+                        writeElement(writer, element);
+                }
                 writer.WriteEndArray();
             };
         }
 
-        private static Action<Utf8JsonWriter, int> CreateMapWriter(ListArray array, StructArray entries)
+        private static Action<Utf8JsonWriter, int> CreateMapWriter(ListArray array, StructArray entries, int maxDirectUtf8Bytes)
         {
             IArrowArray keys = entries.Fields[0];
-            Action<Utf8JsonWriter, int> writeElement = CreateValueWriter(entries.Fields[1]);
+            Action<Utf8JsonWriter, int> writeElement = CreateValueWriter(entries.Fields[1], maxDirectUtf8Bytes);
             List<KeyValuePair<string, int>> sorted = new List<KeyValuePair<string, int>>();
             Comparer<KeyValuePair<string, int>> comparer = Comparer<KeyValuePair<string, int>>.Create((left, right) =>
             {
@@ -234,37 +488,46 @@ namespace AdbcDrivers.Databricks
                 sorted.Sort(comparer);
 
                 writer.WriteStartObject();
-                for (int element = 0; element < sorted.Count; element++)
+                if (sorted.Count > 0)
                 {
-                    string key = sorted[element].Key;
-                    while (element + 1 < sorted.Count && Comparer<string>.Default.Compare(key, sorted[element + 1].Key) == 0)
-                        element++;
-                    writer.WritePropertyName(key);
-                    writeElement(writer, sorted[element].Value);
+                    ValidateDepth(writer);
+                    for (int element = 0; element < sorted.Count; element++)
+                    {
+                        string key = sorted[element].Key;
+                        while (element + 1 < sorted.Count && Comparer<string>.Default.Compare(key, sorted[element + 1].Key) == 0)
+                            element++;
+                        writer.WritePropertyName(key);
+                        writeElement(writer, sorted[element].Value);
+                    }
                 }
                 writer.WriteEndObject();
             };
         }
 
-        private static Action<Utf8JsonWriter, int> CreateStructWriter(StructArray array)
+        private static Action<Utf8JsonWriter, int> CreateStructWriter(StructArray array, int maxDirectUtf8Bytes)
         {
             StructType type = (StructType)array.Data.DataType;
             Dictionary<string, int> fieldIndices = new Dictionary<string, int>();
             for (int field = 0; field < type.Fields.Count; field++)
                 fieldIndices[type.Fields[field].Name] = field;
 
-            List<(JsonEncodedText Name, Action<Utf8JsonWriter, int> Write)> fields =
-                new List<(JsonEncodedText, Action<Utf8JsonWriter, int>)>(fieldIndices.Count);
+            (JsonEncodedText Name, Action<Utf8JsonWriter, int> Write)[] fields =
+                new (JsonEncodedText, Action<Utf8JsonWriter, int>)[fieldIndices.Count];
+            int idx = 0;
             foreach (KeyValuePair<string, int> field in fieldIndices)
-                fields.Add((JsonEncodedText.Encode(field.Key, JsonOptions.Encoder), CreateValueWriter(array.Fields[field.Value])));
+                fields[idx++] = (JsonEncodedText.Encode(field.Key, JsonOptions.Encoder), CreateValueWriter(array.Fields[field.Value], maxDirectUtf8Bytes));
 
             return (writer, index) =>
             {
                 writer.WriteStartObject();
-                foreach ((JsonEncodedText name, Action<Utf8JsonWriter, int> write) in fields)
+                if (fields.Length > 0)
                 {
-                    writer.WritePropertyName(name);
-                    write(writer, index);
+                    ValidateDepth(writer);
+                    for (int f = 0; f < fields.Length; f++)
+                    {
+                        writer.WritePropertyName(fields[f].Name);
+                        fields[f].Write(writer, index);
+                    }
                 }
                 writer.WriteEndObject();
             };
@@ -381,6 +644,136 @@ namespace AdbcDrivers.Databricks
             for (int i = 0; i < type.Fields.Count; i++)
                 dict[type.Fields[i].Name] = ToObject(structArray.Fields[i], index);
             return dict;
+        }
+
+        internal sealed class ArrowUtf8BufferWriter : IBufferWriter<byte>
+        {
+            // Largest 64-byte-aligned length within Array.MaxLength (0x7FFFFFC7) and Int32.MaxValue.
+            internal const int MaxArrowBufferBytes = 0x7FFFFFC0;
+
+            private readonly ArrowBuffer.Builder<byte> _builder = new ArrowBuffer.Builder<byte>();
+            private readonly int _directReserveLimit;
+            private readonly int _maxBufferBytes;
+            private byte[]? _spillBuffer;
+
+            public ArrowUtf8BufferWriter(
+                int directReserveLimit = MaxArrowBufferBytes,
+                int maxBufferBytes = MaxArrowBufferBytes)
+            {
+                _directReserveLimit = directReserveLimit;
+                _maxBufferBytes = maxBufferBytes;
+            }
+
+            public int WrittenCount => _builder.Length;
+
+            public int Capacity => _builder.Capacity;
+
+            internal int SpillCount { get; private set; }
+
+            public void Clear()
+            {
+                ReleaseSpillBuffer();
+                _builder.Clear();
+            }
+
+            public void ReleaseSpillBuffer()
+            {
+                byte[]? spill = _spillBuffer;
+                if (spill != null)
+                {
+                    _spillBuffer = null;
+                    System.Array.Clear(spill, 0, spill.Length);
+                    ArrayPool<byte>.Shared.Return(spill);
+                }
+            }
+
+            public void Advance(int count)
+            {
+                if (_spillBuffer != null)
+                {
+                    byte[] spill = _spillBuffer;
+                    _spillBuffer = null;
+                    try
+                    {
+                        if (count > 0)
+                        {
+                            if ((long)_builder.Length + count > _maxBufferBytes)
+                                throw new OverflowException($"Serialized JSON column exceeds maximum Arrow buffer size ({_maxBufferBytes} bytes).");
+                            _builder.Append(spill.AsSpan(0, count));
+                        }
+                    }
+                    finally
+                    {
+                        if (count > 0)
+                            System.Array.Clear(spill, 0, Math.Min(count, spill.Length));
+                        ArrayPool<byte>.Shared.Return(spill);
+                    }
+                    return;
+                }
+
+                if ((long)_builder.Length + count > _maxBufferBytes)
+                    throw new OverflowException($"Serialized JSON column exceeds maximum Arrow buffer size ({_maxBufferBytes} bytes).");
+                _builder.Resize(_builder.Length + count);
+            }
+
+            public Memory<byte> GetMemory(int sizeHint = 0)
+            {
+                int needed = sizeHint > 0 ? sizeHint : 256;
+                if (_spillBuffer == null && _builder.Capacity - _builder.Length >= needed)
+                    return _builder.Memory.Slice(_builder.Length);
+                if (ShouldUseSpill(needed))
+                    return RentSpillBuffer(needed);
+                _builder.Reserve(needed);
+                return _builder.Memory.Slice(_builder.Length);
+            }
+
+            public Span<byte> GetSpan(int sizeHint = 0)
+            {
+                int needed = sizeHint > 0 ? sizeHint : 256;
+                if (_spillBuffer == null && _builder.Capacity - _builder.Length >= needed)
+                    return _builder.Span.Slice(_builder.Length);
+                if (ShouldUseSpill(needed))
+                    return RentSpillBuffer(needed);
+                _builder.Reserve(needed);
+                return _builder.Span.Slice(_builder.Length);
+            }
+
+            public ArrowBuffer BuildBuffer(MemoryAllocator allocator)
+            {
+                int written = _builder.Length;
+                if (written == 0)
+                    return ArrowBuffer.Empty;
+
+                int padded = checked((written + 63) & ~63);
+                if (padded > _maxBufferBytes)
+                    throw new OverflowException($"Serialized JSON column exceeds maximum Arrow buffer size ({_maxBufferBytes} bytes).");
+                if (padded > written)
+                {
+                    if (_builder.Capacity < padded)
+                        _builder.Reserve(padded - written);
+                    _builder.Span.Slice(written, padded - written).Clear();
+                    _builder.Resize(padded);
+                }
+
+                return _builder.Build(allocator);
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            private bool ShouldUseSpill(int needed) =>
+                _spillBuffer != null || (long)_builder.Length + needed > _directReserveLimit;
+
+            private byte[] RentSpillBuffer(int needed)
+            {
+                if (_spillBuffer != null)
+                {
+                    if (_spillBuffer.Length >= needed)
+                        return _spillBuffer;
+                    ReleaseSpillBuffer();
+                }
+                SpillCount++;
+                _spillBuffer = ArrayPool<byte>.Shared.Rent(needed);
+                return _spillBuffer;
+            }
         }
     }
 }
