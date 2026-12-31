@@ -198,6 +198,7 @@ The project uses these settings in `Directory.Build.props`:
 - `netstandard2.0` - For broad compatibility
 - `net472` - Windows .NET Framework
 - `net8.0` - Modern .NET
+- `net10.0` - NativeAOT and trimming; builds with the trim and AOT analyzers enabled
 
 ### Nullable Reference Types
 
