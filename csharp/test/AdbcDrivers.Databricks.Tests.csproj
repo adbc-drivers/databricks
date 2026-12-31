@@ -27,6 +27,12 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- The NativeAOT compatibility app is a separate project (AotCompatibility/AotCompatibility.csproj). -->
+    <Compile Remove="AotCompatibility\**" />
+    <None Remove="AotCompatibility\**" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\hiveserver2\csharp\arrow-adbc\csharp\test\Apache.Arrow.Adbc.Tests\Apache.Arrow.Adbc.Testing.csproj" />
     <ProjectReference Include="..\hiveserver2\csharp\test\AdbcDrivers.Tests.HiveServer2\AdbcDrivers.Tests.HiveServer2.csproj" />
     <ProjectReference Include="..\src\AdbcDrivers.Databricks.csproj" />

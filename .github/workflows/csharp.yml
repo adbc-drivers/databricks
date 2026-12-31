@@ -87,3 +87,33 @@ jobs:
         shell: bash
         run: |
           ./ci/scripts/csharp_test.sh "${{ github.workspace }}"
+
+  aot:
+    name: "C# NativeAOT ubuntu-latest .NET 10.0.x"
+    runs-on: ubuntu-latest
+    if: ${{ !contains(github.event.pull_request.title, 'WIP') }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Setup .NET 10.0.x
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9  # v4.3.1
+        with:
+          dotnet-version: '10.0.x'
+
+      # Fails on any trim or AOT warning anywhere in the driver or HiveServer2 assemblies.
+      - name: Publish NativeAOT compatibility app
+        working-directory: csharp
+        run: |
+          dotnet publish test/AotCompatibility/AotCompatibility.csproj -c Release -r linux-x64 \
+            -o artifacts/AotCompatibility/publish
+
+      - name: Run NativeAOT compatibility app
+        working-directory: csharp
+        run: ./artifacts/AotCompatibility/publish/AotCompatibility

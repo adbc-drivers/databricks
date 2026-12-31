@@ -88,6 +88,11 @@ and `ignoreUntil` expiry. Exceptions apply across packages. Require the
 3. Build using `ci/scripts/csharp_build.sh`
 4. Test using `ci/scripts/csharp_test.sh`
 
+**NativeAOT job** (Ubuntu, .NET 10.0.x): publishes `csharp/test/AotCompatibility` for
+linux-x64 with NativeAOT and runs the binary. The app roots the driver and HiveServer2
+assemblies and treats every trim and AOT warning as an error, so the job fails if any
+driver code or dependency needs reflection that NativeAOT can't support.
+
 **Notes**:
 - Workflow skips if PR title contains "WIP"
 - Tests both the main driver and Databricks-specific unit tests
