@@ -22,8 +22,9 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 
 ### Added
 
-- Make the driver AOT/trim-safe under `net10.0`, re-landing #509 with the OpenTelemetry
-  package pin removed; complex-type JSON output is unchanged (#864)
+- Add a `net10.0` target built with the trim and AOT analyzers enabled and remove
+  reflection-based JSON serialization, re-landing #509 without the OpenTelemetry package pin;
+  complex-type JSON output is unchanged (#864)
 
 ### Performance
 

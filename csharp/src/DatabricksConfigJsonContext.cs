@@ -25,7 +25,8 @@ namespace AdbcDrivers.Databricks
     /// read as a flat <see cref="Dictionary{TKey,TValue}"/> of string-to-string. Using the
     /// generated context keeps the deserialization trim- and NativeAOT-safe. The options mirror
     /// the prior runtime options: case-insensitive property names, comments skipped, and trailing
-    /// commas allowed.
+    /// commas allowed. Case-insensitive matching applies only to typed properties: dictionary keys
+    /// keep their original case, so <c>HOST</c> and <c>host</c> stay distinct entries, as before.
     /// </summary>
     [JsonSourceGenerationOptions(
         PropertyNameCaseInsensitive = true,

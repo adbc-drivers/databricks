@@ -29,7 +29,7 @@ namespace AdbcDrivers.Databricks.Telemetry
     /// graph contains many nested enums sharing the simple name <c>Type</c>. The System.Text.Json
     /// source generator walks that graph during type discovery and fails with SYSLIB1031 (name
     /// collision) even when the proto member carries a custom <c>[JsonConverter]</c>. So rather
-    /// than route this type through a <see cref="JsonSerializerContext"/>, we write its small,
+    /// than route this type through a <see cref="System.Text.Json.Serialization.JsonSerializerContext"/>, we write its small,
     /// stable envelope by hand with <see cref="Utf8JsonWriter"/> and delegate the proto leaf to
     /// <see cref="OssSqlDriverTelemetryLogJsonConverter.WriteValue"/> — the same formatter the
     /// reflection-based path uses.
