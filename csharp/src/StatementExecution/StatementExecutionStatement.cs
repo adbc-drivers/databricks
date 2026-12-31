@@ -653,12 +653,6 @@ namespace AdbcDrivers.Databricks.StatementExecution
                 // Check for cancellation before each polling iteration
                 cancellationToken.ThrowIfCancellationRequested();
 
-                // Wait for polling interval
-                await Task.Delay(_pollingIntervalMs, cancellationToken).ConfigureAwait(false);
-
-                // Check for cancellation after delay
-                cancellationToken.ThrowIfCancellationRequested();
-
                 // Trace each poll like the Thrift path's DatabricksOperationStatusPoller.
                 var response = await this.TraceActivityAsync(async pollActivity =>
                 {
@@ -696,7 +690,8 @@ namespace AdbcDrivers.Databricks.StatementExecution
                     return executeResponse;
                 }
 
-                // Continue polling for PENDING and RUNNING states
+                // Wait for polling interval before next poll for PENDING and RUNNING states
+                await Task.Delay(_pollingIntervalMs, cancellationToken).ConfigureAwait(false);
             }
         }
 
