@@ -22,9 +22,15 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 
 ### Added
 
-- Add a `net10.0` target built with the trim and AOT analyzers enabled and remove
-  reflection-based JSON serialization, re-landing #509 without the OpenTelemetry package pin;
-  complex-type JSON output is unchanged (#864)
+- Make the driver NativeAOT compatible under `net10.0`: it builds with the trim and AOT
+  analyzers enabled, no longer uses reflection-based JSON serialization, and a NativeAOT
+  publish reports no trim or AOT warnings. Re-lands #509 without the OpenTelemetry package
+  pin; complex-type JSON output is unchanged (#864)
+
+### Changed
+
+- Require Google.Protobuf 3.28.2 or later (was 3.25.1), the same minimum as the BigQuery
+  ADBC driver; 3.25.x reports an IL2067 trim warning under NativeAOT (#864)
 
 ### Performance
 

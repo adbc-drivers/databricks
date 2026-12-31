@@ -43,7 +43,7 @@
     <!-- Source Link -->
     <PackageVersion Include="Microsoft.SourceLink.GitHub" Version="10.0.402" />
     <!-- Protobuf (for telemetry schema testing) -->
-    <PackageVersion Include="Google.Protobuf" Version="3.25.1" />
+    <PackageVersion Include="Google.Protobuf" Version="3.28.2" />
     <PackageVersion Include="Grpc.Tools" Version="2.60.0" />
   </ItemGroup>
 </Project>
