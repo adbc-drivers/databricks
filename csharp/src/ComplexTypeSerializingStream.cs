@@ -77,9 +77,10 @@ namespace AdbcDrivers.Databricks
     {
         private const int MaxDepth = 64;
         private const int MaxRetainedBufferBytes = 1 * 1024 * 1024;
-        // System.Text.Json caps unescaped token length at 166,666,666 units; UTF-8 span overloads
-        // measure bytes rather than UTF-16 chars, so multibyte tokens above this fall back to string.
-        internal const int MaxUtf8JsonTokenBytes = 166_666_666;
+        // System.Text.Json caps UTF-8 span tokens at 166,666,666 bytes and rents up to 6x input bytes
+        // from ArrayPool when escaping; cap direct UTF-8 at 128 KiB so escape scratch stays <= 1 MiB.
+        private const int MaxUtf8JsonTokenBytes = 166_666_666;
+        internal const int DefaultMaxDirectUtf8Bytes = 128 * 1024;
 
         // Use the relaxed encoder so complex-type values are serialized as data, not HTML:
         // a double quote becomes \" (not ") and non-ASCII / < > & are emitted verbatim
@@ -98,6 +99,7 @@ namespace AdbcDrivers.Databricks
 
         private readonly IArrowArrayStream _inner;
         private readonly MemoryAllocator _allocator;
+        private readonly int _maxDirectUtf8Bytes;
         private readonly Schema _schema;
         private readonly HashSet<int> _complexColumnIndices;
         private ArrowUtf8BufferWriter? _utf8Writer;
@@ -105,14 +107,18 @@ namespace AdbcDrivers.Databricks
         private ArrowBuffer.Builder<byte>? _validityBuilder;
 
         public ComplexTypeSerializingStream(IArrowArrayStream inner)
-            : this(inner, MemoryAllocator.Default.Value)
+            : this(inner, MemoryAllocator.Default.Value, DefaultMaxDirectUtf8Bytes)
         {
         }
 
-        internal ComplexTypeSerializingStream(IArrowArrayStream inner, MemoryAllocator allocator)
+        internal ComplexTypeSerializingStream(
+            IArrowArrayStream inner,
+            MemoryAllocator allocator,
+            int maxDirectUtf8Bytes = DefaultMaxDirectUtf8Bytes)
         {
             _inner = inner ?? throw new ArgumentNullException(nameof(inner));
             _allocator = allocator ?? throw new ArgumentNullException(nameof(allocator));
+            _maxDirectUtf8Bytes = Math.Min(Math.Max(0, maxDirectUtf8Bytes), MaxUtf8JsonTokenBytes);
             _complexColumnIndices = DetectComplexColumns(inner.Schema);
             // Flatten complex columns to StringType so the exposed schema matches the
             // string-serialized batches this stream produces. For SEA the inner schema
@@ -235,7 +241,7 @@ namespace AdbcDrivers.Databricks
                 }
             }
 
-            Action<Utf8JsonWriter, int> writeValue = CreateValueWriter(array, checkNull: false);
+            Action<Utf8JsonWriter, int> writeValue = CreateValueWriter(array, _maxDirectUtf8Bytes, checkNull: false);
 
             bool mayHaveNulls = knownNullCount != 0;
             int bitmapByteLength = mayHaveNulls ? ((length + 7) >> 3) : 0;
@@ -250,21 +256,18 @@ namespace AdbcDrivers.Databricks
             ArrowBuffer validityBuffer = ArrowBuffer.Empty;
             try
             {
+                // Retained builders are cleared once in finally, so on entry they are already zeroed with Length == 0.
                 bufferWriter = _utf8Writer ?? (_utf8Writer = new ArrowUtf8BufferWriter());
-                bufferWriter.Clear();
 
                 offsetBuilder = _offsetBuilder ?? (_offsetBuilder = new ArrowBuffer.Builder<byte>());
-                offsetBuilder.Clear();
                 if (offsetBuilder.Capacity < offsetPaddedLength)
                     offsetBuilder.Reserve(offsetPaddedLength);
 
                 if (mayHaveNulls)
                 {
                     validityBuilder = _validityBuilder ?? (_validityBuilder = new ArrowBuffer.Builder<byte>());
-                    validityBuilder.Clear();
                     if (validityBuilder.Capacity < bitmapPaddedLength)
                         validityBuilder.Reserve(bitmapPaddedLength);
-                    validityBuilder.Span.Slice(0, bitmapPaddedLength).Clear();
                 }
 
                 int nullCount = 0;
@@ -336,10 +339,15 @@ namespace AdbcDrivers.Databricks
                 TrimScratch(ref _offsetBuilder, offsetBuilder);
                 if (bufferWriter != null)
                 {
-                    if (bufferWriter.WrittenCount > 0)
-                        bufferWriter.Clear();
                     if (bufferWriter.Capacity > MaxRetainedBufferBytes)
+                    {
+                        bufferWriter.ReleaseSpillBuffer();
                         _utf8Writer = null;
+                    }
+                    else
+                    {
+                        bufferWriter.Clear();
+                    }
                 }
                 TrimScratch(ref _validityBuilder, validityBuilder);
             }
@@ -349,9 +357,10 @@ namespace AdbcDrivers.Databricks
         {
             if (used == null)
                 return;
-            used.Clear();
             if (used.Capacity > MaxRetainedBufferBytes)
                 field = null;
+            else
+                used.Clear();
         }
 
         private static ArrowBuffer BuildZeroedBuffer(ref ArrowBuffer.Builder<byte>? scratch, int paddedLength, MemoryAllocator allocator)
@@ -359,25 +368,30 @@ namespace AdbcDrivers.Databricks
             ArrowBuffer.Builder<byte> builder = scratch ?? (scratch = new ArrowBuffer.Builder<byte>());
             try
             {
-                builder.Clear();
+                // Retained builders are already zeroed with Length == 0; nothing non-zero is written here.
                 if (builder.Capacity < paddedLength)
                     builder.Reserve(paddedLength);
-                builder.Span.Slice(0, paddedLength).Clear();
                 builder.Resize(paddedLength);
                 return builder.Build(allocator);
             }
             finally
             {
-                TrimScratch(ref scratch, builder);
+                if (builder.Capacity > MaxRetainedBufferBytes)
+                    scratch = null;
+                else
+                    builder.Resize(0);
             }
         }
 
-        private static Action<Utf8JsonWriter, int> CreateValueWriter(IArrowArray array, bool checkNull = true)
+        private static Action<Utf8JsonWriter, int> CreateValueWriter(
+            IArrowArray array,
+            int maxDirectUtf8Bytes,
+            bool checkNull = true)
         {
             Action<Utf8JsonWriter, int> writeValue = array switch
             {
-                ListArray list => CreateListWriter(list),
-                StructArray structure => CreateStructWriter(structure),
+                ListArray list => CreateListWriter(list, maxDirectUtf8Bytes),
+                StructArray structure => CreateStructWriter(structure, maxDirectUtf8Bytes),
                 BooleanArray values => (writer, index) => writer.WriteBooleanValue(BitUtility.GetBit(values.ValueBuffer.Span, values.Offset + index)),
                 Int8Array values => (writer, index) => writer.WriteNumberValue(values.Values[index]),
                 Int16Array values => (writer, index) => writer.WriteNumberValue(values.Values[index]),
@@ -389,7 +403,7 @@ namespace AdbcDrivers.Databricks
                 UInt64Array values => (writer, index) => writer.WriteNumberValue(values.Values[index]),
                 FloatArray values => (writer, index) => writer.WriteNumberValue(values.Values[index]),
                 DoubleArray values => (writer, index) => writer.WriteNumberValue(values.Values[index]),
-                StringArray values => (writer, index) => WriteUtf8StringValue(writer, values, index),
+                StringArray values => (writer, index) => WriteUtf8StringValue(writer, values, index, maxDirectUtf8Bytes),
                 BinaryArray values => (writer, index) => writer.WriteBase64StringValue(values.GetBytes(index)),
                 Decimal128Array values => (writer, index) => writer.WriteRawValue(values.GetString(index)!),
                 Decimal256Array values => (writer, index) => writer.WriteRawValue(values.GetString(index)!),
@@ -409,21 +423,22 @@ namespace AdbcDrivers.Databricks
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static bool CanWriteDirectUtf8(ReadOnlySpan<byte> utf8)
+        internal static bool CanWriteDirectUtf8(ReadOnlySpan<byte> utf8, int maxDirectUtf8Bytes = DefaultMaxDirectUtf8Bytes)
         {
 #if NET8_0_OR_GREATER
-            return utf8.Length <= MaxUtf8JsonTokenBytes && System.Text.Unicode.Utf8.IsValid(utf8);
+            int limit = Math.Min(maxDirectUtf8Bytes, MaxUtf8JsonTokenBytes);
+            return utf8.Length <= limit && System.Text.Unicode.Utf8.IsValid(utf8);
 #else
             return false;
 #endif
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static void WriteUtf8StringValue(Utf8JsonWriter writer, StringArray values, int index)
+        private static void WriteUtf8StringValue(Utf8JsonWriter writer, StringArray values, int index, int maxDirectUtf8Bytes)
         {
 #if NET8_0_OR_GREATER
             ReadOnlySpan<byte> utf8 = values.GetBytes(index);
-            if (CanWriteDirectUtf8(utf8))
+            if (CanWriteDirectUtf8(utf8, maxDirectUtf8Bytes))
             {
                 writer.WriteStringValue(utf8);
                 return;
@@ -432,12 +447,12 @@ namespace AdbcDrivers.Databricks
             writer.WriteStringValue(values.GetString(index));
         }
 
-        private static Action<Utf8JsonWriter, int> CreateListWriter(ListArray array)
+        private static Action<Utf8JsonWriter, int> CreateListWriter(ListArray array, int maxDirectUtf8Bytes)
         {
             if (array.Values is StructArray entries && IsMapStruct(entries))
-                return CreateMapWriter(array, entries);
+                return CreateMapWriter(array, entries, maxDirectUtf8Bytes);
 
-            Action<Utf8JsonWriter, int> writeElement = CreateValueWriter(array.Values);
+            Action<Utf8JsonWriter, int> writeElement = CreateValueWriter(array.Values, maxDirectUtf8Bytes);
             return (writer, index) =>
             {
                 writer.WriteStartArray();
@@ -454,10 +469,10 @@ namespace AdbcDrivers.Databricks
             };
         }
 
-        private static Action<Utf8JsonWriter, int> CreateMapWriter(ListArray array, StructArray entries)
+        private static Action<Utf8JsonWriter, int> CreateMapWriter(ListArray array, StructArray entries, int maxDirectUtf8Bytes)
         {
             IArrowArray keys = entries.Fields[0];
-            Action<Utf8JsonWriter, int> writeElement = CreateValueWriter(entries.Fields[1]);
+            Action<Utf8JsonWriter, int> writeElement = CreateValueWriter(entries.Fields[1], maxDirectUtf8Bytes);
             List<KeyValuePair<string, int>> sorted = new List<KeyValuePair<string, int>>();
             Comparer<KeyValuePair<string, int>> comparer = Comparer<KeyValuePair<string, int>>.Create((left, right) =>
             {
@@ -489,7 +504,7 @@ namespace AdbcDrivers.Databricks
             };
         }
 
-        private static Action<Utf8JsonWriter, int> CreateStructWriter(StructArray array)
+        private static Action<Utf8JsonWriter, int> CreateStructWriter(StructArray array, int maxDirectUtf8Bytes)
         {
             StructType type = (StructType)array.Data.DataType;
             Dictionary<string, int> fieldIndices = new Dictionary<string, int>();
@@ -500,7 +515,7 @@ namespace AdbcDrivers.Databricks
                 new (JsonEncodedText, Action<Utf8JsonWriter, int>)[fieldIndices.Count];
             int idx = 0;
             foreach (KeyValuePair<string, int> field in fieldIndices)
-                fields[idx++] = (JsonEncodedText.Encode(field.Key, JsonOptions.Encoder), CreateValueWriter(array.Fields[field.Value]));
+                fields[idx++] = (JsonEncodedText.Encode(field.Key, JsonOptions.Encoder), CreateValueWriter(array.Fields[field.Value], maxDirectUtf8Bytes));
 
             return (writer, index) =>
             {
@@ -631,27 +646,95 @@ namespace AdbcDrivers.Databricks
             return dict;
         }
 
-        private sealed class ArrowUtf8BufferWriter : IBufferWriter<byte>
+        internal sealed class ArrowUtf8BufferWriter : IBufferWriter<byte>
         {
+            // Largest 64-byte-aligned length within Array.MaxLength (0x7FFFFFC7) and Int32.MaxValue.
+            internal const int MaxArrowBufferBytes = 0x7FFFFFC0;
+
             private readonly ArrowBuffer.Builder<byte> _builder = new ArrowBuffer.Builder<byte>();
+            private readonly int _directReserveLimit;
+            private readonly int _maxBufferBytes;
+            private byte[]? _spillBuffer;
+
+            public ArrowUtf8BufferWriter(
+                int directReserveLimit = MaxArrowBufferBytes,
+                int maxBufferBytes = MaxArrowBufferBytes)
+            {
+                _directReserveLimit = directReserveLimit;
+                _maxBufferBytes = maxBufferBytes;
+            }
 
             public int WrittenCount => _builder.Length;
 
             public int Capacity => _builder.Capacity;
 
-            public void Clear() => _builder.Clear();
+            internal int SpillCount { get; private set; }
 
-            public void Advance(int count) => _builder.Resize(_builder.Length + count);
+            public void Clear()
+            {
+                ReleaseSpillBuffer();
+                _builder.Clear();
+            }
+
+            public void ReleaseSpillBuffer()
+            {
+                byte[]? spill = _spillBuffer;
+                if (spill != null)
+                {
+                    _spillBuffer = null;
+                    System.Array.Clear(spill, 0, spill.Length);
+                    ArrayPool<byte>.Shared.Return(spill);
+                }
+            }
+
+            public void Advance(int count)
+            {
+                if (_spillBuffer != null)
+                {
+                    byte[] spill = _spillBuffer;
+                    _spillBuffer = null;
+                    try
+                    {
+                        if (count > 0)
+                        {
+                            if ((long)_builder.Length + count > _maxBufferBytes)
+                                throw new OverflowException($"Serialized JSON column exceeds maximum Arrow buffer size ({_maxBufferBytes} bytes).");
+                            _builder.Append(spill.AsSpan(0, count));
+                        }
+                    }
+                    finally
+                    {
+                        if (count > 0)
+                            System.Array.Clear(spill, 0, Math.Min(count, spill.Length));
+                        ArrayPool<byte>.Shared.Return(spill);
+                    }
+                    return;
+                }
+
+                if ((long)_builder.Length + count > _maxBufferBytes)
+                    throw new OverflowException($"Serialized JSON column exceeds maximum Arrow buffer size ({_maxBufferBytes} bytes).");
+                _builder.Resize(_builder.Length + count);
+            }
 
             public Memory<byte> GetMemory(int sizeHint = 0)
             {
-                EnsureCapacity(sizeHint);
+                int needed = sizeHint > 0 ? sizeHint : 256;
+                if (_spillBuffer == null && _builder.Capacity - _builder.Length >= needed)
+                    return _builder.Memory.Slice(_builder.Length);
+                if (ShouldUseSpill(needed))
+                    return RentSpillBuffer(needed);
+                _builder.Reserve(needed);
                 return _builder.Memory.Slice(_builder.Length);
             }
 
             public Span<byte> GetSpan(int sizeHint = 0)
             {
-                EnsureCapacity(sizeHint);
+                int needed = sizeHint > 0 ? sizeHint : 256;
+                if (_spillBuffer == null && _builder.Capacity - _builder.Length >= needed)
+                    return _builder.Span.Slice(_builder.Length);
+                if (ShouldUseSpill(needed))
+                    return RentSpillBuffer(needed);
+                _builder.Reserve(needed);
                 return _builder.Span.Slice(_builder.Length);
             }
 
@@ -662,6 +745,8 @@ namespace AdbcDrivers.Databricks
                     return ArrowBuffer.Empty;
 
                 int padded = checked((written + 63) & ~63);
+                if (padded > _maxBufferBytes)
+                    throw new OverflowException($"Serialized JSON column exceeds maximum Arrow buffer size ({_maxBufferBytes} bytes).");
                 if (padded > written)
                 {
                     if (_builder.Capacity < padded)
@@ -670,17 +755,24 @@ namespace AdbcDrivers.Databricks
                     _builder.Resize(padded);
                 }
 
-                ArrowBuffer result = _builder.Build(allocator);
-                _builder.Clear();
-                return result;
+                return _builder.Build(allocator);
             }
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            private void EnsureCapacity(int sizeHint)
+            private bool ShouldUseSpill(int needed) =>
+                _spillBuffer != null || (long)_builder.Length + needed > _directReserveLimit;
+
+            private byte[] RentSpillBuffer(int needed)
             {
-                int needed = sizeHint > 0 ? sizeHint : 256;
-                if (_builder.Capacity - _builder.Length < needed)
-                    _builder.Reserve(needed);
+                if (_spillBuffer != null)
+                {
+                    if (_spillBuffer.Length >= needed)
+                        return _spillBuffer;
+                    ReleaseSpillBuffer();
+                }
+                SpillCount++;
+                _spillBuffer = ArrayPool<byte>.Shared.Rent(needed);
+                return _spillBuffer;
             }
         }
     }

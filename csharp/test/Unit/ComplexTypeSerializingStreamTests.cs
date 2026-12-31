@@ -311,6 +311,50 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             await Assert.ThrowsAsync<JsonException>(() => Serialize(sqlType + "<nested>", tooDeep));
         }
 
+        // Note: Apache.Arrow 23.0.0's NestedType constructor rejects 0-field StructType schemas.
+        [Theory]
+        [InlineData("ARRAY", "empty-list")]
+        [InlineData("ARRAY", "empty-map")]
+        [InlineData("STRUCT", "empty-list")]
+        [InlineData("STRUCT", "empty-map")]
+        [InlineData("MAP", "empty-list")]
+        [InlineData("MAP", "empty-map")]
+        public async Task NestedEmptyContainers_KeepTheSerializerDepthLimit(string parentType, string innerKind)
+        {
+            IArrowArray array = innerKind switch
+            {
+                "empty-list" => new ListArray(
+                    new ListType(Int32Type.Default),
+                    1,
+                    new ArrowBuffer.Builder<int>().Append(0).Append(0).Build(),
+                    new Int32Array.Builder().Build(),
+                    ArrowBuffer.Empty),
+                "empty-map" => new MapArray(
+                    new MapType(StringType.Default, Int32Type.Default),
+                    1,
+                    new ArrowBuffer.Builder<int>().Append(0).Append(0).Build(),
+                    new StructArray(
+                        new StructType(new[]
+                        {
+                            new Field("key", StringType.Default, false),
+                            new Field("value", Int32Type.Default, true),
+                        }),
+                        0,
+                        new IArrowArray[] { new StringArray.Builder().Build(), new Int32Array.Builder().Build() },
+                        ArrowBuffer.Empty),
+                    ArrowBuffer.Empty),
+                _ => throw new ArgumentOutOfRangeException(nameof(innerKind)),
+            };
+
+            for (int depth = 0; depth < 63; depth++)
+                array = NestValue(array, parentType);
+            await AssertMatchesReference(array, parentType + "<nested>");
+
+            using IArrowArray tooDeep = NestValue(array, parentType);
+            Assert.Throws<JsonException>(() => JsonSerializer.Serialize(ReferenceValue(tooDeep, 0)));
+            await Assert.ThrowsAsync<JsonException>(() => Serialize(parentType + "<nested>", tooDeep));
+        }
+
         [Fact]
         public async Task MultipleBatches_BindWritersToEachBatchAndPreserveScalarColumns()
         {
@@ -380,22 +424,99 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         }
 
         [Fact]
-        public void CanWriteDirectUtf8_EnforcesSystemTextJsonTokenByteLimit()
+        public async Task DirectUtf8StringCutoff_EnforcesBoundAndFallsBackCleanly()
         {
 #if NET8_0_OR_GREATER
             Assert.True(ComplexTypeSerializingStream.CanWriteDirectUtf8(Encoding.UTF8.GetBytes("hello雪")));
             Assert.False(ComplexTypeSerializingStream.CanWriteDirectUtf8(new byte[] { 0xFF }));
 
-            byte[] oversized = new byte[ComplexTypeSerializingStream.MaxUtf8JsonTokenBytes + 1];
-            Assert.False(ComplexTypeSerializingStream.CanWriteDirectUtf8(oversized));
-            Assert.True(ComplexTypeSerializingStream.CanWriteDirectUtf8(oversized.AsSpan(0, ComplexTypeSerializingStream.MaxUtf8JsonTokenBytes)));
+            byte[] atDefaultLimit = new byte[ComplexTypeSerializingStream.DefaultMaxDirectUtf8Bytes];
+            byte[] overDefaultLimit = new byte[ComplexTypeSerializingStream.DefaultMaxDirectUtf8Bytes + 1];
+            Assert.True(ComplexTypeSerializingStream.CanWriteDirectUtf8(atDefaultLimit));
+            Assert.False(ComplexTypeSerializingStream.CanWriteDirectUtf8(overDefaultLimit));
 
-            using MemoryStream ms = new MemoryStream();
-            using Utf8JsonWriter writer = new Utf8JsonWriter(ms);
-            Assert.Throws<ArgumentException>(() => writer.WriteStringValue(oversized));
+            // Small internal cutoff exercises both direct UTF-8 (<= 8 bytes) and string fallback (> 8 bytes).
+            Assert.True(ComplexTypeSerializingStream.CanWriteDirectUtf8(Encoding.UTF8.GetBytes("12345678"), maxDirectUtf8Bytes: 8));
+            Assert.False(ComplexTypeSerializingStream.CanWriteDirectUtf8(Encoding.UTF8.GetBytes("123456789"), maxDirectUtf8Bytes: 8));
 #else
             Assert.False(ComplexTypeSerializingStream.CanWriteDirectUtf8(Encoding.UTF8.GetBytes("hello")));
 #endif
+
+            string[] values =
+            {
+                "short",
+                "12345678",
+                "\"escaped_over_cutoff_雪😀",
+                new string('雪', 20),
+            };
+            StringArray.Builder strBuilder = new StringArray.Builder();
+            foreach (string v in values) strBuilder.Append(v);
+            StructType st = new StructType(new[] { new Field("s", StringType.Default, true) });
+            using StructArray structs = new StructArray(st, values.Length, new IArrowArray[] { strBuilder.Build() }, ArrowBuffer.Empty);
+
+            Schema schema = new Schema(new[]
+            {
+                new Field("c", st, true, new Dictionary<string, string> { ["Spark:DataType:SqlName"] = "STRUCT<s:STRING>" })
+            }, null);
+            using StubArrowArrayStream inner = new StubArrowArrayStream(schema, new[] { new RecordBatch(schema, new IArrowArray[] { structs }, values.Length) });
+            using ComplexTypeSerializingStream stream = new ComplexTypeSerializingStream(inner, MemoryAllocator.Default.Value, maxDirectUtf8Bytes: 8);
+            using RecordBatch? result = await stream.ReadNextRecordBatchAsync();
+
+            StringArray actual = Assert.IsType<StringArray>(result!.Column(0));
+            JsonSerializerOptions options = new JsonSerializerOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+            for (int r = 0; r < values.Length; r++)
+            {
+                byte[] expected = JsonSerializer.SerializeToUtf8Bytes(ReferenceValue(structs, r), options);
+                Assert.Equal(expected, actual.GetBytes(r).ToArray());
+            }
+            Assert.Null(await stream.ReadNextRecordBatchAsync());
+        }
+
+        [Fact]
+        public void ArrowUtf8BufferWriter_DecouplesTemporaryRowReservationsNearLimit()
+        {
+            // Committed 48 bytes + UTF-16 sizeHint (3 * 10 + 2 = 32 -> 80 > 64) spills into a temporary
+            // ArrayPool buffer, then commits only the 12 actual ASCII JSON bytes (48 + 12 = 60 <= 64).
+            ComplexTypeSerializingStream.ArrowUtf8BufferWriter writer =
+                new ComplexTypeSerializingStream.ArrowUtf8BufferWriter(directReserveLimit: 64, maxBufferBytes: 64);
+
+            Span<byte> prefix = writer.GetSpan(48);
+            prefix.Slice(0, 48).Fill((byte)'a');
+            writer.Advance(48);
+            Assert.Equal(48, writer.WrittenCount);
+            Assert.Equal(0, writer.SpillCount);
+
+            using (Utf8JsonWriter jsonWriter = new Utf8JsonWriter(writer, new JsonWriterOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping }))
+            {
+                jsonWriter.WriteStringValue("0123456789");
+                jsonWriter.Flush();
+            }
+
+            Assert.True(writer.SpillCount > 0);
+            Assert.Equal(60, writer.WrittenCount);
+
+            // Large worst-case sizeHint (4096) with small actual advance (4) must not expand committed builder to 4096.
+            Span<byte> bigHint = writer.GetSpan(4096);
+            bigHint.Slice(0, 4).Fill((byte)'z');
+            writer.Advance(4);
+            Assert.Equal(64, writer.WrittenCount);
+            Assert.True(writer.Capacity < 4096);
+
+            using (ArrowBuffer built = writer.BuildBuffer(MemoryAllocator.Default.Value))
+            {
+                Assert.Equal(64, built.Length);
+                Assert.Equal(new string('a', 48) + "\"0123456789\"zzzz", Encoding.UTF8.GetString(built.Span.Slice(0, 64).ToArray()));
+            }
+
+            // Exceeding maxBufferBytes on actual emitted bytes must throw OverflowException and release spill.
+            Span<byte> overflowSpan = writer.GetSpan(16);
+            overflowSpan.Slice(0, 1).Fill((byte)'b');
+            Assert.Throws<OverflowException>(() => writer.Advance(1));
+
+            // Uncommitted spill buffer after a simulated mid-row error must clean up via ReleaseSpillBuffer/Clear.
+            _ = writer.GetSpan(32);
+            writer.Clear();
+            Assert.Equal(0, writer.WrittenCount);
         }
 
         [Fact]
@@ -432,29 +553,46 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 nullListB.Build(),
             }, 3);
 
-            RecordBatch MakeDataBatch(int seed, int rowCount)
+            // Use 203 rows (non-multiple of 8) with distinct top-level null patterns across consecutive
+            // batches to verify validity scratch reuse, unused bitmap high bits, and full IPC fidelity.
+            RecordBatch MakeMixedNullBatch(int seed, int rowCount, Func<int, bool> structNull, Func<int, bool> listNull)
             {
                 Int32Array.Builder ib = new Int32Array.Builder();
                 StringArray.Builder sb = new StringArray.Builder();
+                ArrowBuffer.BitmapBuilder structBits = new ArrowBuffer.BitmapBuilder(rowCount);
+                int structNullCount = 0;
+
                 ListArray.Builder lb = new ListArray.Builder(Int64Type.Default);
                 Int64Array.Builder vb = (Int64Array.Builder)lb.ValueBuilder;
+
                 for (int r = 0; r < rowCount; r++)
                 {
+                    bool sNull = structNull(r);
+                    structBits.Append(!sNull);
+                    if (sNull) structNullCount++;
                     ib.Append(seed + r);
                     sb.Append("row_" + (seed + r));
-                    lb.Append();
-                    if (r == 1) vb.AppendNull(); else vb.Append(seed + r);
-                    vb.Append(seed + r + 1L);
+
+                    if (listNull(r))
+                    {
+                        lb.AppendNull();
+                    }
+                    else
+                    {
+                        lb.Append();
+                        if (r == 1) vb.AppendNull(); else vb.Append(seed + r);
+                        vb.Append(seed + r + 1L);
+                    }
                 }
                 return new RecordBatch(schema, new IArrowArray[]
                 {
-                    new StructArray(st, rowCount, new IArrowArray[] { ib.Build(), sb.Build() }, ArrowBuffer.Empty),
+                    new StructArray(st, rowCount, new IArrowArray[] { ib.Build(), sb.Build() }, structBits.Build(), structNullCount),
                     lb.Build(),
                 }, rowCount);
             }
 
-            RecordBatch dataBatch1 = MakeDataBatch(100, 200);
-            RecordBatch dataBatch2 = MakeDataBatch(500, 200);
+            RecordBatch dataBatch1 = MakeMixedNullBatch(100, 203, r => r == 0 || r == 5 || r == 202, r => r == 2 || r == 199);
+            RecordBatch dataBatch2 = MakeMixedNullBatch(500, 203, r => r == 1 || r == 7 || r == 100, r => r == 0 || r == 3 || r == 202);
 
             using StubArrowArrayStream inner = new StubArrowArrayStream(schema, new[] { emptyBatch, allNullBatch, dataBatch1, dataBatch2 });
             using ComplexTypeSerializingStream stream = new ComplexTypeSerializingStream(inner);
@@ -480,24 +618,50 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 Assert.Equal(64, allNullCol.NullBitmapBuffer.Length);
                 Assert.False(MemoryMarshal.TryGetArray(allNullCol.ValueOffsetsBuffer.Memory, out _));
                 Assert.False(MemoryMarshal.TryGetArray(allNullCol.NullBitmapBuffer.Memory, out _));
+                AssertZeroedPaddingTail(allNullCol.ValueOffsetsBuffer, (3 + 1) * sizeof(int));
+                AssertZeroedPaddingTail(allNullCol.NullBitmapBuffer, (3 + 7) >> 3);
                 for (int r = 0; r < 3; r++)
                 {
                     Assert.True(allNullCol.IsNull(r));
                     Assert.True(retained[1].Column(1).IsNull(r));
                 }
 
-                Assert.Equal("{\"i\":100,\"s\":\"row_100\"}", ((StringArray)retained[2].Column(0)).GetString(0));
-                Assert.Equal("[100,101]", ((StringArray)retained[2].Column(1)).GetString(0));
-                Assert.Equal("[null,102]", ((StringArray)retained[2].Column(1)).GetString(1));
-                Assert.Equal("{\"i\":500,\"s\":\"row_500\"}", ((StringArray)retained[3].Column(0)).GetString(0));
+                // Spot-check batch isolation and distinct null bitmaps across consecutive batches.
+                StringArray b1s = Assert.IsType<StringArray>(retained[2].Column(0));
+                StringArray b1l = Assert.IsType<StringArray>(retained[2].Column(1));
+                StringArray b2s = Assert.IsType<StringArray>(retained[3].Column(0));
+                StringArray b2l = Assert.IsType<StringArray>(retained[3].Column(1));
 
-                StringArray col0 = Assert.IsType<StringArray>(retained[2].Column(0));
-                int dataEnd = col0.ValueOffsets[col0.Length];
-                Assert.Equal((dataEnd + 63) & ~63, col0.ValueBuffer.Length);
-                Assert.Equal((((col0.Length + 1) * sizeof(int)) + 63) & ~63, col0.ValueOffsetsBuffer.Length);
-                Assert.False(MemoryMarshal.TryGetArray(col0.ValueBuffer.Memory, out _));
-                Assert.False(MemoryMarshal.TryGetArray(col0.ValueOffsetsBuffer.Memory, out _));
-                AssertZeroedPaddingTail(col0.ValueBuffer, dataEnd);
+                Assert.True(b1s.IsNull(0));
+                Assert.Equal("{\"i\":101,\"s\":\"row_101\"}", b1s.GetString(1));
+                Assert.True(b1s.IsNull(202));
+                Assert.Equal("[100,101]", b1l.GetString(0));
+                Assert.Equal("[null,102]", b1l.GetString(1));
+                Assert.True(b1l.IsNull(2));
+
+                Assert.Equal("{\"i\":500,\"s\":\"row_500\"}", b2s.GetString(0));
+                Assert.True(b2s.IsNull(1));
+                Assert.Equal("{\"i\":702,\"s\":\"row_702\"}", b2s.GetString(202));
+                Assert.True(b2l.IsNull(0));
+                Assert.Equal("[null,502]", b2l.GetString(1));
+                Assert.True(b2l.IsNull(202));
+
+                foreach (StringArray col in new[] { b1s, b1l, b2s, b2l })
+                {
+                    int dataEnd = col.ValueOffsets[col.Length];
+                    int offsetByteLen = (col.Length + 1) * sizeof(int);
+                    int bitmapByteLen = (col.Length + 7) >> 3;
+                    Assert.Equal((dataEnd + 63) & ~63, col.ValueBuffer.Length);
+                    Assert.Equal((offsetByteLen + 63) & ~63, col.ValueOffsetsBuffer.Length);
+                    Assert.Equal((bitmapByteLen + 63) & ~63, col.NullBitmapBuffer.Length);
+                    Assert.False(MemoryMarshal.TryGetArray(col.ValueBuffer.Memory, out _));
+                    Assert.False(MemoryMarshal.TryGetArray(col.ValueOffsetsBuffer.Memory, out _));
+                    Assert.False(MemoryMarshal.TryGetArray(col.NullBitmapBuffer.Memory, out _));
+                    AssertZeroedPaddingTail(col.ValueBuffer, dataEnd);
+                    AssertZeroedPaddingTail(col.ValueOffsetsBuffer, offsetByteLen);
+                    AssertZeroedPaddingTail(col.NullBitmapBuffer, bitmapByteLen);
+                    AssertUnusedBitmapHighBitsZero(col.NullBitmapBuffer, col.Length);
+                }
 
                 using MemoryStream ms = new MemoryStream();
                 using (ArrowStreamWriter ipcWriter = new ArrowStreamWriter(ms, stream.Schema, leaveOpen: true))
@@ -515,7 +679,21 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 {
                     using RecordBatch? roundTripped = await ipcReader.ReadNextRecordBatchAsync();
                     if (roundTripped == null) break;
-                    readBatches++;
+                    RecordBatch expected = retained[readBatches++];
+                    Assert.Equal(expected.Length, roundTripped.Length);
+                    Assert.Equal(expected.ColumnCount, roundTripped.ColumnCount);
+                    for (int c = 0; c < expected.ColumnCount; c++)
+                    {
+                        StringArray expCol = Assert.IsType<StringArray>(expected.Column(c));
+                        StringArray actCol = Assert.IsType<StringArray>(roundTripped.Column(c));
+                        Assert.Equal(expCol.NullCount, actCol.NullCount);
+                        for (int r = 0; r < expected.Length; r++)
+                        {
+                            Assert.Equal(expCol.IsNull(r), actCol.IsNull(r));
+                            if (!expCol.IsNull(r))
+                                Assert.Equal(expCol.GetString(r), actCol.GetString(r));
+                        }
+                    }
                 }
                 Assert.Equal(4, readBatches);
             }
@@ -689,6 +867,16 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             ReadOnlySpan<byte> tail = buffer.Span.Slice(dataEnd);
             for (int i = 0; i < tail.Length; i++)
                 Assert.Equal(0, tail[i]);
+        }
+
+        private static void AssertUnusedBitmapHighBitsZero(ArrowBuffer bitmapBuffer, int rowCount)
+        {
+            int rem = rowCount & 7;
+            if (rem == 0)
+                return;
+            byte lastByte = bitmapBuffer.Span[rowCount >> 3];
+            byte unusedMask = (byte)(0xFF << rem);
+            Assert.Equal(0, lastByte & unusedMask);
         }
 
         private sealed class TrackingFailingAllocator : MemoryAllocator
