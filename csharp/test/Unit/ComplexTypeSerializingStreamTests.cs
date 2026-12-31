@@ -15,9 +15,13 @@
 */
 
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -26,6 +30,7 @@ using System.Threading.Tasks;
 using Apache.Arrow;
 using Apache.Arrow.Adbc.Extensions;
 using Apache.Arrow.Ipc;
+using Apache.Arrow.Memory;
 using Apache.Arrow.Scalars;
 using Apache.Arrow.Types;
 using Xunit;
@@ -169,7 +174,7 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 new FloatArray.Builder().Append(-0.0f).AppendNull().Append(float.Epsilon).Build(),
                 new DoubleArray.Builder().Append(-double.MaxValue).AppendNull().Append(-0.0).Build(),
                 new StringArray.Builder().Append("\"\\\b\f\n\r\t\0<&>雪😀\u2028\ud800").AppendNull().Append("").Build(),
-                new BinaryArray.Builder().Append(new byte[] { 0, 255, 1 }).AppendNull().Append(System.Array.Empty<byte>()).Build(),
+                new BinaryArray.Builder().Append(new byte[] { 0, 255, 1 }.AsSpan()).AppendNull().Append(ReadOnlySpan<byte>.Empty).Build(),
                 new Decimal128Array.Builder(new Decimal128Type(38, 6)).Append("12345678901234567890123456789012.340000").AppendNull().Append("-0.000001").Build(),
                 new Decimal256Array.Builder(new Decimal256Type(76, 3)).Append("123456789012345678901234567890123456789012345678901234567890.120").AppendNull().Append("0.000").Build(),
                 new Date32Array.Builder().Append(new DateTime(1960, 1, 2)).AppendNull().Append(new DateTime(2024, 2, 29)).Build(),
@@ -331,6 +336,413 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 Assert.Same(scalar, result.Column(1));
             }
             Assert.Null(await stream.ReadNextRecordBatchAsync());
+        }
+
+        [Fact]
+        public async Task InvalidUtf8Bytes_InStringsStructsListsAndMaps_MatchReference()
+        {
+            byte[][] rawSamples =
+            {
+                Encoding.UTF8.GetBytes("ascii"),
+                Encoding.UTF8.GetBytes("valid雪😀"),
+                new byte[] { 0x61, 0xFF, 0x62 },       // stray 0xFF
+                new byte[] { 0xED, 0xA0, 0x80 },       // UTF-8 encoded lone high surrogate U+D800
+                new byte[] { 0xC0, 0xAF },             // overlong '/'
+                new byte[] { 0xE2, 0x82 },             // truncated 3-byte
+                new byte[] { 0xF0, 0x9F, 0x98 },       // truncated 4-byte
+                new byte[] { 0xEF, 0xBF, 0xBD },       // valid U+FFFD
+            };
+
+            using StringArray rawStrings = BuildRawStringArray(rawSamples);
+
+            ArrowBuffer.Builder<int> listOffsets = new ArrowBuffer.Builder<int>();
+            listOffsets.Append(0);
+            listOffsets.Append(rawSamples.Length);
+            using ListArray list = new ListArray(new ListType(StringType.Default), 1, listOffsets.Build(), rawStrings, ArrowBuffer.Empty);
+            await AssertMatchesReference(list, "ARRAY<STRING>");
+
+            StructType st = new StructType(new[] { new Field("s", StringType.Default, true) });
+            using StructArray structs = new StructArray(st, rawSamples.Length, new IArrowArray[] { rawStrings }, ArrowBuffer.Empty);
+            await AssertMatchesReference(structs, "STRUCT<s:STRING>");
+
+            StructType entryType = new StructType(new[]
+            {
+                new Field("key", StringType.Default, false),
+                new Field("value", StringType.Default, true),
+            });
+            using StringArray mapValues = BuildRawStringArray(Enumerable.Reverse(rawSamples).ToArray());
+            using StructArray mapEntries = new StructArray(entryType, rawSamples.Length, new IArrowArray[] { rawStrings, mapValues }, ArrowBuffer.Empty);
+            ArrowBuffer.Builder<int> mapOffsets = new ArrowBuffer.Builder<int>();
+            mapOffsets.Append(0);
+            mapOffsets.Append(rawSamples.Length);
+            using MapArray map = new MapArray(new MapType(StringType.Default, StringType.Default), 1, mapOffsets.Build(), mapEntries, ArrowBuffer.Empty);
+            await AssertMatchesReference(map, "MAP<STRING,STRING>");
+        }
+
+        [Fact]
+        public void CanWriteDirectUtf8_EnforcesSystemTextJsonTokenByteLimit()
+        {
+#if NET8_0_OR_GREATER
+            Assert.True(ComplexTypeSerializingStream.CanWriteDirectUtf8(Encoding.UTF8.GetBytes("hello雪")));
+            Assert.False(ComplexTypeSerializingStream.CanWriteDirectUtf8(new byte[] { 0xFF }));
+
+            byte[] oversized = new byte[ComplexTypeSerializingStream.MaxUtf8JsonTokenBytes + 1];
+            Assert.False(ComplexTypeSerializingStream.CanWriteDirectUtf8(oversized));
+            Assert.True(ComplexTypeSerializingStream.CanWriteDirectUtf8(oversized.AsSpan(0, ComplexTypeSerializingStream.MaxUtf8JsonTokenBytes)));
+
+            using MemoryStream ms = new MemoryStream();
+            using Utf8JsonWriter writer = new Utf8JsonWriter(ms);
+            Assert.Throws<ArgumentException>(() => writer.WriteStringValue(oversized));
+#else
+            Assert.False(ComplexTypeSerializingStream.CanWriteDirectUtf8(Encoding.UTF8.GetBytes("hello")));
+#endif
+        }
+
+        [Fact]
+        public async Task DirectBuffers_UseExactSizeNativeAllocatorAndRoundTripIpc()
+        {
+            StructType st = new StructType(new[]
+            {
+                new Field("i", Int32Type.Default, true),
+                new Field("s", StringType.Default, true),
+            });
+            ListType lt = new ListType(Int64Type.Default);
+            Schema schema = new Schema(new[]
+            {
+                new Field("col_struct", st, true, new Dictionary<string, string> { ["Spark:DataType:SqlName"] = "STRUCT<i:INT,s:STRING>" }),
+                new Field("col_list", lt, true, new Dictionary<string, string> { ["Spark:DataType:SqlName"] = "ARRAY<BIGINT>" }),
+            }, null);
+
+            RecordBatch emptyBatch = new RecordBatch(schema, new IArrowArray[]
+            {
+                new StructArray(st, 0, new IArrowArray[] { new Int32Array.Builder().Build(), new StringArray.Builder().Build() }, ArrowBuffer.Empty),
+                new ListArray.Builder(Int64Type.Default).Build(),
+            }, 0);
+
+            ArrowBuffer allNullBitmap = new ArrowBuffer.BitmapBuilder().Append(false).Append(false).Append(false).Build();
+            ListArray.Builder nullListB = new ListArray.Builder(Int64Type.Default);
+            nullListB.AppendNull(); nullListB.AppendNull(); nullListB.AppendNull();
+            RecordBatch allNullBatch = new RecordBatch(schema, new IArrowArray[]
+            {
+                new StructArray(st, 3, new IArrowArray[]
+                {
+                    new Int32Array.Builder().Append(1).Append(2).Append(3).Build(),
+                    new StringArray.Builder().Append("a").Append("b").Append("c").Build(),
+                }, allNullBitmap, 3),
+                nullListB.Build(),
+            }, 3);
+
+            RecordBatch MakeDataBatch(int seed, int rowCount)
+            {
+                Int32Array.Builder ib = new Int32Array.Builder();
+                StringArray.Builder sb = new StringArray.Builder();
+                ListArray.Builder lb = new ListArray.Builder(Int64Type.Default);
+                Int64Array.Builder vb = (Int64Array.Builder)lb.ValueBuilder;
+                for (int r = 0; r < rowCount; r++)
+                {
+                    ib.Append(seed + r);
+                    sb.Append("row_" + (seed + r));
+                    lb.Append();
+                    if (r == 1) vb.AppendNull(); else vb.Append(seed + r);
+                    vb.Append(seed + r + 1L);
+                }
+                return new RecordBatch(schema, new IArrowArray[]
+                {
+                    new StructArray(st, rowCount, new IArrowArray[] { ib.Build(), sb.Build() }, ArrowBuffer.Empty),
+                    lb.Build(),
+                }, rowCount);
+            }
+
+            RecordBatch dataBatch1 = MakeDataBatch(100, 200);
+            RecordBatch dataBatch2 = MakeDataBatch(500, 200);
+
+            using StubArrowArrayStream inner = new StubArrowArrayStream(schema, new[] { emptyBatch, allNullBatch, dataBatch1, dataBatch2 });
+            using ComplexTypeSerializingStream stream = new ComplexTypeSerializingStream(inner);
+
+            List<RecordBatch> retained = new List<RecordBatch>();
+            while (true)
+            {
+                RecordBatch? b = await stream.ReadNextRecordBatchAsync();
+                if (b == null) break;
+                retained.Add(b);
+            }
+
+            try
+            {
+                Assert.Equal(4, retained.Count);
+                Assert.Equal(0, retained[0].Length);
+                Assert.False(stream.HasRetainedScratchState);
+
+                StringArray allNullCol = Assert.IsType<StringArray>(retained[1].Column(0));
+                Assert.Equal(3, allNullCol.NullCount);
+                Assert.Equal(0, allNullCol.ValueBuffer.Length);
+                Assert.Equal(64, allNullCol.ValueOffsetsBuffer.Length);
+                Assert.Equal(64, allNullCol.NullBitmapBuffer.Length);
+                Assert.False(MemoryMarshal.TryGetArray(allNullCol.ValueOffsetsBuffer.Memory, out _));
+                Assert.False(MemoryMarshal.TryGetArray(allNullCol.NullBitmapBuffer.Memory, out _));
+                for (int r = 0; r < 3; r++)
+                {
+                    Assert.True(allNullCol.IsNull(r));
+                    Assert.True(retained[1].Column(1).IsNull(r));
+                }
+
+                Assert.Equal("{\"i\":100,\"s\":\"row_100\"}", ((StringArray)retained[2].Column(0)).GetString(0));
+                Assert.Equal("[100,101]", ((StringArray)retained[2].Column(1)).GetString(0));
+                Assert.Equal("[null,102]", ((StringArray)retained[2].Column(1)).GetString(1));
+                Assert.Equal("{\"i\":500,\"s\":\"row_500\"}", ((StringArray)retained[3].Column(0)).GetString(0));
+
+                StringArray col0 = Assert.IsType<StringArray>(retained[2].Column(0));
+                int dataEnd = col0.ValueOffsets[col0.Length];
+                Assert.Equal((dataEnd + 63) & ~63, col0.ValueBuffer.Length);
+                Assert.Equal((((col0.Length + 1) * sizeof(int)) + 63) & ~63, col0.ValueOffsetsBuffer.Length);
+                Assert.False(MemoryMarshal.TryGetArray(col0.ValueBuffer.Memory, out _));
+                Assert.False(MemoryMarshal.TryGetArray(col0.ValueOffsetsBuffer.Memory, out _));
+                AssertZeroedPaddingTail(col0.ValueBuffer, dataEnd);
+
+                using MemoryStream ms = new MemoryStream();
+                using (ArrowStreamWriter ipcWriter = new ArrowStreamWriter(ms, stream.Schema, leaveOpen: true))
+                {
+                    await ipcWriter.WriteStartAsync();
+                    foreach (RecordBatch rb in retained)
+                        await ipcWriter.WriteRecordBatchAsync(rb);
+                    await ipcWriter.WriteEndAsync();
+                }
+
+                ms.Position = 0;
+                using ArrowStreamReader ipcReader = new ArrowStreamReader(ms);
+                int readBatches = 0;
+                while (true)
+                {
+                    using RecordBatch? roundTripped = await ipcReader.ReadNextRecordBatchAsync();
+                    if (roundTripped == null) break;
+                    readBatches++;
+                }
+                Assert.Equal(4, readBatches);
+            }
+            finally
+            {
+                foreach (RecordBatch rb in retained)
+                    rb.Dispose();
+            }
+        }
+
+        [Fact]
+        public async Task ExceptionPaths_DisposePartiallyAllocatedNativeBuffers()
+        {
+            StructType smallStruct = new StructType(new[] { new Field("v", Int32Type.Default, true) });
+            Schema buildFailSchema = new Schema(new[]
+            {
+                new Field("s", smallStruct, true, new Dictionary<string, string> { ["Spark:DataType:SqlName"] = "STRUCT<v:INT>" })
+            }, null);
+
+            RecordBatch MakeNullableStructBatch() => new RecordBatch(buildFailSchema, new IArrowArray[]
+            {
+                new StructArray(
+                    smallStruct,
+                    2,
+                    new IArrowArray[] { new Int32Array.Builder().Append(1).AppendNull().Build() },
+                    new ArrowBuffer.BitmapBuilder().Append(true).Append(false).Build(),
+                    1)
+            }, 2);
+
+            foreach (int failOnCall in new[] { 2, 3 })
+            {
+                TrackingFailingAllocator allocator = new TrackingFailingAllocator(failOnCall);
+                using StubArrowArrayStream inner = new StubArrowArrayStream(buildFailSchema, new[] { MakeNullableStructBatch() });
+                using ComplexTypeSerializingStream stream = new ComplexTypeSerializingStream(inner, allocator);
+                await Assert.ThrowsAsync<OutOfMemoryException>(() => stream.ReadNextRecordBatchAsync().AsTask());
+                Assert.Equal(failOnCall, allocator.TotalAllocations);
+                Assert.Equal(0, allocator.ActiveAllocations);
+            }
+
+            RecordBatch allNullStructBatch = new RecordBatch(buildFailSchema, new IArrowArray[]
+            {
+                new StructArray(
+                    smallStruct,
+                    2,
+                    new IArrowArray[] { new Int32Array.Builder().AppendNull().AppendNull().Build() },
+                    new ArrowBuffer.BitmapBuilder().Append(false).Append(false).Build(),
+                    2)
+            }, 2);
+            {
+                TrackingFailingAllocator allocator = new TrackingFailingAllocator(failOnCall: 2);
+                using StubArrowArrayStream inner = new StubArrowArrayStream(buildFailSchema, new[] { allNullStructBatch });
+                using ComplexTypeSerializingStream stream = new ComplexTypeSerializingStream(inner, allocator);
+                await Assert.ThrowsAsync<OutOfMemoryException>(() => stream.ReadNextRecordBatchAsync().AsTask());
+                Assert.Equal(2, allocator.TotalAllocations);
+                Assert.Equal(0, allocator.ActiveAllocations);
+            }
+
+            ListType dblListType = new ListType(DoubleType.Default);
+            Schema multiColSchema = new Schema(new[]
+            {
+                new Field("c0", smallStruct, true, new Dictionary<string, string> { ["Spark:DataType:SqlName"] = "STRUCT<v:INT>" }),
+                new Field("scalar", Int32Type.Default, true),
+                new Field("c2", dblListType, true, new Dictionary<string, string> { ["Spark:DataType:SqlName"] = "ARRAY<DOUBLE>" }),
+            }, null);
+
+            using Int32Array scalarCol = new Int32Array.Builder().Append(42).Build();
+            ListArray.Builder nanList = new ListArray.Builder(DoubleType.Default);
+            nanList.Append();
+            ((DoubleArray.Builder)nanList.ValueBuilder).Append(double.NaN);
+            RecordBatch multiColBatch = new RecordBatch(multiColSchema, new IArrowArray[]
+            {
+                new StructArray(smallStruct, 1, new IArrowArray[] { new Int32Array.Builder().Append(7).Build() }, ArrowBuffer.Empty),
+                scalarCol,
+                nanList.Build(),
+            }, 1);
+
+            {
+                TrackingFailingAllocator allocator = new TrackingFailingAllocator();
+                using StubArrowArrayStream inner = new StubArrowArrayStream(multiColSchema, new[] { multiColBatch });
+                using ComplexTypeSerializingStream stream = new ComplexTypeSerializingStream(inner, allocator);
+                await Assert.ThrowsAsync<ArgumentException>(() => stream.ReadNextRecordBatchAsync().AsTask());
+                Assert.True(allocator.TotalAllocations >= 2);
+                Assert.Equal(0, allocator.ActiveAllocations);
+                Assert.Equal(42, scalarCol.GetValue(0));
+            }
+        }
+
+        [Fact]
+        public async Task OversizedBatch_DropsRetainedScratchOnCompletionAndMidBatchError()
+        {
+            StructType st = new StructType(new[]
+            {
+                new Field("payload", StringType.Default, true),
+                new Field("score", DoubleType.Default, true),
+            });
+            Schema schema = new Schema(new[]
+            {
+                new Field("s", st, true, new Dictionary<string, string> { ["Spark:DataType:SqlName"] = "STRUCT<payload:STRING,score:DOUBLE>" })
+            }, null);
+
+            RecordBatch MakeLargeBatch(double lastScore)
+            {
+                string chunk = new string('x', 128 * 1024);
+                StringArray.Builder payloads = new StringArray.Builder();
+                DoubleArray.Builder scores = new DoubleArray.Builder();
+                for (int i = 0; i < 9; i++)
+                {
+                    payloads.Append(chunk);
+                    scores.Append(1.0);
+                }
+                payloads.Append("end");
+                scores.Append(lastScore);
+                return new RecordBatch(schema, new IArrowArray[]
+                {
+                    new StructArray(st, 10, new IArrowArray[] { payloads.Build(), scores.Build() }, ArrowBuffer.Empty)
+                }, 10);
+            }
+
+            RecordBatch smallBatch = new RecordBatch(schema, new IArrowArray[]
+            {
+                new StructArray(st, 1, new IArrowArray[]
+                {
+                    new StringArray.Builder().Append("ok").Build(),
+                    new DoubleArray.Builder().Append(2.5).Build(),
+                }, ArrowBuffer.Empty)
+            }, 1);
+
+            using (StubArrowArrayStream inner = new StubArrowArrayStream(schema, new[] { MakeLargeBatch(1.0), smallBatch }))
+            using (ComplexTypeSerializingStream stream = new ComplexTypeSerializingStream(inner))
+            {
+                using (RecordBatch? first = await stream.ReadNextRecordBatchAsync())
+                {
+                    Assert.NotNull(first);
+                    Assert.False(stream.HasRetainedUtf8Writer);
+                }
+                using (RecordBatch? second = await stream.ReadNextRecordBatchAsync())
+                {
+                    Assert.NotNull(second);
+                    Assert.Equal("{\"payload\":\"ok\",\"score\":2.5}", ((StringArray)second!.Column(0)).GetString(0));
+                    Assert.True(stream.HasRetainedUtf8Writer);
+                }
+                Assert.Null(await stream.ReadNextRecordBatchAsync());
+                Assert.False(stream.HasRetainedScratchState);
+            }
+
+            using (StubArrowArrayStream inner = new StubArrowArrayStream(schema, new[] { MakeLargeBatch(double.NaN) }))
+            using (ComplexTypeSerializingStream stream = new ComplexTypeSerializingStream(inner))
+            {
+                await Assert.ThrowsAsync<ArgumentException>(() => stream.ReadNextRecordBatchAsync().AsTask());
+                Assert.False(stream.HasRetainedUtf8Writer);
+            }
+        }
+
+        private static StringArray BuildRawStringArray(byte[][] values)
+        {
+            ArrowBuffer.Builder<int> offsets = new ArrowBuffer.Builder<int>();
+            ArrowBuffer.Builder<byte> data = new ArrowBuffer.Builder<byte>();
+            int pos = 0;
+            offsets.Append(0);
+            foreach (byte[] v in values)
+            {
+                data.Append(v);
+                pos += v.Length;
+                offsets.Append(pos);
+            }
+            return new StringArray(values.Length, offsets.Build(), data.Build(), ArrowBuffer.Empty, 0, 0);
+        }
+
+        private static void AssertZeroedPaddingTail(ArrowBuffer buffer, int dataEnd)
+        {
+            ReadOnlySpan<byte> tail = buffer.Span.Slice(dataEnd);
+            for (int i = 0; i < tail.Length; i++)
+                Assert.Equal(0, tail[i]);
+        }
+
+        private sealed class TrackingFailingAllocator : MemoryAllocator
+        {
+            private readonly MemoryAllocator _inner;
+            private readonly int _failOnCall;
+            private int _calls;
+            private int _active;
+
+            public TrackingFailingAllocator(int failOnCall = 0)
+            {
+                _inner = MemoryAllocator.Default.Value;
+                _failOnCall = failOnCall;
+            }
+
+            public int TotalAllocations => _calls;
+
+            public int ActiveAllocations => _active;
+
+            protected override IMemoryOwner<byte> AllocateInternal(int length, out int bytesAllocated)
+            {
+                int call = Interlocked.Increment(ref _calls);
+                if (_failOnCall > 0 && call == _failOnCall)
+                    throw new OutOfMemoryException($"Simulated allocation failure on call {call}");
+
+                IMemoryOwner<byte> innerOwner = _inner.Allocate(length);
+                bytesAllocated = innerOwner.Memory.Length;
+                Interlocked.Increment(ref _active);
+                return new TrackedOwner(innerOwner, this);
+            }
+
+            private sealed class TrackedOwner : IMemoryOwner<byte>
+            {
+                private readonly IMemoryOwner<byte> _inner;
+                private readonly TrackingFailingAllocator _parent;
+                private int _disposed;
+
+                public TrackedOwner(IMemoryOwner<byte> inner, TrackingFailingAllocator parent)
+                {
+                    _inner = inner;
+                    _parent = parent;
+                }
+
+                public Memory<byte> Memory => _inner.Memory;
+
+                public void Dispose()
+                {
+                    if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                    {
+                        _inner.Dispose();
+                        Interlocked.Decrement(ref _parent._active);
+                    }
+                }
+            }
         }
 
         // ----- helpers -----------------------------------------------------

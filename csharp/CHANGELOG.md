@@ -25,6 +25,7 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 - Reduce CPU use and allocations when returning complex values as JSON strings.
 - Reduce repeated string decoding when sorting native SEA table metadata (#826).
 - Poll SEA statements immediately, then wait the configured polling interval between incomplete polls (#822).
+- Write complex-type JSON directly into native Arrow UTF-8 buffers without intermediate copies or UTF-16 string transcoding.
 
 ## [1.2.0] - 2026-12-15
 
