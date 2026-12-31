@@ -224,8 +224,10 @@ namespace AdbcDrivers.Databricks
         }
 
 #if NET8_0_OR_GREATER
+        // JsonSerializer writes TimeOnly in the TimeSpan "c" format: "01:02:03" for whole seconds,
+        // "01:02:03.4560000" otherwise.
         private static void WriteTimeOnlyValue(Utf8JsonWriter writer, TimeOnly value) =>
-            writer.WriteStringValue(value.ToString("O", CultureInfo.InvariantCulture));
+            writer.WriteStringValue(value.ToTimeSpan().ToString("c", CultureInfo.InvariantCulture));
 
         private static void WriteHalfValue(Utf8JsonWriter writer, Half value)
         {

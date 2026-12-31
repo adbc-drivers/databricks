@@ -194,8 +194,9 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 new TimestampArray.Builder(new TimestampType(TimeUnit.Microsecond, (string?)null)).Append(new DateTimeOffset(1960, 1, 2, 3, 4, 5, TimeSpan.Zero)).AppendNull().Append(DateTimeOffset.FromUnixTimeSeconds(0)).Build(),
                 new TimestampArray.Builder(new TimestampType(TimeUnit.Nanosecond, "UTC")).Append(new DateTimeOffset(1960, 1, 2, 3, 4, 5, TimeSpan.Zero)).AppendNull().Append(DateTimeOffset.FromUnixTimeSeconds(0)).Build(),
 #if NET6_0_OR_GREATER
-                new Time32Array.Builder(TimeUnit.Millisecond).Append(new TimeOnly(1, 2, 3, 456)).AppendNull().Append(new TimeOnly(23, 59, 59, 999)).Build(),
-                new Time64Array.Builder(TimeUnit.Nanosecond).Append(new TimeOnly(1, 2, 3, 456).Add(TimeSpan.FromTicks(7890))).AppendNull().Append(new TimeOnly(23, 59, 59, 999).Add(TimeSpan.FromTicks(9990))).Build(),
+                // Whole-second and midnight values have no fractional digits in JsonSerializer's output.
+                new Time32Array.Builder(TimeUnit.Millisecond).Append(new TimeOnly(1, 2, 3)).AppendNull().Append(new TimeOnly(23, 59, 59, 999)).Build(),
+                new Time64Array.Builder(TimeUnit.Nanosecond).Append(TimeOnly.MinValue).AppendNull().Append(new TimeOnly(23, 59, 59, 999).Add(TimeSpan.FromTicks(9990))).Build(),
 #endif
                 new LargeStringArray.Builder().Append("large string 雪").AppendNull().Append("").Build(),
                 new LargeBinaryArray.Builder().Append(new byte[] { 0, 255, 1 }).AppendNull().Append(System.Array.Empty<byte>()).Build(),
@@ -257,8 +258,10 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                     new Decimal32Array.Builder(new Decimal32Type(9, 2)).Append("123.45").AppendNull().Append("-0.01").Build(),
                     new Decimal64Array.Builder(new Decimal64Type(18, 2)).Append("1234567890123456.78").AppendNull().Append("-0.01").Build(),
 #if NET6_0_OR_GREATER
-                    new Time32Array.Builder(TimeUnit.Millisecond).Append(new TimeOnly(1, 2, 3, 456)).AppendNull().Append(new TimeOnly(23, 59, 59, 999)).Build(),
-                    new Time64Array.Builder(TimeUnit.Nanosecond).Append(new TimeOnly(1, 2, 3, 456).Add(TimeSpan.FromTicks(7890))).AppendNull().Append(new TimeOnly(23, 59, 59, 999).Add(TimeSpan.FromTicks(9990))).Build(),
+                    new Time32Array.Builder(TimeUnit.Millisecond).Append(new TimeOnly(1, 2, 3, 456)).AppendNull().Append(new TimeOnly(23, 59, 59, 999))
+                        .Append(new TimeOnly(1, 2, 3)).Append(TimeOnly.MinValue).Build(),
+                    new Time64Array.Builder(TimeUnit.Nanosecond).Append(new TimeOnly(1, 2, 3, 456).Add(TimeSpan.FromTicks(7890))).AppendNull().Append(new TimeOnly(23, 59, 59, 999).Add(TimeSpan.FromTicks(9990)))
+                        .Append(new TimeOnly(1, 2, 3)).Append(TimeOnly.MinValue).Build(),
 #endif
                     new LargeStringArray.Builder().Append("large string 雪").AppendNull().Append("").Build(),
                     new LargeBinaryArray.Builder().Append(new byte[] { 0, 255, 1 }).AppendNull().Append(System.Array.Empty<byte>()).Build(),
