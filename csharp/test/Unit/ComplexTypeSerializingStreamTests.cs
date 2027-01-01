@@ -25,6 +25,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Apache.Arrow;
 using Apache.Arrow.Adbc.Extensions;
+using Apache.Arrow.Arrays;
 using Apache.Arrow.Ipc;
 using Apache.Arrow.Scalars;
 using Apache.Arrow.Types;
@@ -115,6 +116,17 @@ namespace AdbcDrivers.Databricks.Tests.Unit
         }
 
         [Fact]
+        public async Task Array_TimestampWithoutTimezone_MatchesObjectSerialization()
+        {
+            ListArray.Builder b = new ListArray.Builder(new TimestampType(TimeUnit.Microsecond, (string?)null));
+            TimestampArray.Builder vb = (TimestampArray.Builder)b.ValueBuilder;
+            b.Append();
+            vb.Append(new DateTimeOffset(2024, 1, 1, 7, 0, 0, TimeSpan.Zero));
+            Assert.Equal("[\"2024-01-01T07:00:00+00:00\"]",
+                await Serialize("ARRAY<TIMESTAMP_NTZ>", b.Build()));
+        }
+
+        [Fact]
         public async Task Array_YearMonthInterval_Format()
         {
             ListArray.Builder b = new ListArray.Builder(new IntervalType(IntervalUnit.YearMonth));
@@ -170,10 +182,54 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 new DoubleArray.Builder().Append(-double.MaxValue).AppendNull().Append(-0.0).Build(),
                 new StringArray.Builder().Append("\"\\\b\f\n\r\t\0<&>雪😀\u2028\ud800").AppendNull().Append("").Build(),
                 new BinaryArray.Builder().Append(new byte[] { 0, 255, 1 }).AppendNull().Append(System.Array.Empty<byte>()).Build(),
+                new Decimal32Array.Builder(new Decimal32Type(9, 2)).Append("123.45").AppendNull().Append("-0.01").Build(),
+                new Decimal64Array.Builder(new Decimal64Type(18, 2)).Append("1234567890123456.78").AppendNull().Append("-0.01").Build(),
                 new Decimal128Array.Builder(new Decimal128Type(38, 6)).Append("12345678901234567890123456789012.340000").AppendNull().Append("-0.000001").Build(),
                 new Decimal256Array.Builder(new Decimal256Type(76, 3)).Append("123456789012345678901234567890123456789012345678901234567890.120").AppendNull().Append("0.000").Build(),
                 new Date32Array.Builder().Append(new DateTime(1960, 1, 2)).AppendNull().Append(new DateTime(2024, 2, 29)).Build(),
+                new Date64Array.Builder().Append(new DateTime(1960, 1, 2)).AppendNull().Append(new DateTime(2024, 2, 29)).Build(),
                 new TimestampArray.Builder(new TimestampType(TimeUnit.Microsecond, "UTC")).Append(new DateTimeOffset(1960, 1, 2, 3, 4, 5, TimeSpan.Zero)).AppendNull().Append(DateTimeOffset.FromUnixTimeSeconds(0)).Build(),
+                new TimestampArray.Builder(new TimestampType(TimeUnit.Second, (string?)null)).Append(new DateTimeOffset(1960, 1, 2, 3, 4, 5, TimeSpan.Zero)).AppendNull().Append(DateTimeOffset.FromUnixTimeSeconds(0)).Build(),
+                new TimestampArray.Builder(new TimestampType(TimeUnit.Millisecond, "UTC")).Append(new DateTimeOffset(1960, 1, 2, 3, 4, 5, TimeSpan.Zero)).AppendNull().Append(DateTimeOffset.FromUnixTimeSeconds(0)).Build(),
+                new TimestampArray.Builder(new TimestampType(TimeUnit.Microsecond, (string?)null)).Append(new DateTimeOffset(1960, 1, 2, 3, 4, 5, TimeSpan.Zero)).AppendNull().Append(DateTimeOffset.FromUnixTimeSeconds(0)).Build(),
+                new TimestampArray.Builder(new TimestampType(TimeUnit.Nanosecond, "UTC")).Append(new DateTimeOffset(1960, 1, 2, 3, 4, 5, TimeSpan.Zero)).AppendNull().Append(DateTimeOffset.FromUnixTimeSeconds(0)).Build(),
+#if NET6_0_OR_GREATER
+                // Whole-second and midnight values have no fractional digits in JsonSerializer's output.
+                new Time32Array.Builder(TimeUnit.Millisecond).Append(new TimeOnly(1, 2, 3)).AppendNull().Append(new TimeOnly(23, 59, 59, 999)).Build(),
+                new Time64Array.Builder(TimeUnit.Nanosecond).Append(TimeOnly.MinValue).AppendNull().Append(new TimeOnly(23, 59, 59, 999).Add(TimeSpan.FromTicks(9990))).Build(),
+#endif
+                // The same times as raw values, so .NET Framework runs them too. There, Time32 and
+                // Time64 have no direct writer and ValueAt returns them as TimeSpan.
+                // 01:02:03 and 23:59:59.999 in milliseconds; 00:00:00 and 23:59:59.999999 in nanoseconds.
+                new Time32Array.Builder(TimeUnit.Millisecond).Append(3_723_000).AppendNull().Append(86_399_999).Build(),
+                new Time64Array.Builder(TimeUnit.Nanosecond).Append(0L).AppendNull().Append(86_399_999_999_000L).Build(),
+                new LargeStringArray.Builder().Append("large string 雪").AppendNull().Append("").Build(),
+                new LargeBinaryArray.Builder().Append(new byte[] { 0, 255, 1 }).AppendNull().Append(System.Array.Empty<byte>()).Build(),
+                new FixedSizeBinaryArray(new ArrayData(new FixedSizeBinaryType(2), 3, 0, 0,
+                    new[] { ArrowBuffer.Empty, new ArrowBuffer(new byte[] { 0, 255, 1, 2, 3, 4 }) }, System.Array.Empty<ArrayData>())),
+                new DictionaryArray(new DictionaryType(Int8Type.Default, StringType.Default, false),
+                    new Int8Array.Builder().Append(1).AppendNull().Append(0).Build(),
+                    new StringArray.Builder().Append("zero").Append("one").Build()),
+#if NET6_0_OR_GREATER
+                new HalfFloatArray.Builder().Append((Half)0.33325f).AppendNull().Append((Half)(-0.0f)).Build(),
+#endif
+                new DayTimeIntervalArray.Builder().Append(new DayTimeInterval(3, 1234)).AppendNull().Append(new DayTimeInterval(-1, -5)).Build(),
+                new MonthDayNanosecondIntervalArray.Builder().Append(new MonthDayNanosecondInterval(2, 3, 456)).AppendNull().Append(new MonthDayNanosecondInterval(-1, 0, -1)).Build(),
+                new SparseUnionArray(
+                    new UnionType(new[]
+                    {
+                        new Field("string", StringType.Default, true),
+                        new Field("int", Int32Type.Default, true),
+                    }, new[] { 0, 1 }, UnionMode.Sparse),
+                    3,
+                    new IArrowArray[]
+                    {
+                        new StringArray.Builder().Append("x").Append("y").Append("z").Build(),
+                        new Int32Array.Builder().Append(1).Append(2).Append(3).Build(),
+                    },
+                    new ArrowBuffer.Builder<byte>().AppendRange(new byte[] { 0, 1, 0 }).Build(),
+                    0,
+                    0),
                 new YearMonthIntervalArray.Builder().Append(new YearMonthInterval(-25)).AppendNull().Append(new YearMonthInterval(0)).Build(),
                 new DurationArray.Builder(DurationType.Microsecond).Append(-123456789L).AppendNull().Append(0).Build(),
                 new NullArray(3),
@@ -189,6 +245,53 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             await AssertMatchesReference(lists, "ARRAY<STRUCT<values>>");
             using IArrowArray slicedLists = ArrowArrayFactory.Slice(lists, 1, 3);
             await AssertMatchesReference(slicedLists, "ARRAY<STRUCT<values>>");
+        }
+
+        [Theory]
+        [InlineData("en-US")]
+        [InlineData("tr-TR")]
+        [InlineData("sv-SE")]
+        public async Task DirectArrowWriters_MatchReflectionAcrossCultures(string culture)
+        {
+            CultureInfo original = CultureInfo.CurrentCulture;
+            try
+            {
+                CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(culture);
+                IArrowArray[] arrays =
+                {
+                    new Date64Array.Builder().Append(new DateTime(1960, 1, 2)).AppendNull().Append(new DateTime(2024, 2, 29)).Build(),
+                    new Decimal32Array.Builder(new Decimal32Type(9, 2)).Append("123.45").AppendNull().Append("-0.01").Build(),
+                    new Decimal64Array.Builder(new Decimal64Type(18, 2)).Append("1234567890123456.78").AppendNull().Append("-0.01").Build(),
+#if NET6_0_OR_GREATER
+                    new Time32Array.Builder(TimeUnit.Millisecond).Append(new TimeOnly(1, 2, 3, 456)).AppendNull().Append(new TimeOnly(23, 59, 59, 999))
+                        .Append(new TimeOnly(1, 2, 3)).Append(TimeOnly.MinValue).Build(),
+                    new Time64Array.Builder(TimeUnit.Nanosecond).Append(new TimeOnly(1, 2, 3, 456).Add(TimeSpan.FromTicks(7890))).AppendNull().Append(new TimeOnly(23, 59, 59, 999).Add(TimeSpan.FromTicks(9990)))
+                        .Append(new TimeOnly(1, 2, 3)).Append(TimeOnly.MinValue).Build(),
+#endif
+                    // Raw-value copies of the rows above, which .NET Framework runs too:
+                    // 01:02:03.456, 23:59:59.999, 01:02:03 and 00:00:00 in milliseconds, then
+                    // 01:02:03.456789, 23:59:59.999999, 01:02:03 and 00:00:00 in nanoseconds.
+                    new Time32Array.Builder(TimeUnit.Millisecond).Append(3_723_456).AppendNull().Append(86_399_999)
+                        .Append(3_723_000).Append(0).Build(),
+                    new Time64Array.Builder(TimeUnit.Nanosecond).Append(3_723_456_789_000L).AppendNull().Append(86_399_999_999_000L)
+                        .Append(3_723_000_000_000L).Append(0L).Build(),
+                    new LargeStringArray.Builder().Append("large string 雪").AppendNull().Append("").Build(),
+                    new LargeBinaryArray.Builder().Append(new byte[] { 0, 255, 1 }).AppendNull().Append(System.Array.Empty<byte>()).Build(),
+                    new FixedSizeBinaryArray(new ArrayData(new FixedSizeBinaryType(2), 3, 0, 0,
+                        new[] { ArrowBuffer.Empty, new ArrowBuffer(new byte[] { 0, 255, 1, 2, 3, 4 }) }, System.Array.Empty<ArrayData>())),
+#if NET6_0_OR_GREATER
+                    new HalfFloatArray.Builder().Append((Half)0.33325f).AppendNull().Append((Half)(-0.0f)).Build(),
+#endif
+                    new DayTimeIntervalArray.Builder().Append(new DayTimeInterval(3, 1234)).AppendNull().Append(new DayTimeInterval(-1, -5)).Build(),
+                    new MonthDayNanosecondIntervalArray.Builder().Append(new MonthDayNanosecondInterval(2, 3, 456)).AppendNull().Append(new MonthDayNanosecondInterval(-1, 0, -1)).Build(),
+                };
+                foreach (IArrowArray array in arrays)
+                    await AssertMatchesReference(array, "ARRAY<value>");
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = original;
+            }
         }
 
         [Theory]
@@ -222,6 +325,18 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             {
                 CultureInfo.CurrentCulture = original;
             }
+        }
+
+        [Fact]
+        public async Task EmptyMapAndNullComplexRowKeepTheirOutput()
+        {
+            MapArray.Builder mapBuilder = new MapArray.Builder(new MapType(StringType.Default, Int32Type.Default));
+            mapBuilder.Append();
+            Assert.Equal("{}", await Serialize("MAP<STRING,INT>", mapBuilder.Build()));
+
+            ListArray.Builder listBuilder = new ListArray.Builder(Int32Type.Default);
+            listBuilder.AppendNull();
+            Assert.Null(await Serialize("ARRAY<INT>", listBuilder.Build()));
         }
 
         [Fact]

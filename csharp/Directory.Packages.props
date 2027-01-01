@@ -33,6 +33,7 @@
     <PackageVersion Include="BenchmarkDotNet" Version="0.14.0" />
     <!-- System -->
     <PackageVersion Include="System.Collections.Immutable" Version="8.0.0" />
+    <PackageVersion Include="System.Memory" Version="4.6.3" />
     <PackageVersion Include="System.Reflection.Metadata" Version="8.0.0" />
     <PackageVersion Include="System.Net.Http" Version="4.3.4" />
     <!-- Resilience -->
@@ -40,9 +41,9 @@
     <!-- Caching -->
     <PackageVersion Include="Microsoft.Extensions.Caching.Memory" Version="8.0.1" />
     <!-- Source Link -->
-    <PackageVersion Include="Microsoft.SourceLink.GitHub" Version="8.0.0" />
+    <PackageVersion Include="Microsoft.SourceLink.GitHub" Version="10.0.402" />
     <!-- Protobuf (for telemetry schema testing) -->
-    <PackageVersion Include="Google.Protobuf" Version="3.25.1" />
+    <PackageVersion Include="Google.Protobuf" Version="3.28.2" />
     <PackageVersion Include="Grpc.Tools" Version="2.60.0" />
   </ItemGroup>
 </Project>

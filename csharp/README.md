@@ -638,8 +638,8 @@ dotnet test
 
 Run tests for a specific framework:
 ```bash
-# Test on .NET 8.0
-dotnet test -f net8.0
+# Test on .NET 10.0
+dotnet test -f net10.0
 
 # Test on .NET Framework 4.7.2 (Windows only)
 dotnet test -f net472

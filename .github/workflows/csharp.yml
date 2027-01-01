@@ -63,7 +63,7 @@ jobs:
           - macos-15-intel  # Intel
           - macos-latest  # ARM
         dotnet:
-          - '8.0.x'
+          - '10.0.x'
     steps:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
