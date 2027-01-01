@@ -44,18 +44,17 @@ staged=0
 for dir in "${artifacts_dir}"/native-library-*; do
   [ -d "${dir}" ] || continue
   rid=${dir##*/native-library-}
-  library_file=
-  for library in adbc_driver_databricks.so adbc_driver_databricks.dylib adbc_driver_databricks.dll; do
-    if [ -f "${dir}/${library}" ]; then
-      library_file=${dir}/${library}
-    fi
-  done
-  if [ -z "${library_file}" ]; then
-    echo "No adbc_driver_databricks.{so,dylib,dll} in ${dir}" >&2
+  case "${rid}" in
+    win-*) library=adbc_driver_databricks.dll ;;
+    osx-*) library=adbc_driver_databricks.dylib ;;
+    *) library=adbc_driver_databricks.so ;;
+  esac
+  if [ ! -f "${dir}/${library}" ]; then
+    echo "${library} not found in ${dir}" >&2
     exit 1
   fi
   mkdir -p "${runtimes_dir}/${rid}/native"
-  cp "${library_file}" "${runtimes_dir}/${rid}/native/"
+  cp "${dir}/${library}" "${runtimes_dir}/${rid}/native/"
   staged=$((staged + 1))
 done
 if [ "${staged}" -eq 0 ]; then

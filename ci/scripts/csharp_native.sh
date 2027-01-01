@@ -35,18 +35,18 @@ publish_dir=${workspace}/csharp/artifacts/native-library
 #    warning fails here.
 dotnet publish "${native_project}" -c Release -r "${rid}" -o "${publish_dir}"
 
-# 2. Locate the published shared library by name. NativeAOT names it after the assembly, with the
-#    platform's extension and no "lib" prefix. Don't match *.dll: on Windows the publish output
+# 2. Locate the published shared library by its exact name. NativeAOT names it after the assembly,
+#    with the RID's extension and no "lib" prefix. Don't match *.dll: on Windows the publish output
 #    also holds aspnetcorev2_inprocess.dll, the ASP.NET Core IIS module. It comes from
 #    ApacheThrift's reference to the ASP.NET Core shared framework, and the driver doesn't use it.
-fixture=
-for library in adbc_driver_databricks.so adbc_driver_databricks.dylib adbc_driver_databricks.dll; do
-  if [ -f "${publish_dir}/${library}" ]; then
-    fixture=${publish_dir}/${library}
-  fi
-done
-if [ -z "${fixture}" ]; then
-  echo "No adbc_driver_databricks.{so,dylib,dll} found under ${publish_dir}" >&2
+case "${rid}" in
+  win-*) library=adbc_driver_databricks.dll ;;
+  osx-*) library=adbc_driver_databricks.dylib ;;
+  *) library=adbc_driver_databricks.so ;;
+esac
+fixture=${publish_dir}/${library}
+if [ ! -f "${fixture}" ]; then
+  echo "${library} not found under ${publish_dir}" >&2
   exit 1
 fi
 
