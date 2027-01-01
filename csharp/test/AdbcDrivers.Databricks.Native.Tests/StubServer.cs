@@ -27,7 +27,7 @@ namespace AdbcDrivers.Databricks.Native.Tests
     /// <summary>
     /// A minimal HTTP/1.1 server on a loopback port. It records each request line and answers
     /// with 400 Bad Request, so the native driver fails fast once it has built and sent a real
-    /// request. Ported from the NativeAOT compatibility app removed in 43e23ff4.
+    /// request.
     /// </summary>
     internal sealed class StubServer : IDisposable
     {

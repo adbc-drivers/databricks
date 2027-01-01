@@ -17,7 +17,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Net.Http;
 using Apache.Arrow.Adbc;
 using Apache.Arrow.Adbc.C;
 using Xunit;
@@ -26,16 +25,17 @@ namespace AdbcDrivers.Databricks.Native.Tests
 {
     /// <summary>
     /// Loads the NativeAOT-published <c>AdbcDrivers.Databricks.Native</c> shared library through
-    /// <see cref="CAdbcDriverImporter"/> and checks it over the C ABI. These checks replace the
-    /// NativeAOT compatibility app that was removed in 43e23ff4:
+    /// <see cref="CAdbcDriverImporter"/> and checks it over the C ABI:
     /// <list type="bullet">
-    /// <item>Thrift sends OpenSession to a loopback stub and fails cleanly on its 400 reply.</item>
+    /// <item>Both entry points load, and Thrift sends OpenSession to a loopback stub and fails
+    /// cleanly on its 400 reply.</item>
     /// <item>SEA gets as far as sending CreateSession. Exception types don't cross the C ABI, so
     /// the SEA check asserts on the error text: a network or HTTP failure, not a JSON or
     /// reflection failure.</item>
     /// </list>
-    /// The telemetry enum-name check (protobuf JsonFormatter under trimming) is not in this
-    /// project; see the report on the native test gap.
+    /// Telemetry's protobuf enum names aren't checked here, because the telemetry payload isn't
+    /// visible through the C ABI. The NativeAOT publish fails on trim warnings from protobuf's
+    /// enum-name lookup instead.
     ///
     /// <para>The library path comes from <c>ADBC_TEST_AOT_FIXTURE_PATH</c>. The tests skip when it
     /// isn't set or the file is missing.</para>
@@ -99,20 +99,6 @@ namespace AdbcDrivers.Databricks.Native.Tests
             Assert.True(
                 server.HasRequest("POST", $"/sql/1.0/warehouses/{WarehouseId}"),
                 $"No OpenSession request reached the stub server via {entryPoint}. Requests: {server.Describe()}");
-        }
-
-        [SkippableFact]
-        public void ThriftSendsOpenSessionAndFailsCleanly()
-        {
-            string libraryPath = RequireFixture();
-            using StubServer server = new StubServer();
-
-            Exception? error = Connect(libraryPath, DatabricksEntryPoint, $"127.0.0.1:{server.Port}", "thrift");
-
-            Assert.IsAssignableFrom<AdbcException>(error);
-            Assert.True(
-                server.HasRequest("POST", $"/sql/1.0/warehouses/{WarehouseId}"),
-                $"No OpenSession request reached the stub server. Requests: {server.Describe()}");
         }
 
         [SkippableFact]

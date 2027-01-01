@@ -155,6 +155,8 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
+          # dotnet pack builds the project, and the driver it references needs the hiveserver2 submodule.
+          submodules: recursive
           persist-credentials: false
 
       - name: Setup .NET 10

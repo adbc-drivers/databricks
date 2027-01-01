@@ -519,8 +519,8 @@ Default: 999 files maximum, 1024 KB each.
 
 ### NativeAOT Native Library
 
-The driver also ships as a NativeAOT-compiled native shared library, `adbc_driver_databricks`
-(`.so`, `.dylib` or `.dll`). Native hosts load it through the ADBC C ABI. This includes .NET
+The driver can also be published as a NativeAOT-compiled native shared library,
+`adbc_driver_databricks` (`.so`, `.dylib` or `.dll`). Native hosts load it through the ADBC C ABI. This includes .NET
 Framework hosts, through `CAdbcDriverImporter`. The managed driver is compiled into the library.
 It is not a separate DLL that the library references.
 
@@ -565,8 +565,9 @@ using AdbcDatabase database = driver.Open(new Dictionary<string, string>
 using AdbcConnection connection = database.Connect(null);
 ```
 
-**Runtime identifiers.** The native NuGet package, `AdbcDrivers.Databricks.Native`, ships one
-library per runtime identifier under `runtimes/<rid>/native/`:
+**Runtime identifiers.** CI publishes one library per runtime identifier and packs them under
+`runtimes/<rid>/native/` in a native NuGet package, `AdbcDrivers.Databricks.Native`. For now the
+package is only a CI build artifact; nothing publishes it to a feed. CI builds these RIDs:
 
 | RID | Build host |
 |-----|------------|
@@ -576,7 +577,7 @@ library per runtime identifier under `runtimes/<rid>/native/`:
 
 NativeAOT can't cross-compile, so each RID is published on a runner for that OS. To publish one
 locally, run `dotnet publish src/AdbcDrivers.Databricks.Native -c Release -r linux-x64` from the
-`csharp/` directory. The output goes to `csharp/artifacts/`. The native tests in
+`csharp/` directory. The output goes under `csharp/artifacts/AdbcDrivers.Databricks.Native/`. The native tests in
 `csharp/test/AdbcDrivers.Databricks.Native.Tests` load a published library from the path in the
 `ADBC_TEST_AOT_FIXTURE_PATH` environment variable, and skip when it's unset.
 
