@@ -87,3 +87,98 @@ jobs:
         shell: bash
         run: |
           ./ci/scripts/csharp_test.sh "${{ github.workspace }}"
+
+  # Publishes the Databricks driver as a NativeAOT shared library for one RID and runs the native
+  # tests against it through CAdbcDriverImporter. NativeAOT can't cross-compile, so each RID runs
+  # on its own OS runner. Every trim and AOT warning is fatal during the publish. The library is
+  # uploaded only when the native tests pass, so a library that fails the C-ABI checks is never
+  # packaged. These jobs run only on PRs into the branches listed in this workflow's triggers.
+  native:
+    name: "C# NativeAOT library (${{ matrix.rid }})"
+    runs-on: ${{ matrix.os }}
+    if: ${{ !contains(github.event.pull_request.title, 'WIP') }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            rid: win-x64
+          - os: ubuntu-latest
+            rid: linux-x64
+          - os: macos-latest
+            rid: osx-arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9  # v4.3.1
+        with:
+          # NativeAOT requires net10. 10.0.x selects the latest available SDK.
+          dotnet-version: '10.0.x'
+
+      - name: Publish NativeAOT library and run native tests
+        shell: bash
+        run: |
+          ./ci/scripts/csharp_native.sh "${{ github.workspace }}" "${{ matrix.rid }}"
+
+      # Hand the per-RID native library to the pack job. Runs only after the native tests pass.
+      - name: Upload native library
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: native-library-${{ matrix.rid }}
+          # The NativeAOT shared library, whatever it's named (*.so/*.dylib/*.dll). Exactly one
+          # matches per OS. Debug symbols (.pdb/.dbg/.dSYM) are left out of the package.
+          path: |
+            ${{ github.workspace }}/csharp/artifacts/native-library/*.so
+            ${{ github.workspace }}/csharp/artifacts/native-library/*.dylib
+            ${{ github.workspace }}/csharp/artifacts/native-library/*.dll
+          if-no-files-found: error
+
+  # Assembles the per-RID NativeAOT libraries built by the native job into a single multi-RID
+  # NuGet package (runtimes/<rid>/native/...). Runs once, after all OS legs succeed.
+  native-pack:
+    name: "C# NativeAOT library package"
+    runs-on: ubuntu-latest
+    needs: native
+    if: ${{ !contains(github.event.pull_request.title, 'WIP') }}
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9  # v4.3.1
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Download per-RID native libraries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          pattern: native-library-*
+          path: ${{ github.workspace }}/native-artifacts
+
+      - name: Pack native NuGet
+        shell: bash
+        run: |
+          ./ci/scripts/csharp_native_pack.sh \
+            "${{ github.workspace }}" \
+            "${{ github.workspace }}/native-artifacts" \
+            "${{ github.workspace }}/csharp/artifacts/packages"
+
+      - name: Upload native package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: native-nupkg
+          path: ${{ github.workspace }}/csharp/artifacts/packages/*.nupkg
+          if-no-files-found: error
