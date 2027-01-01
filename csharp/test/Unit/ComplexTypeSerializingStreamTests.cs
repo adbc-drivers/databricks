@@ -164,6 +164,44 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             Assert.Equal("{\"key1\":\"val \\\"quote\\\"\"}", await Serialize("MAP<STRING,STRING>", mb.Build()));
         }
 
+        [Theory]
+        [InlineData(false, "[\"AQID\",\"\",null]", "[{\"binary\":\"AQID\"},{\"binary\":\"\"},{\"binary\":null}]", "{\"a\":\"AQID\",\"b\":\"\",\"c\":null}")]
+        [InlineData(true, "[\"AQI=\",null,\"/v8=\"]", "[{\"binary\":\"AQI=\"},{\"binary\":null},{\"binary\":\"/v8=\"}]", "{\"a\":\"AQI=\",\"b\":null,\"c\":\"/v8=\"}")]
+        public async Task BinaryStorageTypes_WriteBase64InListsStructsAndMapValues(bool fixedSize, string listJson, string structJson, string mapJson)
+        {
+            IArrowArray values = fixedSize
+                ? new FixedSizeBinaryArray(new ArrayData(new FixedSizeBinaryType(2), 4, 1, 0,
+                    new[]
+                    {
+                        new ArrowBuffer.BitmapBuilder().Append(true).Append(true).Append(false).Append(true).Build(),
+                        new ArrowBuffer(new byte[] { 9, 9, 1, 2, 0, 0, 254, 255 }),
+                    }, System.Array.Empty<ArrayData>()))
+                : new LargeBinaryArray.Builder().Append(new byte[] { 9 }).Append(new byte[] { 1, 2, 3 })
+                    .Append(System.Array.Empty<byte>()).AppendNull().Build();
+            IArrowArray sliced = ArrowArrayFactory.Slice(values, 1, 3);
+            Assert.Equal(1, sliced.Offset);
+            ArrowBuffer offsets = new ArrowBuffer.Builder<int>().Append(0).Append(3).Build();
+            ListArray list = new ListArray(new ListType(sliced.Data.DataType), 1, offsets, sliced, ArrowBuffer.Empty);
+            Assert.Equal(listJson, await Serialize("ARRAY<BINARY>", list));
+
+            StructType type = new StructType(new[] { new Field("binary", sliced.Data.DataType, true) });
+            StructArray structures = new StructArray(type, 3, new[] { sliced }, ArrowBuffer.Empty);
+            ListArray structList = new ListArray(new ListType(type), 1, offsets, structures, ArrowBuffer.Empty);
+            Assert.Equal(structJson, await Serialize("ARRAY<STRUCT<binary:BINARY>>", structList));
+
+            StructType entryType = new StructType(new[]
+            {
+                new Field("key", StringType.Default, false),
+                new Field("value", sliced.Data.DataType, true),
+            });
+            StructArray entries = new StructArray(entryType, 3, new IArrowArray[]
+            {
+                new StringArray.Builder().Append("a").Append("b").Append("c").Build(), sliced,
+            }, ArrowBuffer.Empty);
+            MapArray map = new MapArray(new MapType(StringType.Default, sliced.Data.DataType), 1, offsets, entries, ArrowBuffer.Empty);
+            Assert.Equal(mapJson, await Serialize("MAP<STRING,BINARY>", map));
+        }
+
         [Fact]
         public async Task NestedValues_MatchObjectSerializationIncludingNullsAndSlices()
         {
@@ -204,9 +242,8 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 new Time32Array.Builder(TimeUnit.Millisecond).Append(3_723_000).AppendNull().Append(86_399_999).Build(),
                 new Time64Array.Builder(TimeUnit.Nanosecond).Append(0L).AppendNull().Append(86_399_999_999_000L).Build(),
                 new LargeStringArray.Builder().Append("large string 雪").AppendNull().Append("").Build(),
-                new LargeBinaryArray.Builder().Append(new byte[] { 0, 255, 1 }).AppendNull().Append(System.Array.Empty<byte>()).Build(),
-                new FixedSizeBinaryArray(new ArrayData(new FixedSizeBinaryType(2), 3, 0, 0,
-                    new[] { ArrowBuffer.Empty, new ArrowBuffer(new byte[] { 0, 255, 1, 2, 3, 4 }) }, System.Array.Empty<ArrayData>())),
+                // No LargeBinary or FixedSizeBinary: the reflection serializer writes null for them.
+                // BinaryStorageTypes_WriteBase64InListsStructsAndMapValues checks their base64 output.
                 new DictionaryArray(new DictionaryType(Int8Type.Default, StringType.Default, false),
                     new Int8Array.Builder().Append(1).AppendNull().Append(0).Build(),
                     new StringArray.Builder().Append("zero").Append("one").Build()),
@@ -276,9 +313,8 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                     new Time64Array.Builder(TimeUnit.Nanosecond).Append(3_723_456_789_000L).AppendNull().Append(86_399_999_999_000L)
                         .Append(3_723_000_000_000L).Append(0L).Build(),
                     new LargeStringArray.Builder().Append("large string 雪").AppendNull().Append("").Build(),
-                    new LargeBinaryArray.Builder().Append(new byte[] { 0, 255, 1 }).AppendNull().Append(System.Array.Empty<byte>()).Build(),
-                    new FixedSizeBinaryArray(new ArrayData(new FixedSizeBinaryType(2), 3, 0, 0,
-                        new[] { ArrowBuffer.Empty, new ArrowBuffer(new byte[] { 0, 255, 1, 2, 3, 4 }) }, System.Array.Empty<ArrayData>())),
+                    // No LargeBinary or FixedSizeBinary: the reflection serializer writes null for them.
+                    // BinaryStorageTypes_WriteBase64InListsStructsAndMapValues checks their base64 output.
 #if NET6_0_OR_GREATER
                     new HalfFloatArray.Builder().Append((Half)0.33325f).AppendNull().Append((Half)(-0.0f)).Build(),
 #endif

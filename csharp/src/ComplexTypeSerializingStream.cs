@@ -199,9 +199,8 @@ namespace AdbcDrivers.Databricks
                 Time64Array values => (writer, index) => WriteTimeOnlyValue(writer, values.GetTime(index)!.Value),
 #endif
                 LargeStringArray values => (writer, index) => writer.WriteStringValue(values.GetString(index)),
-                // Preserve ValueAt's legacy null for storage types it does not expose as CLR values.
-                LargeBinaryArray => (writer, index) => writer.WriteNullValue(),
-                FixedSizeBinaryArray => (writer, index) => writer.WriteNullValue(),
+                LargeBinaryArray values => (writer, index) => writer.WriteBase64StringValue(values.GetBytes(index)),
+                FixedSizeBinaryArray values => (writer, index) => writer.WriteBase64StringValue(values.GetBytes(index)),
 #if NET8_0_OR_GREATER
                 HalfFloatArray values => (writer, index) => WriteHalfValue(writer, values.GetValue(index)!.Value),
 #endif
