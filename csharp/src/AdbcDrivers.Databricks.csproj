@@ -41,4 +41,12 @@
   <ItemGroup>
     <ProjectReference Include="..\hiveserver2\csharp\src\AdbcDrivers.HiveServer2\AdbcDrivers.HiveServer2.csproj" />
   </ItemGroup>
+  <!--
+    The NativeAOT library project lives under src/ and is a separate assembly. Keep its
+    sources and obj/ output out of this driver's default globs.
+  -->
+  <ItemGroup>
+    <Compile Remove="AdbcDrivers.Databricks.Native\**" />
+    <None Remove="AdbcDrivers.Databricks.Native\**" />
+  </ItemGroup>
 </Project>
