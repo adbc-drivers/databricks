@@ -30,7 +30,7 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 ### Fixed
 
 - Write LargeBinary and FixedSizeBinary values inside complex-type JSON as base64 strings,
-  like Binary values, instead of `null`
+  like Binary values, instead of `null` (#870)
 
 ### Changed
 
