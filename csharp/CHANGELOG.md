@@ -29,7 +29,7 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 - Build the driver as a NativeAOT native library, `adbc_driver_databricks`, that exports
   `AdbcDriverDatabricksInit` and `AdbcDriverInit`. CI publishes it for win-x64, linux-x64 and
   osx-arm64, tests it through the C ABI with `CAdbcDriverImporter`, and packs it as
-  `AdbcDrivers.Databricks.Native` (follow-up to #864)
+  `AdbcDrivers.Databricks.Native` (#867)
 
 ### Changed
 
