@@ -27,6 +27,11 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
   publish reports no trim or AOT warnings. Re-lands #509 without the OpenTelemetry package
   pin; complex-type JSON output is unchanged (#864)
 
+### Fixed
+
+- Write LargeBinary and FixedSizeBinary values inside complex-type JSON as base64 strings,
+  like Binary values, instead of `null` (#870)
+
 ### Changed
 
 - Require Google.Protobuf 3.28.2 or later (was 3.25.1), the same minimum as the BigQuery
