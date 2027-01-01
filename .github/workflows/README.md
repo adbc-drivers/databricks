@@ -79,7 +79,7 @@ and `ignoreUntil` expiry. Exceptions apply across packages. Require the
 
 **Test Matrix**:
 - **Operating Systems**: Ubuntu Latest, Windows Server 2022, macOS 13 (Intel), macOS Latest (ARM)
-- **.NET Version**: 8.0.x
+- **.NET Version**: 10.0.x
 - **Timeout**: 15 minutes per job
 
 **Steps**:
