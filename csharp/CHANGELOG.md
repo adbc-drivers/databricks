@@ -22,6 +22,8 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 
 ### Performance
 
+- Release the memory of batches with converted columns (interval, complex, geospatial, untyped null)
+  when they are disposed, instead of leaving it to the garbage collector.
 - Reduce CPU use and allocations when returning complex values as JSON strings.
 - Reduce repeated string decoding when sorting native SEA table metadata (#826).
 - Poll SEA statements immediately, then wait the configured polling interval between incomplete polls (#822).

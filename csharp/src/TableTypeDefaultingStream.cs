@@ -66,7 +66,7 @@ namespace AdbcDrivers.Databricks
             IArrowArray[] arrays = new IArrowArray[batch.ColumnCount];
             for (int i = 0; i < batch.ColumnCount; i++)
                 arrays[i] = i == _tableTypeIndex ? defaulted : batch.Column(i);
-            return new RecordBatch(Schema, arrays, batch.Length);
+            return new ConvertedRecordBatch(Schema, arrays, batch);
         }
 
         public void Dispose() => _inner.Dispose();

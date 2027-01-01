@@ -136,7 +136,7 @@ namespace AdbcDrivers.Databricks
             {
                 arrays[i] = _complexColumnIndices.Contains(i) ? SerializeToStringArray(batch.Column(i)) : batch.Column(i);
             }
-            return new RecordBatch(_schema, arrays, batch.Length);
+            return new ConvertedRecordBatch(_schema, arrays, batch);
         }
 
         private static StringArray SerializeToStringArray(IArrowArray array)
