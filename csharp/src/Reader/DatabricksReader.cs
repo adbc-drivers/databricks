@@ -159,9 +159,8 @@ namespace AdbcDrivers.Databricks.Reader
                 new("expected_rows", _currentBatchExpectedRows)
             ]);
 
-            // Slice uses reference counting - dispose original to release its reference
-            var trimmedBatch = batch.Slice(0, (int)_currentBatchExpectedRows);
-            batch.Dispose();
+            // The trimmed batch owns the original, so the original must not be disposed here
+            var trimmedBatch = new TrimmedRecordBatch(batch, (int)_currentBatchExpectedRows);
             return trimmedBatch;
         }
 

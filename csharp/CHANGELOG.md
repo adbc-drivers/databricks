@@ -20,6 +20,11 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 
 ## [Unreleased]
 
+### Fixed
+
+- Fix `NullReferenceException` when reading a CloudFetch batch that the driver trimmed to the
+  row count declared by the server (#860).
+
 ### Performance
 
 - Reduce CPU use and allocations when returning complex values as JSON strings.
