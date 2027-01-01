@@ -41,7 +41,7 @@ dotnet test Apache.Arrow.Adbc.Tests.Drivers.Databricks.csproj
 dotnet test --filter "FullyQualifiedName~TestName"
 ```
 
-The driver targets multiple frameworks: `netstandard2.0`, `net472`, `net8.0`, and `net10.0`. The `net10.0` build runs the trim and AOT analyzers, and CI checks NativeAOT compatibility with `test/AotCompatibility`.
+The driver targets multiple frameworks: `netstandard2.0`, `net472`, `net8.0`, and `net10.0`. The `net10.0` build runs the trim and AOT analyzers.
 
 ### Pre-commit Checks
 
