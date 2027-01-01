@@ -33,6 +33,15 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!--
+      The native test project is a separate assembly (NativeAOT library loader) with its own
+      obj/ output. Keep its sources and generated files out of this project's glob.
+    -->
+    <Compile Remove="AdbcDrivers.Databricks.Native.Tests\**" />
+    <None Remove="AdbcDrivers.Databricks.Native.Tests\**" />
+  </ItemGroup>
+
+  <ItemGroup>
     <None Update="*.pass">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>

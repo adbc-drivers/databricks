@@ -27,6 +27,10 @@ Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "Dependencies", "Dependencie
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Apache.Arrow.Adbc.Testing", "hiveserver2\csharp\arrow-adbc\csharp\test\Apache.Arrow.Adbc.Tests\Apache.Arrow.Adbc.Testing.csproj", "{EE0237C1-8A0B-A741-27F0-AF5CF3CBEE5A}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "AdbcDrivers.Databricks.Native", "src\AdbcDrivers.Databricks.Native\AdbcDrivers.Databricks.Native.csproj", "{1B00EE45-2543-481C-8C83-1A85600F0AA0}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "AdbcDrivers.Databricks.Native.Tests", "test\AdbcDrivers.Databricks.Native.Tests\AdbcDrivers.Databricks.Native.Tests.csproj", "{F46AF152-D7B5-49A5-9726-5867924EFC98}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -77,6 +81,14 @@ Global
 		{E6F7A8B9-C0D1-2345-6789-ABCDEF012345}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{E6F7A8B9-C0D1-2345-6789-ABCDEF012345}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{E6F7A8B9-C0D1-2345-6789-ABCDEF012345}.Release|Any CPU.Build.0 = Release|Any CPU
+		{1B00EE45-2543-481C-8C83-1A85600F0AA0}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{1B00EE45-2543-481C-8C83-1A85600F0AA0}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{1B00EE45-2543-481C-8C83-1A85600F0AA0}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{1B00EE45-2543-481C-8C83-1A85600F0AA0}.Release|Any CPU.Build.0 = Release|Any CPU
+		{F46AF152-D7B5-49A5-9726-5867924EFC98}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{F46AF152-D7B5-49A5-9726-5867924EFC98}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{F46AF152-D7B5-49A5-9726-5867924EFC98}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{F46AF152-D7B5-49A5-9726-5867924EFC98}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
