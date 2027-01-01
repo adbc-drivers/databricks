@@ -340,7 +340,9 @@ namespace AdbcDrivers.Databricks.Tests.Unit
             JsonSerializerOptions options = new JsonSerializerOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
             Schema schema = new Schema(new[] { new Field("c", array.Data.DataType, true,
                 new Dictionary<string, string> { ["Spark:DataType:SqlName"] = sqlName }) }, null);
-            using StubArrowArrayStream inner = new StubArrowArrayStream(schema, new[] { new RecordBatch(schema, new[] { array }, array.Length) });
+            // Disposing the result releases its input, but callers reuse the array, so give the stream its own reference.
+            IArrowArray input = ArrowArrayFactory.BuildArray(array.Data.Retain());
+            using StubArrowArrayStream inner = new StubArrowArrayStream(schema, new[] { new RecordBatch(schema, new[] { input }, input.Length) });
             using ComplexTypeSerializingStream stream = new ComplexTypeSerializingStream(inner);
             using RecordBatch? result = await stream.ReadNextRecordBatchAsync();
             StringArray actual = Assert.IsType<StringArray>(result!.Column(0));

@@ -129,7 +129,7 @@ namespace AdbcDrivers.Databricks
                     ? SerializeIntervalToStringArray(batch.Column(i))
                     : batch.Column(i);
             }
-            return new RecordBatch(_schema, arrays, batch.Length);
+            return new ConvertedRecordBatch(_schema, arrays, batch);
         }
 
         private static StringArray SerializeIntervalToStringArray(IArrowArray array)

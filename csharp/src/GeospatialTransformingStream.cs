@@ -193,7 +193,7 @@ namespace AdbcDrivers.Databricks
 
             return rewritten == null
                 ? batch
-                : new RecordBatch(_schema, rewritten, batch.Length);
+                : new ConvertedRecordBatch(_schema, rewritten, batch);
         }
 
         public void Dispose()
