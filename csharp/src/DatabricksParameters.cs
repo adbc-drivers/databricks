@@ -394,6 +394,20 @@ namespace AdbcDrivers.Databricks
         public const string IdentityFederationClientId = "adbc.databricks.identity_federation_client_id";
 
         /// <summary>
+        /// The numeric ID of a group to assume when acquiring an OAuth token (assume group / RBAC).
+        /// Only supported at the workspace level, and only when the workspace has the assume group
+        /// feature enabled. Requires OAuth authentication.
+        /// - For client_credentials (M2M), the value is sent as the assume_group parameter on the token request.
+        /// - For access_token with an external IdP token, jwt-bearer requests the group directly;
+        ///   if ignored, a second OAuth token exchange requests it.
+        /// - For access_token with a Databricks-issued OAuth token, the driver exchanges it for a group-scoped token
+        ///   unless it already carries the same group.
+        /// If the request fails or the returned token lacks the group, the driver refuses to use it.
+        /// Default value is empty (no group is assumed) if not specified.
+        /// </summary>
+        public const string OAuthAssumeGroup = "adbc.databricks.oauth.assume_group";
+
+        /// <summary>
         /// Controls whether driver configuration takes precedence over passed-in properties during configuration merging.
         /// When "true": Environment/driver config properties override passed-in constructor properties.
         /// When "false" (default): Passed-in constructor properties override environment/driver config properties.
