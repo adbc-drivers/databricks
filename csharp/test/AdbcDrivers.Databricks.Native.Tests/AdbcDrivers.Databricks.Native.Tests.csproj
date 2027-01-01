@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Loads the NativeAOT-published AdbcDrivers.Databricks.Native shared library through
+    CAdbcDriverImporter and checks it over the C ABI. The native library is built out of
+    band (see the `native` job in csharp.yml): `dotnet publish -c Release -r <rid>` on
+    src/AdbcDrivers.Databricks.Native. These tests locate the library through the
+    ADBC_TEST_AOT_FIXTURE_PATH environment variable and skip when it isn't set, so the suite
+    stays green in a normal `dotnet test` run.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+    <PackageReference Include="Xunit.SkippableFact" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Only for the parameter-name constants. The native library is loaded by path, not referenced. -->
+    <ProjectReference Include="..\..\src\AdbcDrivers.Databricks.csproj" />
+  </ItemGroup>
+</Project>

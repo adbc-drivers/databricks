@@ -1,0 +1,97 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    The Databricks ADBC driver, NativeAOT-compiled into a shared library that
+    exports `AdbcDriverDatabricksInit` and `AdbcDriverInit` (both delegating to
+    CAdbcDriverExporter with a new DatabricksDriver), and shipped as a native
+    NuGet package under runtimes/<rid>/native/.
+
+    The managed driver is compiled into this library; it is not a separate
+    driver DLL that the native library references. Any trim or AOT warning
+    (IL2xxx/IL3xxx) fails the publish, so the NativeAOT compile keeps the same
+    protection the managed build has.
+
+    Two distinct flows:
+      * `dotnet publish -c Release -r <rid>` produces the native shared library
+        for a single RID. A plain `dotnet build` only produces a managed stub.
+      * `dotnet pack -p:IsPackagingPipeline=true` gathers the per-RID native
+        libraries that CI has staged under runtimes/<rid>/native/ into one
+        multi-RID package. NativeAOT can't cross-compile, so each RID is
+        published on its own OS runner (see the `native` and `native-pack` jobs
+        in csharp.yml).
+
+    The companion test project (AdbcDrivers.Databricks.Native.Tests) loads a
+    published library through CAdbcDriverImporter.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <!--
+      Named for the ADBC driver naming convention (adbc_driver_<name>), the
+      same as the HiveServer2 native library. The ADBC driver manager and dbc
+      discover drivers by that name. NativeAOT omits the `lib` prefix on Unix.
+    -->
+    <AssemblyName>adbc_driver_databricks</AssemblyName>
+    <!-- Pin these so the AssemblyName rename doesn't leak into the namespace or package id. -->
+    <RootNamespace>AdbcDrivers.Databricks.Native</RootNamespace>
+    <PackageId>AdbcDrivers.Databricks.Native</PackageId>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <PublishAot>true</PublishAot>
+    <IsAotCompatible>true</IsAotCompatible>
+    <EnableNETAnalyzers>true</EnableNETAnalyzers>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+    <EnableAotAnalyzer>true</EnableAotAnalyzer>
+    <!-- Report each trimmer warning separately instead of one IL2104 per assembly. -->
+    <TrimmerSingleWarn>false</TrimmerSingleWarn>
+    <!-- Every trim and AOT warning is fatal during the NativeAOT publish. -->
+    <ILLinkTreatWarningsAsErrors>true</ILLinkTreatWarningsAsErrors>
+    <IlcTreatWarningsAsErrors>true</IlcTreatWarningsAsErrors>
+    <!-- Strong-name signing isn't meaningful for a native shared library. -->
+    <SignAssembly>false</SignAssembly>
+    <!-- No managed assembly ships in this package, so SourceLink is moot. -->
+    <PublishRepositoryUrl>false</PublishRepositoryUrl>
+  </PropertyGroup>
+
+  <!--
+    Packaging is opt-in and only meaningful in CI, where the per-RID native
+    libraries have been staged under runtimes/. A normal solution-wide
+    `dotnet pack` leaves this project alone (IsPackable=false) rather than
+    emitting an empty native package.
+  -->
+  <PropertyGroup>
+    <IsPackagingPipeline Condition="'$(IsPackagingPipeline)' == ''">false</IsPackagingPipeline>
+    <IsPackable>$(IsPackagingPipeline)</IsPackable>
+    <!-- A native runtime package: ship only runtimes/<rid>/native/, no managed lib, deps, or symbols. -->
+    <IncludeBuildOutput>false</IncludeBuildOutput>
+    <IncludeSymbols>false</IncludeSymbols>
+    <SuppressDependenciesWhenPacking>true</SuppressDependenciesWhenPacking>
+    <Description>NativeAOT-compiled Databricks ADBC driver, shipped as native shared libraries under runtimes/{rid}/native. Load it through the ADBC driver manager (C ABI).</Description>
+    <!-- NU5128: a native-only package intentionally has no lib/ref managed assembly. -->
+    <NoWarn>$(NoWarn);NU5128</NoWarn>
+  </PropertyGroup>
+
+  <!--
+    Pack whatever per-RID native libraries CI staged under runtimes/. The
+    %(RecursiveDir) metadata preserves the runtimes/<rid>/native/ layout that
+    NuGet's RID-based asset resolution expects.
+  -->
+  <ItemGroup Condition="'$(IsPackagingPipeline)' == 'true'">
+    <!-- Explicit per-file PackagePath: ending PackagePath in a directory makes
+         NuGet re-append the item's relative path, duplicating runtimes/<rid>. -->
+    <None Include="runtimes/**/*">
+      <Pack>true</Pack>
+      <PackagePath>runtimes/%(RecursiveDir)%(Filename)%(Extension)</PackagePath>
+    </None>
+  </ItemGroup>
+
+  <ItemGroup>
+    <!--
+      Advisory for the Microsoft.DotNet.ILCompiler package that ships with some .NET 10 SDKs.
+      It is a build-time tool package for the NativeAOT publish, not a runtime dependency of the library.
+    -->
+    <NuGetAuditSuppress Include="https://github.com/advisories/GHSA-p3jp-9v83-76w9" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\AdbcDrivers.Databricks.csproj" />
+  </ItemGroup>
+</Project>
