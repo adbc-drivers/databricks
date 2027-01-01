@@ -26,6 +26,9 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
   analyzers enabled, no longer uses reflection-based JSON serialization, and a NativeAOT
   publish reports no trim or AOT warnings. Re-lands #509 without the OpenTelemetry package
   pin; complex-type JSON output is unchanged (#864)
+- Ship the driver as a NativeAOT native library, `adbc_driver_databricks`, that exports
+  `AdbcDriverDatabricksInit` and `AdbcDriverInit`. It is packaged as `AdbcDrivers.Databricks.Native`
+  and is tested through the C ABI with `CAdbcDriverImporter` on each platform (follow-up to #864)
 
 ### Changed
 

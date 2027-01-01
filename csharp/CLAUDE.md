@@ -43,6 +43,8 @@ dotnet test --filter "FullyQualifiedName~TestName"
 
 The driver targets multiple frameworks: `netstandard2.0`, `net472`, `net8.0`, and `net10.0`. The `net10.0` build runs the trim and AOT analyzers.
 
+The NativeAOT library is `src/AdbcDrivers.Databricks.Native` (`dotnet publish -c Release -r <rid>`), and `test/AdbcDrivers.Databricks.Native.Tests` loads the published library from `ADBC_TEST_AOT_FIXTURE_PATH`.
+
 ### Pre-commit Checks
 
 Before opening a pull request, run static checks using pre-commit:

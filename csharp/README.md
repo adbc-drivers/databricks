@@ -517,6 +517,69 @@ Files rotate automatically with a pattern: `apache.arrow.adbc.drivers.databricks
 
 Default: 999 files maximum, 1024 KB each.
 
+### NativeAOT Native Library
+
+The driver also ships as a NativeAOT-compiled native shared library, `adbc_driver_databricks`
+(`.so`, `.dylib` or `.dll`). Native hosts load it through the ADBC C ABI. This includes .NET
+Framework hosts, through `CAdbcDriverImporter`. The managed driver is compiled into the library.
+It is not a separate DLL that the library references.
+
+**Entry points.** The library exports two C symbols. Each creates a new Databricks driver:
+
+| Symbol | Purpose |
+|--------|---------|
+| `AdbcDriverDatabricksInit` | Driver-specific entry point, for hosts that look the driver up by name |
+| `AdbcDriverInit` | Generic ADBC entry point, for hosts that expect the standard symbol |
+
+Both have the ADBC `AdbcDriverInit` signature. The library contains only this driver, so the two
+are interchangeable.
+
+**Load through an ADBC driver manager.** Point the driver manager at the library file and name the
+entry point. With the C driver manager, set the `driver` and `entrypoint` database options:
+
+```c
+struct AdbcDatabase database;
+struct AdbcError error = {0};
+AdbcDatabaseNew(&database, &error);
+AdbcDatabaseSetOption(&database, "driver", "/path/to/adbc_driver_databricks.so", &error);
+AdbcDatabaseSetOption(&database, "entrypoint", "AdbcDriverDatabricksInit", &error);
+AdbcDatabaseInit(&database, &error);
+```
+
+**Load from .NET with `CAdbcDriverImporter`.** The managed `Apache.Arrow.Adbc.C` importer loads the
+library and exposes it as an `AdbcDriver`, which works on .NET Framework as well as .NET:
+
+```csharp
+using System.Collections.Generic;
+using Apache.Arrow.Adbc;
+using Apache.Arrow.Adbc.C;
+using AdbcDrivers.Databricks;
+
+using AdbcDriver driver = CAdbcDriverImporter.Load(
+    "/path/to/adbc_driver_databricks.so", "AdbcDriverDatabricksInit");
+using AdbcDatabase database = driver.Open(new Dictionary<string, string>
+{
+    [AdbcOptions.Uri] = "https://<workspace-host>/sql/1.0/warehouses/<warehouse-id>",
+    [DatabricksParameters.Token] = "<personal-access-token>",
+});
+using AdbcConnection connection = database.Connect(null);
+```
+
+**Runtime identifiers.** The native NuGet package, `AdbcDrivers.Databricks.Native`, ships one
+library per runtime identifier under `runtimes/<rid>/native/`:
+
+| RID | Build host |
+|-----|------------|
+| `win-x64` | Windows x64 (MSVC toolchain required to publish) |
+| `linux-x64` | Linux x64 |
+| `osx-arm64` | macOS on Apple silicon |
+
+NativeAOT can't cross-compile, so each RID is published on a runner for that OS. To publish one
+locally, run `dotnet publish src/AdbcDrivers.Databricks.Native -c Release -r linux-x64` from the
+`csharp/` directory. The output goes to `csharp/artifacts/`. The native tests in
+`csharp/test/AdbcDrivers.Databricks.Native.Tests` load a published library from the path in the
+`ADBC_TEST_AOT_FIXTURE_PATH` environment variable, and skip when it's unset.
+
 ## Testing
 
 The driver includes a comprehensive test suite using xUnit framework.
