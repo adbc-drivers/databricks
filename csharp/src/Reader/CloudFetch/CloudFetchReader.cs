@@ -281,9 +281,8 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                     new("rows_read_before", _rowsRead)
                 ]);
 
-                // Slice uses reference counting - dispose original to release its reference
-                var globalTrimmedBatch = batch.Slice(0, (int)remainingRows);
-                batch.Dispose();
+                // The trimmed batch owns the original, so the original must not be disposed here
+                var globalTrimmedBatch = new TrimmedRecordBatch(batch, (int)remainingRows);
                 _rowsRead += globalTrimmedBatch.Length;
                 return globalTrimmedBatch;
             }
@@ -319,9 +318,8 @@ namespace AdbcDrivers.Databricks.Reader.CloudFetch
                 new("chunk_rows_read_before", _currentChunkRowsRead)
             ]);
 
-            // Slice uses reference counting - dispose original to release its reference
-            var chunkTrimmedBatch = batch.Slice(0, (int)chunkRemainingRows);
-            batch.Dispose();
+            // The trimmed batch owns the original, so the original must not be disposed here
+            var chunkTrimmedBatch = new TrimmedRecordBatch(batch, (int)chunkRemainingRows);
             _currentChunkRowsRead += chunkTrimmedBatch.Length;
 
             return chunkTrimmedBatch;
