@@ -198,6 +198,11 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                 new Time32Array.Builder(TimeUnit.Millisecond).Append(new TimeOnly(1, 2, 3)).AppendNull().Append(new TimeOnly(23, 59, 59, 999)).Build(),
                 new Time64Array.Builder(TimeUnit.Nanosecond).Append(TimeOnly.MinValue).AppendNull().Append(new TimeOnly(23, 59, 59, 999).Add(TimeSpan.FromTicks(9990))).Build(),
 #endif
+                // The same times as raw values, so .NET Framework runs them too. There, Time32 and
+                // Time64 have no direct writer and ValueAt returns them as TimeSpan.
+                // 01:02:03 and 23:59:59.999 in milliseconds; 00:00:00 and 23:59:59.999999 in nanoseconds.
+                new Time32Array.Builder(TimeUnit.Millisecond).Append(3_723_000).AppendNull().Append(86_399_999).Build(),
+                new Time64Array.Builder(TimeUnit.Nanosecond).Append(0L).AppendNull().Append(86_399_999_999_000L).Build(),
                 new LargeStringArray.Builder().Append("large string 雪").AppendNull().Append("").Build(),
                 new LargeBinaryArray.Builder().Append(new byte[] { 0, 255, 1 }).AppendNull().Append(System.Array.Empty<byte>()).Build(),
                 new FixedSizeBinaryArray(new ArrayData(new FixedSizeBinaryType(2), 3, 0, 0,
@@ -263,6 +268,13 @@ namespace AdbcDrivers.Databricks.Tests.Unit
                     new Time64Array.Builder(TimeUnit.Nanosecond).Append(new TimeOnly(1, 2, 3, 456).Add(TimeSpan.FromTicks(7890))).AppendNull().Append(new TimeOnly(23, 59, 59, 999).Add(TimeSpan.FromTicks(9990)))
                         .Append(new TimeOnly(1, 2, 3)).Append(TimeOnly.MinValue).Build(),
 #endif
+                    // Raw-value copies of the rows above, which .NET Framework runs too:
+                    // 01:02:03.456, 23:59:59.999, 01:02:03 and 00:00:00 in milliseconds, then
+                    // 01:02:03.456789, 23:59:59.999999, 01:02:03 and 00:00:00 in nanoseconds.
+                    new Time32Array.Builder(TimeUnit.Millisecond).Append(3_723_456).AppendNull().Append(86_399_999)
+                        .Append(3_723_000).Append(0).Build(),
+                    new Time64Array.Builder(TimeUnit.Nanosecond).Append(3_723_456_789_000L).AppendNull().Append(86_399_999_999_000L)
+                        .Append(3_723_000_000_000L).Append(0L).Build(),
                     new LargeStringArray.Builder().Append("large string 雪").AppendNull().Append("").Build(),
                     new LargeBinaryArray.Builder().Append(new byte[] { 0, 255, 1 }).AppendNull().Append(System.Array.Empty<byte>()).Build(),
                     new FixedSizeBinaryArray(new ArrayData(new FixedSizeBinaryType(2), 3, 0, 0,
