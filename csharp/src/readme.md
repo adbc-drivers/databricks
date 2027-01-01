@@ -100,6 +100,7 @@ You can combine both methods - the driver will automatically merge environment c
 | `adbc.databricks.oauth.scope` | The OAuth scope (when using `client_credentials` grant type) | `sql` |
 | `adbc.databricks.token_renew_limit` | Minutes before token expiration to start renewing the token. Set to 0 to disable automatic renewal | `0` |
 | `adbc.databricks.identity_federation_client_id` | The client ID of the service principal when using workload identity federation | |
+| `adbc.databricks.oauth.assume_group` | Numeric group ID (workspace level; requires `auth_type=oauth` and the assume group / RBAC preview). M2M requests the group directly; external IdP tokens use jwt-bearer with an OAuth exchange fallback if the group is ignored. Databricks OAuth tokens are exchanged if needed. The driver rejects tokens without the requested group. Personal access tokens are not supported. | |
 
 ### CloudFetch Properties
 

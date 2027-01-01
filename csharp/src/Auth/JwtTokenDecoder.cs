@@ -111,6 +111,75 @@ namespace AdbcDrivers.Databricks.Auth
         }
 
         /// <summary>
+        /// Tries to extract a claim from a JWT token as a string. String claims are returned as-is;
+        /// numeric claims are returned in their raw JSON representation.
+        /// </summary>
+        /// <param name="token">The JWT token to parse.</param>
+        /// <param name="claimName">The name of the claim to extract.</param>
+        /// <param name="value">The extracted claim value, if successful.</param>
+        /// <returns>True if the claim exists and is a non-empty string or a number, false otherwise.</returns>
+        public static bool TryGetClaimAsString(string token, string claimName, out string value)
+        {
+            value = string.Empty;
+
+            try
+            {
+                string[] parts = token.Split('.');
+                if (parts.Length != 3)
+                {
+                    return false;
+                }
+
+                string payload = DecodeBase64Url(parts[1]);
+                using JsonDocument jsonDoc = JsonDocument.Parse(payload);
+
+                if (!jsonDoc.RootElement.TryGetProperty(claimName, out JsonElement claimElement))
+                {
+                    return false;
+                }
+
+                switch (claimElement.ValueKind)
+                {
+                    case JsonValueKind.String:
+                        value = claimElement.GetString() ?? string.Empty;
+                        break;
+                    case JsonValueKind.Number:
+                        value = claimElement.GetRawText();
+                        break;
+                    default:
+                        return false;
+                }
+
+                return !string.IsNullOrEmpty(value);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Returns whether the token carries the requested assumed group.
+        /// </summary>
+        public static bool TokenAssumesGroup(string token, string assumeGroup) =>
+            TryGetClaimAsString(token, "ag", out string tokenGroup) && tokenGroup == assumeGroup;
+
+        /// <summary>
+        /// Rejects an unscoped or incorrectly scoped token before it can be used or cached.
+        /// </summary>
+        public static void EnsureAssumesGroup(string token, string assumeGroup)
+        {
+            if (!TokenAssumesGroup(token, assumeGroup))
+            {
+                throw new DatabricksException(
+                    "The server returned a token without the requested assumed group. " +
+                    "The workspace may not have the assume group (RBAC) preview enabled; " +
+                    "the driver refuses to run as the un-scoped principal.",
+                    Apache.Arrow.Adbc.AdbcStatusCode.Unauthorized);
+            }
+        }
+
+        /// <summary>
         /// Decodes a base64url encoded string to a regular string.
         /// </summary>
         /// <param name="base64Url">The base64url encoded string.</param>

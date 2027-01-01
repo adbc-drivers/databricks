@@ -23,6 +23,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Net.Http;
 using System.Text.Json;
 using System.Threading;
@@ -82,6 +83,36 @@ namespace AdbcDrivers.Databricks.Auth
         /// <param name="cancellationToken">A cancellation token.</param>
         /// <returns>The response from the token exchange API.</returns>
         Task<TokenExchangeResponse> ExchangeTokenAsync(string token, string? identityFederationClientId, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Exchanges an external IdP token for a group-scoped Databricks OAuth token using
+        /// jwt-bearer, with an OAuth-to-OAuth exchange if jwt-bearer ignores the group.
+        /// </summary>
+        /// <param name="token">The external IdP token to exchange.</param>
+        /// <param name="identityFederationClientId">Optional identity federation (service principal) client ID.</param>
+        /// <param name="assumeGroup">The numeric ID of the group to assume.</param>
+        /// <param name="cancellationToken">A cancellation token.</param>
+        /// <returns>The group-scoped token.</returns>
+        /// <exception cref="DatabricksException">Thrown when the server rejects an exchange or the final token lacks the group.</exception>
+        Task<TokenExchangeResponse> ExchangeTokenWithAssumeGroupAsync(
+            string token,
+            string? identityFederationClientId,
+            string assumeGroup,
+            CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Exchanges a Databricks-issued OAuth token for a token of the same principal that assumes
+        /// the given group (OAuth-to-OAuth token exchange).
+        /// </summary>
+        /// <param name="databricksToken">A Databricks-issued OAuth access token without an assumed group.</param>
+        /// <param name="assumeGroup">The numeric ID of the group to assume.</param>
+        /// <param name="cancellationToken">A cancellation token.</param>
+        /// <returns>The group-scoped token.</returns>
+        /// <exception cref="DatabricksException">Thrown when the server rejects the exchange or the token lacks the group.</exception>
+        Task<TokenExchangeResponse> AssumeGroupAsync(
+            string databricksToken,
+            string assumeGroup,
+            CancellationToken cancellationToken);
     }
 
     /// <summary>
@@ -185,6 +216,132 @@ namespace AdbcDrivers.Databricks.Auth
 
             string responseContent = await response.Content.ReadAsStringAsync();
             return ParseTokenResponse(responseContent);
+        }
+
+        /// <summary>
+        /// Requests a group-scoped token with jwt-bearer, which accepts both federation-policy and native
+        /// Entra ID tokens. If the server ignores assume_group, performs an OAuth-to-OAuth exchange instead.
+        /// Errors are propagated without falling back, and the final token must carry the requested group.
+        /// </summary>
+        public async Task<TokenExchangeResponse> ExchangeTokenWithAssumeGroupAsync(
+            string token,
+            string? identityFederationClientId,
+            string assumeGroup,
+            CancellationToken cancellationToken)
+        {
+            if (string.IsNullOrEmpty(assumeGroup))
+            {
+                throw new ArgumentNullException(nameof(assumeGroup));
+            }
+
+            var formData = new List<KeyValuePair<string, string>>
+            {
+                new KeyValuePair<string, string>("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
+                new KeyValuePair<string, string>("assertion", token),
+                new KeyValuePair<string, string>("scope", "sql"),
+                new KeyValuePair<string, string>("assume_group", assumeGroup)
+            };
+            if (!string.IsNullOrEmpty(identityFederationClientId))
+            {
+                formData.Add(new KeyValuePair<string, string>("identity_federation_client_id", identityFederationClientId!));
+            }
+
+            TokenExchangeResponse databricksToken = await PostAsync(
+                formData, $"Token exchange for assume_group={assumeGroup}", cancellationToken).ConfigureAwait(false);
+
+            bool singleStep = JwtTokenDecoder.TokenAssumesGroup(databricksToken.AccessToken, assumeGroup);
+            Activity.Current?.AddEvent(new ActivityEvent("auth.token_exchange.assume_group", tags: new ActivityTagsCollection
+            {
+                { "path", singleStep ? "jwt_bearer" : "oauth_token_exchange_fallback" }
+            }));
+            if (singleStep)
+            {
+                return databricksToken;
+            }
+
+            return await AssumeGroupAsync(databricksToken.AccessToken, assumeGroup, cancellationToken).ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// OAuth-to-OAuth token exchange that adds the assumed group to a Databricks-issued token.
+        /// </summary>
+        public async Task<TokenExchangeResponse> AssumeGroupAsync(
+            string databricksToken,
+            string assumeGroup,
+            CancellationToken cancellationToken)
+        {
+            if (string.IsNullOrEmpty(assumeGroup))
+            {
+                throw new ArgumentNullException(nameof(assumeGroup));
+            }
+
+            var formData = new List<KeyValuePair<string, string>>
+            {
+                new KeyValuePair<string, string>("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"),
+                new KeyValuePair<string, string>("subject_token", databricksToken),
+                new KeyValuePair<string, string>("subject_token_type", "urn:ietf:params:oauth:token-type:access_token"),
+                // The server requires requested_token_type for Databricks-issued subject tokens.
+                new KeyValuePair<string, string>("requested_token_type", "urn:ietf:params:oauth:token-type:access_token"),
+                new KeyValuePair<string, string>("scope", "sql"),
+                new KeyValuePair<string, string>("assume_group", assumeGroup)
+            };
+
+            TokenExchangeResponse response = await PostAsync(
+                formData, $"Token exchange with assume_group={assumeGroup}", cancellationToken).ConfigureAwait(false);
+            JwtTokenDecoder.EnsureAssumesGroup(response.AccessToken, assumeGroup);
+            return response;
+        }
+
+        private async Task<TokenExchangeResponse> PostAsync(
+            List<KeyValuePair<string, string>> formData,
+            string operation,
+            CancellationToken cancellationToken)
+        {
+            var request = new HttpRequestMessage(HttpMethod.Post, _tokenExchangeEndpoint)
+            {
+                Content = new FormUrlEncodedContent(formData)
+            };
+            request.Headers.Accept.Add(new System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("application/json"));
+
+            HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            string responseContent = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+
+            if (!response.IsSuccessStatusCode)
+            {
+                // The server returns OAuth2 errors such as
+                // {"error":"invalid_request","error_description":"Not permitted to assume group"}.
+                // Surface the description so the caller can tell why the group could not be assumed.
+                throw new DatabricksException(
+                    $"{operation} failed: HTTP {(int)response.StatusCode} ({response.StatusCode}). {DescribeOAuthError(responseContent)}",
+                    Apache.Arrow.Adbc.AdbcStatusCode.Unauthorized);
+            }
+
+            return ParseTokenResponse(responseContent);
+        }
+
+        private static string DescribeOAuthError(string responseContent)
+        {
+            try
+            {
+                using JsonDocument jsonDoc = JsonDocument.Parse(responseContent);
+                var root = jsonDoc.RootElement;
+                if (root.ValueKind == JsonValueKind.Object &&
+                    (!root.TryGetProperty("error", out JsonElement errorElement) || errorElement.ValueKind == JsonValueKind.String) &&
+                    (!root.TryGetProperty("error_description", out JsonElement descriptionElement) || descriptionElement.ValueKind == JsonValueKind.String))
+                {
+                    string? error = errorElement.ValueKind == JsonValueKind.String ? errorElement.GetString() : null;
+                    string? description = descriptionElement.ValueKind == JsonValueKind.String ? descriptionElement.GetString() : null;
+                    if (error != null || description != null)
+                    {
+                        return $"{error}: {description}";
+                    }
+                }
+            }
+            catch (JsonException)
+            {
+            }
+
+            return responseContent;
         }
 
         /// <summary>

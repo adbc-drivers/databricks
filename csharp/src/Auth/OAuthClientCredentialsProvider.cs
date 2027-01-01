@@ -45,6 +45,7 @@ namespace AdbcDrivers.Databricks.Auth
         private readonly int _timeoutMinutes;
         private readonly int _refreshBufferMinutes;
         private readonly string _scope;
+        private readonly string? _assumeGroup;
         private readonly SemaphoreSlim _tokenLock = new SemaphoreSlim(1, 1);
         private TokenInfo? _cachedToken;
 
@@ -75,6 +76,7 @@ namespace AdbcDrivers.Databricks.Auth
         /// <param name="scope">The scope for the OAuth token.</param>
         /// <param name="timeoutMinutes">The timeout in minutes for HTTP requests.</param>
         /// <param name="refreshBufferMinutes">The number of minutes before token expiration to refresh the token.</param>
+        /// <param name="assumeGroup">Optional numeric ID of the group to assume, sent as the assume_group parameter.</param>
         public OAuthClientCredentialsProvider(
             HttpClient httpClient,
             string clientId,
@@ -82,7 +84,8 @@ namespace AdbcDrivers.Databricks.Auth
             string host,
             string scope = "sql",
             int timeoutMinutes = 1,
-            int refreshBufferMinutes = 5)
+            int refreshBufferMinutes = 5,
+            string? assumeGroup = null)
         {
             _clientId = clientId ?? throw new ArgumentNullException(nameof(clientId));
             _clientSecret = clientSecret ?? throw new ArgumentNullException(nameof(clientSecret));
@@ -90,6 +93,7 @@ namespace AdbcDrivers.Databricks.Auth
             _timeoutMinutes = timeoutMinutes;
             _refreshBufferMinutes = refreshBufferMinutes;
             _scope = scope ?? throw new ArgumentNullException(nameof(scope));
+            _assumeGroup = string.IsNullOrEmpty(assumeGroup) ? null : assumeGroup;
             _tokenEndpoint = DetermineTokenEndpoint();
 
             _httpClient = httpClient;
@@ -158,8 +162,13 @@ namespace AdbcDrivers.Databricks.Auth
 
             try
             {
-                _cachedToken = ParseTokenResponse(content);
-                return _cachedToken.AccessToken!;
+                TokenInfo token = ParseTokenResponse(content);
+                if (_assumeGroup != null)
+                {
+                    JwtTokenDecoder.EnsureAssumesGroup(token.AccessToken!, _assumeGroup);
+                }
+                _cachedToken = token;
+                return token.AccessToken!;
             }
             catch (JsonException ex)
             {
@@ -169,11 +178,16 @@ namespace AdbcDrivers.Databricks.Auth
 
         private HttpRequestMessage CreateTokenRequest()
         {
-            var requestContent = new FormUrlEncodedContent(new[]
+            var formData = new List<KeyValuePair<string, string>>
             {
                 new KeyValuePair<string, string>("grant_type", "client_credentials"),
                 new KeyValuePair<string, string>("scope", _scope)
-            });
+            };
+            if (_assumeGroup != null)
+            {
+                formData.Add(new KeyValuePair<string, string>("assume_group", _assumeGroup));
+            }
+            var requestContent = new FormUrlEncodedContent(formData);
 
             var request = new HttpRequestMessage(HttpMethod.Post, _tokenEndpoint)
             {

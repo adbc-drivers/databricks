@@ -152,6 +152,7 @@ namespace AdbcDrivers.Databricks.Http
             properties.TryGetValue(DatabricksParameters.OAuthClientId, out string? clientId);
             properties.TryGetValue(DatabricksParameters.OAuthClientSecret, out string? clientSecret);
             properties.TryGetValue(DatabricksParameters.OAuthScope, out string? scope);
+            string? assumeGroup = GetAssumeGroup(properties);
 
             if (string.IsNullOrEmpty(clientId) || string.IsNullOrEmpty(clientSecret))
             {
@@ -164,7 +165,31 @@ namespace AdbcDrivers.Databricks.Http
                 clientSecret,
                 host,
                 scope: scope ?? "sql",
-                timeoutMinutes: 1);
+                timeoutMinutes: 1,
+                assumeGroup: assumeGroup);
+        }
+
+        /// <summary>
+        /// Reads and validates the assume group property.
+        /// Returns null if it is not set; throws if it is set but not a positive numeric group ID.
+        /// </summary>
+        internal static string? GetAssumeGroup(IReadOnlyDictionary<string, string> properties)
+        {
+            if (!properties.TryGetValue(DatabricksParameters.OAuthAssumeGroup, out string? assumeGroup) ||
+                string.IsNullOrWhiteSpace(assumeGroup))
+            {
+                return null;
+            }
+
+            assumeGroup = assumeGroup.Trim();
+            if (!long.TryParse(assumeGroup, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long groupId) ||
+                groupId <= 0)
+            {
+                throw new ArgumentException(
+                    $"Parameter '{DatabricksParameters.OAuthAssumeGroup}' must be a positive numeric group ID. Value: '{assumeGroup}'");
+            }
+
+            return groupId.ToString(System.Globalization.CultureInfo.InvariantCulture);
         }
 
         /// <summary>
@@ -188,6 +213,7 @@ namespace AdbcDrivers.Databricks.Http
         {
             // Get identity federation client ID
             properties.TryGetValue(DatabricksParameters.IdentityFederationClientId, out string? identityFederationClientId);
+            string? assumeGroup = GetAssumeGroup(properties);
 
             if (IsOAuthEnabled(properties))
             {
@@ -203,7 +229,8 @@ namespace AdbcDrivers.Databricks.Http
                 handler = new MandatoryTokenExchangeDelegatingHandler(
                     handler,
                     tokenExchangeClient,
-                    identityFederationClientId);
+                    identityFederationClientId,
+                    assumeGroup);
 
                 var grantType = GetOAuthGrantType(properties);
 
@@ -252,6 +279,12 @@ namespace AdbcDrivers.Databricks.Http
             }
             else
             {
+                if (assumeGroup != null)
+                {
+                    throw new ArgumentException(
+                        $"Parameter '{DatabricksParameters.OAuthAssumeGroup}' requires OAuth authentication (auth_type=oauth).");
+                }
+
                 // Non-OAuth authentication: use static Bearer token if provided
                 string? accessToken = GetTokenFromProperties(properties);
                 if (!string.IsNullOrEmpty(accessToken))
