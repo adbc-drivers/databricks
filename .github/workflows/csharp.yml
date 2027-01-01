@@ -133,12 +133,13 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: native-library-${{ matrix.rid }}
-          # The NativeAOT shared library, whatever it's named (*.so/*.dylib/*.dll). Exactly one
-          # matches per OS. Debug symbols (.pdb/.dbg/.dSYM) are left out of the package.
+          # Only the driver library; one of these paths exists per OS. The Windows publish output
+          # also holds aspnetcorev2_inprocess.dll (see ci/scripts/csharp_native.sh), and debug
+          # symbols (.pdb/.dbg/.dSYM) stay out of the package too.
           path: |
-            ${{ github.workspace }}/csharp/artifacts/native-library/*.so
-            ${{ github.workspace }}/csharp/artifacts/native-library/*.dylib
-            ${{ github.workspace }}/csharp/artifacts/native-library/*.dll
+            ${{ github.workspace }}/csharp/artifacts/native-library/adbc_driver_databricks.so
+            ${{ github.workspace }}/csharp/artifacts/native-library/adbc_driver_databricks.dylib
+            ${{ github.workspace }}/csharp/artifacts/native-library/adbc_driver_databricks.dll
           if-no-files-found: error
 
   # Assembles the per-RID NativeAOT libraries built by the native job into a single multi-RID

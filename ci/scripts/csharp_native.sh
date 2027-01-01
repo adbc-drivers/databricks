@@ -35,13 +35,18 @@ publish_dir=${workspace}/csharp/artifacts/native-library
 #    warning fails here.
 dotnet publish "${native_project}" -c Release -r "${rid}" -o "${publish_dir}"
 
-# 2. Locate the published shared library. NativeAOT names it <assembly>.{so,dylib,dll} with no
-#    "lib" prefix by default. Discover the file rather than hardcoding its name. The .dbg, .pdb and
-#    .dSYM symbol files don't match these patterns, so they stay out of the artifact. A NativeAOT
-#    publish output holds exactly one shared library.
-fixture=$(find "${publish_dir}" -maxdepth 1 -type f \( -name '*.so' -o -name '*.dylib' -o -name '*.dll' \) | head -n 1)
+# 2. Locate the published shared library by name. NativeAOT names it after the assembly, with the
+#    platform's extension and no "lib" prefix. Don't match *.dll: on Windows the publish output
+#    also holds aspnetcorev2_inprocess.dll, the ASP.NET Core IIS module. It comes from
+#    ApacheThrift's reference to the ASP.NET Core shared framework, and the driver doesn't use it.
+fixture=
+for library in adbc_driver_databricks.so adbc_driver_databricks.dylib adbc_driver_databricks.dll; do
+  if [ -f "${publish_dir}/${library}" ]; then
+    fixture=${publish_dir}/${library}
+  fi
+done
 if [ -z "${fixture}" ]; then
-  echo "No NativeAOT shared library (*.so/*.dylib/*.dll) found under ${publish_dir}" >&2
+  echo "No adbc_driver_databricks.{so,dylib,dll} found under ${publish_dir}" >&2
   exit 1
 fi
 

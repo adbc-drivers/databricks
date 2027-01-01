@@ -37,12 +37,30 @@ runtimes_dir=${project_dir}/runtimes
 
 # Stage each downloaded native library at runtimes/<rid>/native/<lib>, the layout the project's
 # pack step (and NuGet) expects. Start clean so a rerun doesn't carry stale RIDs into the package.
+# Copy only the driver library, by name, so nothing else in an artifact reaches the package. The
+# Windows publish output also holds aspnetcorev2_inprocess.dll (see csharp_native.sh).
 rm -rf "${runtimes_dir}"
+staged=0
 for dir in "${artifacts_dir}"/native-library-*; do
   [ -d "${dir}" ] || continue
   rid=${dir##*/native-library-}
+  library_file=
+  for library in adbc_driver_databricks.so adbc_driver_databricks.dylib adbc_driver_databricks.dll; do
+    if [ -f "${dir}/${library}" ]; then
+      library_file=${dir}/${library}
+    fi
+  done
+  if [ -z "${library_file}" ]; then
+    echo "No adbc_driver_databricks.{so,dylib,dll} in ${dir}" >&2
+    exit 1
+  fi
   mkdir -p "${runtimes_dir}/${rid}/native"
-  cp "${dir}"/* "${runtimes_dir}/${rid}/native/"
+  cp "${library_file}" "${runtimes_dir}/${rid}/native/"
+  staged=$((staged + 1))
 done
+if [ "${staged}" -eq 0 ]; then
+  echo "No native-library-<rid> directories under ${artifacts_dir}" >&2
+  exit 1
+fi
 
 dotnet pack "${project}" -c Release -p:IsPackagingPipeline=true -o "${out_dir}"

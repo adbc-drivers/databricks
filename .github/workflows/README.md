@@ -103,17 +103,20 @@ against it through the C ABI, and packs the per-platform libraries into one nati
 - `native`: a matrix over `win-x64` (windows-2022), `linux-x64` (ubuntu-latest) and `osx-arm64`
   (macos-latest). Each leg runs `ci/scripts/csharp_native.sh`. That script publishes
   `csharp/src/AdbcDrivers.Databricks.Native` in Release with `-r <rid>`, fails if the publish
-  produced no shared library, and runs `csharp/test/AdbcDrivers.Databricks.Native.Tests` with
-  `ADBC_TEST_AOT_FIXTURE_PATH` set. The library is uploaded as the `native-library-<rid>` artifact
-  only when the tests pass.
+  produced no `adbc_driver_databricks` library, and runs
+  `csharp/test/AdbcDrivers.Databricks.Native.Tests` with `ADBC_TEST_AOT_FIXTURE_PATH` set. The
+  library is uploaded as the `native-library-<rid>` artifact only when the tests pass.
 - `native-pack`: runs after all `native` legs succeed. It downloads the `native-library-*`
-  artifacts and runs `ci/scripts/csharp_native_pack.sh`, which stages each library under
+  artifacts and runs `ci/scripts/csharp_native_pack.sh`, which stages each driver library under
   `runtimes/<rid>/native/` and packs `AdbcDrivers.Databricks.Native`. The package is uploaded as the
   `native-nupkg` artifact.
 
 **Notes**:
 - Each RID runs on its own OS runner because NativeAOT can't cross-compile.
 - Every trim and AOT warning fails the publish (`IlcTreatWarningsAsErrors`, `ILLinkTreatWarningsAsErrors`).
+- The upload and pack steps pick the driver library by name. The Windows publish output also holds
+  `aspnetcorev2_inprocess.dll`, which ApacheThrift's reference to the ASP.NET Core shared framework
+  brings in. The driver doesn't use it, so it stays out of the artifact and the package.
 - Both jobs skip when the PR title contains "WIP", like the `csharp` job.
 - Both jobs use `persist-credentials: false` and the read-only `contents: read` token permission.
 - Triggers are the same as the `csharp` job: PRs into `main`, `maint-*` and `release/csharp/*`.
