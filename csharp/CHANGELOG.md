@@ -35,6 +35,8 @@ All notable changes to the C# Databricks ADBC driver are documented in this file
 ### Performance
 
 - Reduce CPU use and allocations when returning complex values as JSON strings.
+- Reduce repeated string decoding when sorting native SEA table metadata (#826).
+- Poll SEA statements immediately, then wait the configured polling interval between incomplete polls (#822).
 
 ## [1.2.0] - 2026-12-15
 
