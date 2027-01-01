@@ -177,6 +177,23 @@ namespace AdbcDrivers.Databricks.Tests.Unit.Auth
             Assert.Single(forms);
         }
 
+        [Theory]
+        [InlineData("[]")]
+        [InlineData("{\"error\":\"invalid_request\",\"error_description\":42}")]
+        public async Task ExchangeTokenWithAssumeGroupAsync_ServerRejectsWithMalformedOAuthError_ThrowsWithRawBody(string responseBody)
+        {
+            var forms = new List<string>();
+            var client = new TokenExchangeClient(CaptureHttpClient(HttpStatusCode.BadRequest, responseBody, forms.Add), Host);
+
+            var ex = await Assert.ThrowsAsync<DatabricksException>(() =>
+                client.ExchangeTokenWithAssumeGroupAsync(ExternalToken, ClientId, GroupId, CancellationToken.None));
+
+            Assert.Contains("HTTP 400 (BadRequest)", ex.Message);
+            Assert.Contains(responseBody, ex.Message);
+            Assert.Equal(AdbcStatusCode.Unauthorized, ex.Status);
+            Assert.Single(forms);
+        }
+
         // ---------- MandatoryTokenExchangeDelegatingHandler ----------
 
         [Fact]

@@ -325,11 +325,16 @@ namespace AdbcDrivers.Databricks.Auth
             {
                 using JsonDocument jsonDoc = JsonDocument.Parse(responseContent);
                 var root = jsonDoc.RootElement;
-                string? error = root.TryGetProperty("error", out JsonElement e) ? e.GetString() : null;
-                string? description = root.TryGetProperty("error_description", out JsonElement d) ? d.GetString() : null;
-                if (error != null || description != null)
+                if (root.ValueKind == JsonValueKind.Object &&
+                    (!root.TryGetProperty("error", out JsonElement errorElement) || errorElement.ValueKind == JsonValueKind.String) &&
+                    (!root.TryGetProperty("error_description", out JsonElement descriptionElement) || descriptionElement.ValueKind == JsonValueKind.String))
                 {
-                    return $"{error}: {description}";
+                    string? error = errorElement.ValueKind == JsonValueKind.String ? errorElement.GetString() : null;
+                    string? description = descriptionElement.ValueKind == JsonValueKind.String ? descriptionElement.GetString() : null;
+                    if (error != null || description != null)
+                    {
+                        return $"{error}: {description}";
+                    }
                 }
             }
             catch (JsonException)

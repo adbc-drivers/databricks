@@ -51,6 +51,7 @@ namespace AdbcDrivers.Databricks.Tests.Auth
         private const string AssumeGroupClaim = "ag";
 
         private readonly HttpClient _httpClient = new HttpClient();
+        private readonly List<AdbcDatabase> _databases = new List<AdbcDatabase>();
         private readonly string? _groupId = Env("DATABRICKS_ASSUME_GROUP_ID");
         private readonly string? _forbiddenGroupId = Env("DATABRICKS_ASSUME_GROUP_FORBIDDEN_ID");
         private readonly string? _idpToken = Env("DATABRICKS_ASSUME_GROUP_IDP_TOKEN");
@@ -341,6 +342,7 @@ namespace AdbcDrivers.Databricks.Tests.Auth
         private AdbcConnection OpenConnection(Dictionary<string, string> parameters)
         {
             AdbcDatabase database = NewDriver.Open(parameters);
+            _databases.Add(database);
             return database.Connect(new Dictionary<string, string>());
         }
 
@@ -403,6 +405,11 @@ namespace AdbcDrivers.Databricks.Tests.Auth
         {
             if (disposing)
             {
+                foreach (AdbcDatabase database in _databases)
+                {
+                    database.Dispose();
+                }
+                _databases.Clear();
                 _httpClient.Dispose();
             }
             base.Dispose(disposing);
